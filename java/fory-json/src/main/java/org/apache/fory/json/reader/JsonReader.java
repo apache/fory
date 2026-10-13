@@ -723,6 +723,7 @@ public abstract class JsonReader {
     return materializeNumber(readNumberAsString());
   }
 
+<<<<<<< HEAD
   /**
    * Reads the next complete JSON value and returns its exact source text without decoding it.
    *
@@ -743,6 +744,19 @@ public abstract class JsonReader {
     int start = position;
     skipValue();
     return rawText(start, position);
+=======
+  /** Reads a natural JSON number without reducing decimal values to binary floating point. */
+  @Internal
+  public Number readNaturalNumber() {
+    skipWhitespace();
+    int start = position;
+    String number = readNumberAsString();
+    if (hasDecimalSeparator(number)) {
+      position = start;
+      return readBigDecimal();
+    }
+    return materializeNumber(number);
+>>>>>>> a9cc65fbf (fix(java): preserve precision for untyped JSON numbers)
   }
 
   private String readNumberToken() {
@@ -1929,6 +1943,17 @@ public abstract class JsonReader {
     } catch (NumberFormatException e) {
       return parseBigInteger(number);
     }
+  }
+
+  private static boolean hasDecimalSeparator(String number) {
+    int length = number.length();
+    for (int i = 0; i < length; i++) {
+      char ch = number.charAt(i);
+      if (ch == '.' || ch == 'e' || ch == 'E') {
+        return true;
+      }
+    }
+    return false;
   }
 
   private byte[] bigNumberBytes(String number) {
