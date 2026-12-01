@@ -43,36 +43,39 @@ abstract final class TypeIds {
   static const int list = 22;
   static const int set = 23;
   static const int map = 24;
-  static const int enumById = 25;
-  static const int namedEnum = 26;
-  static const int struct = 27;
-  static const int compatibleStruct = 28;
-  static const int namedStruct = 29;
-  static const int namedCompatibleStruct = 30;
-  static const int ext = 31;
-  static const int namedExt = 32;
-  static const int union = 33;
-  static const int typedUnion = 34;
-  static const int namedUnion = 35;
-  static const int none = 36;
-  static const int duration = 37;
-  static const int timestamp = 38;
-  static const int date = 39;
-  static const int decimal = 40;
-  static const int binary = 41;
-  static const int boolArray = 43;
-  static const int int8Array = 44;
-  static const int int16Array = 45;
-  static const int int32Array = 46;
-  static const int int64Array = 47;
-  static const int uint8Array = 48;
-  static const int uint16Array = 49;
-  static const int uint32Array = 50;
-  static const int uint64Array = 51;
-  static const int float16Array = 53;
-  static const int bfloat16Array = 54;
-  static const int float32Array = 55;
-  static const int float64Array = 56;
+  static const int enumType = 25;
+  static const int typedEnum = 26;
+  static const int namedEnum = 27;
+  static const int struct = 28;
+  static const int typedStruct = 29;
+  static const int namedStruct = 30;
+  static const int compatibleStruct = 31;
+  static const int ext = 32;
+  static const int typedExt = 33;
+  static const int namedExt = 34;
+  static const int union = 35;
+  static const int typedUnion = 36;
+  static const int namedUnion = 37;
+  static const int none = 38;
+  static const int duration = 39;
+  static const int timestamp = 40;
+  static const int date = 41;
+  static const int decimal = 42;
+  static const int binary = 43;
+  static const int array = 44;
+  static const int boolArray = 45;
+  static const int int8Array = 46;
+  static const int int16Array = 47;
+  static const int int32Array = 48;
+  static const int int64Array = 49;
+  static const int uint8Array = 50;
+  static const int uint16Array = 51;
+  static const int uint32Array = 52;
+  static const int uint64Array = 53;
+  static const int float16Array = 55;
+  static const int bfloat16Array = 56;
+  static const int float32Array = 57;
+  static const int float64Array = 58;
 
   static bool isPrimitive(int typeId) =>
       typeId == boolType ||
@@ -99,17 +102,7 @@ abstract final class TypeIds {
       typeId == list || typeId == set || typeId == map;
 
   static bool isUserType(int typeId) =>
-      typeId == enumById ||
-      typeId == namedEnum ||
-      typeId == struct ||
-      typeId == compatibleStruct ||
-      typeId == namedStruct ||
-      typeId == namedCompatibleStruct ||
-      typeId == ext ||
-      typeId == namedExt ||
-      typeId == union ||
-      typeId == typedUnion ||
-      typeId == namedUnion;
+      typeId >= enumType && typeId <= namedUnion;
 
   static bool isBasicValue(int typeId) =>
       isPrimitive(typeId) ||

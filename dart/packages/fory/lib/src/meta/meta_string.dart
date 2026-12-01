@@ -31,9 +31,9 @@ const int metaStringAllToLowerSpecialEncoding = 4;
 
 const int metaStringSmallThreshold = 16;
 const int typeDefSmallFieldCountThreshold = 0x1f;
-const int typeDefRegisterByNameFlag = 0x20;
-const int typeDefCompatibleFlag = 0x40;
-const int typeDefStructFlag = 0x80;
+const int typeDefIdentityKindShift = 5;
+const int typeDefIdentityKindMask = 0x60;
+const int typeDefFieldBearingFlag = 0x80;
 const int typeDefBigFieldNameThreshold = 0x0f;
 const int typeDefBigNameThreshold = 0x3f;
 
@@ -63,15 +63,17 @@ final class EncodedMetaString {
   final int secondWord0;
   final int secondWord1;
 
-  static final EncodedMetaString empty =
-      EncodedMetaString(Uint8List(0), metaStringUtf8Encoding);
+  static final EncodedMetaString empty = EncodedMetaString(
+    Uint8List(0),
+    metaStringUtf8Encoding,
+  );
 
   EncodedMetaString(this.bytes, this.encoding)
-      : hash = metaStringHash(bytes, encoding: encoding),
-        firstWord0 = _packLittleEndian32(bytes, 0),
-        firstWord1 = _packLittleEndian32(bytes, 4),
-        secondWord0 = _packLittleEndian32(bytes, 8),
-        secondWord1 = _packLittleEndian32(bytes, 12);
+    : hash = metaStringHash(bytes, encoding: encoding),
+      firstWord0 = _packLittleEndian32(bytes, 0),
+      firstWord1 = _packLittleEndian32(bytes, 4),
+      secondWord0 = _packLittleEndian32(bytes, 8),
+      secondWord1 = _packLittleEndian32(bytes, 12);
 
   int get length => bytes.length;
 
@@ -95,25 +97,25 @@ final class EncodedMetaString {
 }
 
 EncodedMetaString encodePackageMetaString(String value) => _encodeMetaString(
-      value,
-      specialChar1: '.',
-      specialChar2: '_',
-      allowedEncodings: _packageNameCompactEncodings,
-    );
+  value,
+  specialChar1: '.',
+  specialChar2: '_',
+  allowedEncodings: _packageNameCompactEncodings,
+);
 
 EncodedMetaString encodeTypeNameMetaString(String value) => _encodeMetaString(
-      value,
-      specialChar1: r'$',
-      specialChar2: '_',
-      allowedEncodings: _typeNameCompactEncodings,
-    );
+  value,
+  specialChar1: r'$',
+  specialChar2: '_',
+  allowedEncodings: _typeNameCompactEncodings,
+);
 
 EncodedMetaString encodeFieldNameMetaString(String value) => _encodeMetaString(
-      value,
-      specialChar1: r'$',
-      specialChar2: '_',
-      allowedEncodings: _fieldNameCompactEncodings,
-    );
+  value,
+  specialChar1: r'$',
+  specialChar2: '_',
+  allowedEncodings: _fieldNameCompactEncodings,
+);
 
 int packageNameCompactEncoding(int encoding) =>
     _compactEncodingIndex(encoding, _packageNameCompactEncodings, 'package');
@@ -125,32 +127,22 @@ int fieldNameCompactEncoding(int encoding) =>
     _compactEncodingIndex(encoding, _fieldNameCompactEncodings, 'field name');
 
 int packageNameEncoding(int compactEncoding) => _compactEncodingValue(
-      compactEncoding,
-      _packageNameCompactEncodings,
-      'package',
-    );
+  compactEncoding,
+  _packageNameCompactEncodings,
+  'package',
+);
 
 int typeNameEncoding(int compactEncoding) => _compactEncodingValue(
-      compactEncoding,
-      _typeNameCompactEncodings,
-      'type name',
-    );
+  compactEncoding,
+  _typeNameCompactEncodings,
+  'type name',
+);
 
 String decodePackageMetaString(List<int> bytes, int encoding) =>
-    decodeMetaString(
-      bytes,
-      encoding,
-      specialChar1: '.',
-      specialChar2: '_',
-    );
+    decodeMetaString(bytes, encoding, specialChar1: '.', specialChar2: '_');
 
 String decodeTypeNameMetaString(List<int> bytes, int encoding) =>
-    decodeMetaString(
-      bytes,
-      encoding,
-      specialChar1: r'$',
-      specialChar2: '_',
-    );
+    decodeMetaString(bytes, encoding, specialChar1: r'$', specialChar2: '_');
 
 String decodePackageName(List<int> bytes, int compactEncoding) =>
     decodePackageMetaString(
@@ -254,10 +246,7 @@ EncodedMetaString _encodeMetaString(
   );
   switch (encoding) {
     case metaStringLowerSpecialEncoding:
-      return EncodedMetaString(
-        _encodeLowerSpecial(value.codeUnits),
-        encoding,
-      );
+      return EncodedMetaString(_encodeLowerSpecial(value.codeUnits), encoding);
     case metaStringLowerUpperDigitSpecialEncoding:
       return EncodedMetaString(
         _encodeLowerUpperDigitSpecial(
@@ -270,10 +259,7 @@ EncodedMetaString _encodeMetaString(
     case metaStringFirstToLowerSpecialEncoding:
       final codeUnits = value.codeUnits.toList(growable: false);
       codeUnits[0] = _toLowerAscii(codeUnits.first);
-      return EncodedMetaString(
-        _encodeLowerSpecial(codeUnits),
-        encoding,
-      );
+      return EncodedMetaString(_encodeLowerSpecial(codeUnits), encoding);
     case metaStringAllToLowerSpecialEncoding:
       return EncodedMetaString(
         _encodeAllToLowerSpecial(value.codeUnits),
@@ -571,11 +557,7 @@ int _decodeLowerUpperDigitSpecialChar(
   throw StateError('Invalid LOWER_UPPER_DIGIT_SPECIAL value $value.');
 }
 
-int _compactEncodingIndex(
-  int encoding,
-  List<int> encodings,
-  String label,
-) {
+int _compactEncodingIndex(int encoding, List<int> encodings, String label) {
   final index = encodings.indexOf(encoding);
   if (index == -1) {
     throw StateError('Unsupported $label encoding $encoding.');

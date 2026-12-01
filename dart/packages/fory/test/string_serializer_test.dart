@@ -345,7 +345,7 @@ Uint8List _utf16LeBytes(String value) {
 Buffer _utf16RootBuffer(String value) {
   final bytes = _utf16LeBytes(value);
   return Buffer()
-    ..writeUint8(0x01)
+    ..writeUint8(0x41)
     ..writeByte(-1)
     ..writeVarUint32Small7(TypeIds.string)
     ..writeVarUint36Small(bytes.length * 4 + stringUtf16Encoding)
