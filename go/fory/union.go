@@ -227,6 +227,10 @@ func (s *UnionSerializer) Read(ctx *ReadContext, refMode RefMode, readType bool,
 		if ctx.HasError() {
 			return
 		}
+		if !isUnionTypeId(TypeId(typeID)) {
+			ctx.SetError(TypeMismatchError(TypeId(typeID), UNION))
+			return
+		}
 		// A declared union is owned by its registered concrete Go type. Shared references and
 		// checked metadata cache entries may route another union without reparsing its body, so
 		// compare the resolved concrete owner before reading case data.

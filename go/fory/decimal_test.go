@@ -36,7 +36,7 @@ func mustDecimal(value string, scale int32) Decimal {
 
 func decimalPayload(scale int32, magnitudeSize int) []byte {
 	buffer := NewByteBuffer(nil)
-	buffer.WriteByte_(XLangFlag)
+	buffer.WriteByte_(ProtocolVersion2Flag | XLangFlag)
 	buffer.WriteInt8(NotNullValueFlag)
 	buffer.WriteUint8(uint8(DECIMAL))
 	buffer.WriteVarint32(scale)
@@ -114,7 +114,7 @@ func TestDecimalWireEncoding(t *testing.T) {
 	require.NoError(t, err)
 
 	buf := NewByteBuffer(data)
-	require.Equal(t, byte(XLangFlag), buf.ReadByte(nil))
+	require.Equal(t, byte(ProtocolVersion2Flag|XLangFlag), buf.ReadByte(nil))
 	require.Equal(t, int8(NotNullValueFlag), buf.ReadInt8(nil))
 	require.Equal(t, uint8(DECIMAL), buf.ReadUint8(nil))
 	require.Equal(t, int32(2), buf.ReadVarint32(nil))
@@ -123,7 +123,7 @@ func TestDecimalWireEncoding(t *testing.T) {
 	data, err = Serialize(f, mustDecimal("9223372036854775808", 0))
 	require.NoError(t, err)
 	buf = NewByteBuffer(data)
-	require.Equal(t, byte(XLangFlag), buf.ReadByte(nil))
+	require.Equal(t, byte(ProtocolVersion2Flag|XLangFlag), buf.ReadByte(nil))
 	require.Equal(t, int8(NotNullValueFlag), buf.ReadInt8(nil))
 	require.Equal(t, uint8(DECIMAL), buf.ReadUint8(nil))
 	require.Equal(t, int32(0), buf.ReadVarint32(nil))
@@ -134,7 +134,7 @@ func TestDecimalRejectsNonCanonicalBigPayload(t *testing.T) {
 	f := New(WithXlang(true), WithCompatible(false))
 
 	buffer := NewByteBuffer(nil)
-	buffer.WriteByte_(XLangFlag)
+	buffer.WriteByte_(ProtocolVersion2Flag | XLangFlag)
 	buffer.WriteInt8(NotNullValueFlag)
 	buffer.WriteUint8(uint8(DECIMAL))
 	buffer.WriteVarint32(0)
@@ -146,7 +146,7 @@ func TestDecimalRejectsNonCanonicalBigPayload(t *testing.T) {
 	require.Contains(t, err.Error(), "invalid decimal magnitude length")
 
 	buffer = NewByteBuffer(nil)
-	buffer.WriteByte_(XLangFlag)
+	buffer.WriteByte_(ProtocolVersion2Flag | XLangFlag)
 	buffer.WriteInt8(NotNullValueFlag)
 	buffer.WriteUint8(uint8(DECIMAL))
 	buffer.WriteVarint32(0)
@@ -162,7 +162,7 @@ func TestDecimalOOM(t *testing.T) {
 	maliciousLength := uint64(2000000000)
 
 	buffer := NewByteBuffer(nil)
-	buffer.WriteByte_(XLangFlag)
+	buffer.WriteByte_(ProtocolVersion2Flag | XLangFlag)
 	buffer.WriteInt8(NotNullValueFlag)
 	buffer.WriteUint8(uint8(DECIMAL))
 	buffer.WriteVarint32(0)

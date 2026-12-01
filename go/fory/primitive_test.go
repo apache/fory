@@ -81,7 +81,7 @@ func TestSignedIntegerDynamicTypeIDsUseVarintEncoding(t *testing.T) {
 func requireRootTypeID(t *testing.T, data []byte, typeID TypeId) {
 	t.Helper()
 	buf := NewByteBuffer(data)
-	require.Equal(t, byte(XLangFlag), buf.ReadByte(nil))
+	require.Equal(t, byte(ProtocolVersion2Flag|XLangFlag), buf.ReadByte(nil))
 	require.Equal(t, int8(NotNullValueFlag), buf.ReadInt8(nil))
 	require.Equal(t, uint8(typeID), buf.ReadUint8(nil))
 }

@@ -42,12 +42,12 @@ func TestTypeIDs(t *testing.T) {
 		{StringType{}, 21},
 		{List(Int32Type{}), 22},
 		{Map(StringType{}, Int64Type{}), 24},
-		{Struct(nil), 27},
-		{DurationType{}, 37},
-		{TimestampType{}, 38},
-		{Date32Type{}, 39},
-		{DecimalType{Precision: 10, Scale: 2}, 40},
-		{BinaryType{}, 41},
+		{Struct(nil), 28},
+		{DurationType{}, 39},
+		{TimestampType{}, 40},
+		{Date32Type{}, 41},
+		{DecimalType{Precision: 10, Scale: 2}, 42},
+		{BinaryType{}, 43},
 	}
 	for _, c := range cases {
 		require.Equal(t, c.id, c.dataType.TypeID(), "%s", c.dataType)

@@ -42,7 +42,7 @@ func checkUnbackedContainerAllocation(ctx *ReadContext, count int) bool {
 
 func needsElemTypeInfo(typeID TypeId) bool {
 	switch typeID {
-	case STRUCT, COMPATIBLE_STRUCT, NAMED_STRUCT, NAMED_COMPATIBLE_STRUCT, EXT, NAMED_EXT:
+	case STRUCT, TYPED_STRUCT, COMPATIBLE_STRUCT, NAMED_STRUCT, EXT, TYPED_EXT, NAMED_EXT:
 		return true
 	default:
 		return false
@@ -180,14 +180,15 @@ func publishOuterSliceRef(ctx *ReadContext, refMode RefMode, value reflect.Value
 type sliceSerializer struct {
 	type_          reflect.Type
 	elemSerializer Serializer
+	elemTypeInfo   *TypeInfo
 	referencable   bool
 	elemBytes      int
 	maxLength      int64
 }
 
 // newSliceSerializer creates a sliceSerializer for slices with concrete element types.
-// It returns an error if the element type is an interface, pointer to interface, or a primitive type.
-// Primitive numeric types (bool, int8, int16, int32, int64, uint8, float32, float64) must use
+// It returns an error if the element type is an interface, pointer to interface, or a built-in primitive type.
+// Built-in primitive numeric types (bool, int8, int16, int32, int64, uint8, float32, float64) must use
 // dedicated primitive slice serializers that use ARRAY protocol (binary size + binary).
 func newSliceSerializer(type_ reflect.Type, elemSerializer Serializer, xlang bool) (*sliceSerializer, error) {
 	elem := type_.Elem()
@@ -197,11 +198,13 @@ func newSliceSerializer(type_ reflect.Type, elemSerializer Serializer, xlang boo
 	if elem.Kind() == reflect.Ptr && elem.Elem().Kind() == reflect.Interface {
 		return nil, fmt.Errorf("sliceSerializer does not support pointer to interface element type: %v", type_)
 	}
-	// Primitive numeric types must use dedicated primitive slice serializers (ARRAY protocol)
-	switch elem.Kind() {
-	case reflect.Bool, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint8, reflect.Float32, reflect.Float64:
-		return nil, fmt.Errorf("sliceSerializer does not support primitive element type %v: use dedicated primitive slice serializer", type_)
+	// Built-in primitive numeric types must use dedicated primitive slice serializers (ARRAY protocol)
+	if isBuiltinPrimitiveElem(elem) {
+		switch elem.Kind() {
+		case reflect.Bool, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+			reflect.Uint8, reflect.Float32, reflect.Float64:
+			return nil, fmt.Errorf("sliceSerializer does not support primitive element type %v: use dedicated primitive slice serializer", type_)
+		}
 	}
 	elemBytes := int(elem.Size())
 	return &sliceSerializer{
@@ -228,7 +231,11 @@ func (s *sliceSerializer) writeDataWithGenerics(ctx *WriteContext, value reflect
 	}
 
 	elemType := s.type_.Elem()
-	elemTypeInfo, _ := ctx.TypeResolver().GetTypeInfo(reflect.New(elemType).Elem(), false)
+	elemTypeInfo := s.elemTypeInfo
+	if elemTypeInfo == nil {
+		elemTypeInfo, _ = ctx.TypeResolver().getOrCreateTypeInfoByType(elemType)
+		s.elemTypeInfo = elemTypeInfo
+	}
 	elemDeclared := hasGenerics
 	if elemDeclared && elemTypeInfo != nil && needsElemTypeInfo(TypeId(elemTypeInfo.TypeID)) {
 		elemDeclared = false

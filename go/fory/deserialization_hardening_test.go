@@ -896,15 +896,15 @@ func TestRemoteTypeKeyLimit(t *testing.T) {
 	f.typeResolver.totalAcceptedSchemaVersions = int64(maxRemoteTypeKeys - 1)
 
 	last := NewTypeDef(
-		uint32(STRUCT),
+		uint32(COMPATIBLE_STRUCT),
+		IdentityByID,
 		uint32(maxRemoteTypeKeys-1),
 		nil,
 		nil,
 		false,
-		false,
 		nil,
 	)
-	key, err := f.typeResolver.remoteTypeDefCacheKey(last)
+	key, err := f.typeResolver.remoteTypeDefCacheKey(last, nil)
 	require.NoError(t, err)
 	f.typeResolver.recordRemoteTypeDef(key)
 	require.Len(t, f.typeResolver.remoteSchemaVersionsByType, maxRemoteTypeKeys)
@@ -913,29 +913,29 @@ func TestRemoteTypeKeyLimit(t *testing.T) {
 	beforeCount := len(f.typeResolver.remoteSchemaVersionsByType)
 	beforeTotal := f.typeResolver.totalAcceptedSchemaVersions
 	extra := NewTypeDef(
-		uint32(STRUCT),
+		uint32(COMPATIBLE_STRUCT),
+		IdentityByID,
 		uint32(maxRemoteTypeKeys),
 		nil,
 		nil,
 		false,
-		false,
 		nil,
 	)
-	key, err = f.typeResolver.remoteTypeDefCacheKey(extra)
+	key, err = f.typeResolver.remoteTypeDefCacheKey(extra, nil)
 	require.NoError(t, err)
 	require.Nil(t, key)
 	require.Len(t, f.typeResolver.remoteSchemaVersionsByType, beforeCount)
 	require.Equal(t, beforeTotal, f.typeResolver.totalAcceptedSchemaVersions)
 
-	existing := NewTypeDef(uint32(STRUCT), 0, nil, nil, false, false, nil)
-	_, err = f.typeResolver.remoteTypeDefCacheKey(existing)
+	existing := NewTypeDef(uint32(COMPATIBLE_STRUCT), IdentityByID, 0, nil, nil, false, nil)
+	_, err = f.typeResolver.remoteTypeDefCacheKey(existing, nil)
 	require.NoError(t, err)
 }
 
 func TestTypeDefFieldCountIntRange(t *testing.T) {
 	f := New(WithXlang(false), WithCompatible(false))
 	buffer := NewByteBuffer(nil)
-	buffer.WriteByte(StructTypeDefFlag | SmallNumFieldsThreshold)
+	buffer.WriteByte(TypeDefFieldBearingFlag | byte(IdentityByID<<TypeDefIdentityKindShift) | SmallNumFieldsThreshold)
 	buffer.WriteVarUint32(^uint32(0))
 
 	_, err := decodeTypeDef(f, buffer, int64(buffer.WriterIndex()))

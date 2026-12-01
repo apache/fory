@@ -40,7 +40,7 @@ func TestDateUsesVarint64InXlangAndInt32InNative(t *testing.T) {
 			fory: NewFory(WithTrackRef(false), WithXlang(true), WithCompatible(false)),
 			check: func(t *testing.T, buf *ByteBuffer) {
 				var err Error
-				require.Equal(t, byte(XLangFlag), buf.ReadByte(&err))
+				require.Equal(t, byte(ProtocolVersion2Flag|XLangFlag), buf.ReadByte(&err))
 				require.False(t, err.HasError(), err.Error())
 				require.Equal(t, int8(NotNullValueFlag), buf.ReadInt8(&err))
 				require.False(t, err.HasError(), err.Error())
@@ -55,7 +55,7 @@ func TestDateUsesVarint64InXlangAndInt32InNative(t *testing.T) {
 			fory: NewFory(WithTrackRef(false), WithXlang(false), WithCompatible(false)),
 			check: func(t *testing.T, buf *ByteBuffer) {
 				var err Error
-				require.Equal(t, byte(0), buf.ReadByte(&err))
+				require.Equal(t, byte(ProtocolVersion2Flag), buf.ReadByte(&err))
 				require.False(t, err.HasError(), err.Error())
 				require.Equal(t, int8(NotNullValueFlag), buf.ReadInt8(&err))
 				require.False(t, err.HasError(), err.Error())
@@ -89,7 +89,7 @@ func TestXlangDateSupportsWideRange(t *testing.T) {
 
 	buf := NewByteBuffer(data)
 	var bufErr Error
-	require.Equal(t, byte(XLangFlag), buf.ReadByte(&bufErr))
+	require.Equal(t, byte(ProtocolVersion2Flag|XLangFlag), buf.ReadByte(&bufErr))
 	require.False(t, bufErr.HasError(), bufErr.Error())
 	require.Equal(t, int8(NotNullValueFlag), buf.ReadInt8(&bufErr))
 	require.False(t, bufErr.HasError(), bufErr.Error())
