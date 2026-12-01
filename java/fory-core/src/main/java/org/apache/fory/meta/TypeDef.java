@@ -25,6 +25,8 @@ import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -36,6 +38,7 @@ import org.apache.fory.exception.DeserializationException;
 import org.apache.fory.logging.Logger;
 import org.apache.fory.logging.LoggerFactory;
 import org.apache.fory.memory.MemoryBuffer;
+import org.apache.fory.reflect.ReflectionUtils;
 import org.apache.fory.resolver.ClassResolver;
 import org.apache.fory.resolver.SharedRegistry;
 import org.apache.fory.resolver.TypeResolver;
@@ -72,6 +75,8 @@ public class TypeDef implements Serializable {
   // low 8 bits
   static final int META_SIZE_MASKS = 0xff;
   static final int NUM_HASH_BITS = 52;
+  static final String UNBOUND_LAYER_PREFIX = "$fory_layer$";
+  static final String UNBOUND_CLASS_NAME = "$fory_unbound";
 
   private final ClassSpec classSpec;
   private final List<FieldInfo> fieldsInfo;
@@ -145,7 +150,8 @@ public class TypeDef implements Serializable {
             classSpec.isArray,
             classSpec.dimension,
             classSpec.typeId,
-            classSpec.userTypeId);
+            classSpec.userTypeId,
+            classSpec.identityKind);
     boundClassSpec.type = rootClass;
     return new TypeDef(boundClassSpec, fieldsInfo, id, encoded);
   }
@@ -174,16 +180,29 @@ public class TypeDef implements Serializable {
     return readDataAlwaysAdvances;
   }
 
+  public boolean isUnbound() {
+    return classSpec.identityKind == Types.IDENTITY_UNBOUND;
+  }
+
+  public boolean isRegisteredById() {
+    return classSpec.identityKind == Types.IDENTITY_BY_ID;
+  }
+
   public boolean isNamed() {
-    return classSpec.typeId < 0 || Types.isNamedType(classSpec.typeId);
+    return classSpec.identityKind == Types.IDENTITY_BY_NAME;
   }
 
   public boolean isCompatible() {
-    if (classSpec.typeId < 0) {
-      return false;
-    }
-    return classSpec.typeId == Types.COMPATIBLE_STRUCT
-        || classSpec.typeId == Types.NAMED_COMPATIBLE_STRUCT;
+    return classSpec.typeId == Types.COMPATIBLE_STRUCT;
+  }
+
+  /**
+   * Returns true if this TypeDef carries only type identity without field schema metadata (such as
+   * non-evolving {@code NAMED_STRUCT}, {@code NAMED_ENUM}, {@code NAMED_EXT}, or {@code
+   * NAMED_UNION} in meta-share mode).
+   */
+  public boolean isIdentityOnly() {
+    return Types.isNamedType(classSpec.typeId) && fieldsInfo.isEmpty();
   }
 
   public boolean isStructSchemaKind() {
@@ -191,8 +210,75 @@ public class TypeDef implements Serializable {
   }
 
   public int getUserTypeId() {
-    Preconditions.checkArgument(!isNamed(), "Named types don't have user type id");
+    Preconditions.checkArgument(isRegisteredById(), "Only BY_ID types have user type id");
     return classSpec.userTypeId;
+  }
+
+  /**
+   * Returns true if this remote schema has the exact same field order, identifiers, field types
+   * (including nullability/ref flags), and (for native mode) class-layer partitioning as {@code
+   * localDef}. Used to promote asymmetric-registration reads directly to the target's fast reader.
+   */
+  @Internal
+  public boolean isIsomorphicFields(TypeDef localDef, boolean isXlang) {
+    if (localDef == null) {
+      return false;
+    }
+    List<FieldInfo> remoteFields = this.fieldsInfo;
+    List<FieldInfo> localFields = localDef.fieldsInfo;
+    int size = remoteFields.size();
+    if (size != localFields.size()) {
+      return false;
+    }
+    if (size == 0) {
+      return true;
+    }
+    Map<String, Integer> remoteLayerIndices = null;
+    Map<String, Integer> localLayerIndices = null;
+    if (!isXlang) {
+      remoteLayerIndices = new HashMap<>();
+      localLayerIndices = new HashMap<>();
+    }
+    for (int i = 0; i < size; i++) {
+      FieldInfo rf = remoteFields.get(i);
+      FieldInfo lf = localFields.get(i);
+      if (rf.hasFieldId() != lf.hasFieldId()) {
+        return false;
+      }
+      if (rf.hasFieldId()) {
+        if (rf.getFieldId() != lf.getFieldId()) {
+          return false;
+        }
+      } else {
+        if (isXlang) {
+          if (!StringUtils.lowerCamelToLowerUnderscore(rf.getFieldName())
+              .equals(StringUtils.lowerCamelToLowerUnderscore(lf.getFieldName()))) {
+            return false;
+          }
+        } else if (!rf.getFieldName().equals(lf.getFieldName())) {
+          return false;
+        }
+      }
+      if (!Objects.equals(rf.getFieldType(), lf.getFieldType())) {
+        return false;
+      }
+      if (!isXlang) {
+        Integer rLayer = remoteLayerIndices.get(rf.getDefinedClass());
+        if (rLayer == null) {
+          rLayer = remoteLayerIndices.size();
+          remoteLayerIndices.put(rf.getDefinedClass(), rLayer);
+        }
+        Integer lLayer = localLayerIndices.get(lf.getDefinedClass());
+        if (lLayer == null) {
+          lLayer = localLayerIndices.size();
+          localLayerIndices.put(lf.getDefinedClass(), lLayer);
+        }
+        if (rLayer.intValue() != lLayer.intValue()) {
+          return false;
+        }
+      }
+    }
+    return true;
   }
 
   @Override
@@ -449,6 +535,50 @@ public class TypeDef implements Serializable {
         fieldIdToDescriptorMap.put(fieldId, descriptor);
       }
     }
+    Map<String, Integer> unboundRemoteLayerIndex = null;
+    List<String> localLayerNames = null;
+    Map<String, List<Descriptor>> localDescriptorsBySimpleName = null;
+    IdentityHashMap<Descriptor, Boolean> matchedUnboundDescriptors = null;
+    if (!isXlang) {
+      for (FieldInfo fi : fieldsInfo) {
+        if (fi.getDefinedClass().startsWith(UNBOUND_LAYER_PREFIX)) {
+          if (unboundRemoteLayerIndex == null) {
+            unboundRemoteLayerIndex = new LinkedHashMap<>();
+          }
+          unboundRemoteLayerIndex.putIfAbsent(fi.getDefinedClass(), unboundRemoteLayerIndex.size());
+        }
+      }
+      if (unboundRemoteLayerIndex != null) {
+        Map<String, Boolean> declaringClassSet = new HashMap<>();
+        for (Descriptor d : fieldDescriptors) {
+          declaringClassSet.put(d.getDeclaringClass(), Boolean.TRUE);
+        }
+        localLayerNames = new ArrayList<>();
+        for (Class<?> clz : ReflectionUtils.getAllClasses(cls, true)) {
+          if (declaringClassSet.containsKey(clz.getName())) {
+            localLayerNames.add(clz.getName());
+          }
+        }
+        if (localLayerNames.isEmpty()) {
+          localLayerNames.add(cls.getName());
+        }
+        localDescriptorsBySimpleName = new HashMap<>();
+        // Store closest-to-leaf first so fallback resolves child fields before shadowed super
+        // fields when inheritance depth evolved.
+        for (int idx = localLayerNames.size() - 1; idx >= 0; idx--) {
+          String layerName = localLayerNames.get(idx);
+          for (Descriptor d : fieldDescriptors) {
+            if (d.getDeclaringClass().equals(layerName)) {
+              localDescriptorsBySimpleName
+                  .computeIfAbsent(d.getName(), k -> new ArrayList<>())
+                  .add(d);
+            }
+          }
+        }
+        matchedUnboundDescriptors = new IdentityHashMap<>();
+      }
+    }
+
     List<Descriptor> descriptors = new ArrayList<>(fieldsInfo.size());
     Collection<Descriptor> remoteDescriptors = null;
     Map<String, Descriptor> remoteDescriptorsMap = null;
@@ -466,9 +596,38 @@ public class TypeDef implements Serializable {
       } else {
         String fieldName = fieldInfo.getFieldName();
         String definedClass = fieldInfo.getDefinedClass();
-        // Match the wire declaring-class name before any compatibility fallback attempts to
-        // resolve that name as a class.
-        descriptor = descriptorsMap.get(definedClass + "." + fieldName);
+        if (unboundRemoteLayerIndex != null && definedClass.startsWith(UNBOUND_LAYER_PREFIX)) {
+          int remoteIdx = unboundRemoteLayerIndex.get(definedClass);
+          int rCount = unboundRemoteLayerIndex.size();
+          int lCount = localLayerNames.size();
+          int localIdx = rCount == lCount ? remoteIdx : (lCount - (rCount - remoteIdx));
+          descriptor = null;
+          if (localIdx >= 0 && localIdx < lCount) {
+            Descriptor candidate =
+                descriptorsMap.get(localLayerNames.get(localIdx) + "." + fieldName);
+            if (candidate != null && !matchedUnboundDescriptors.containsKey(candidate)) {
+              descriptor = candidate;
+            }
+          }
+          if (descriptor == null && rCount != lCount) {
+            List<Descriptor> candidates = localDescriptorsBySimpleName.get(fieldName);
+            if (candidates != null) {
+              for (Descriptor candidate : candidates) {
+                if (!matchedUnboundDescriptors.containsKey(candidate)) {
+                  descriptor = candidate;
+                  break;
+                }
+              }
+            }
+          }
+          if (descriptor != null) {
+            matchedUnboundDescriptors.put(descriptor, Boolean.TRUE);
+          }
+        } else {
+          // Match the wire declaring-class name before any compatibility fallback attempts to
+          // resolve that name as a class.
+          descriptor = descriptorsMap.get(definedClass + "." + fieldName);
+        }
       }
       boolean remoteOnly = false;
       if (descriptor == null) {
@@ -552,7 +711,9 @@ public class TypeDef implements Serializable {
       TypeResolver resolver, Class<?> localCls) {
     if (resolver.isCrossLanguage()
         || !(resolver instanceof ClassResolver)
-        || UnknownClass.isUnknowClass(localCls)) {
+        || UnknownClass.isUnknowClass(localCls)
+        || isUnbound()
+        || classSpec.entireClassName.startsWith(UNBOUND_LAYER_PREFIX)) {
       return null;
     }
     try {
@@ -576,7 +737,9 @@ public class TypeDef implements Serializable {
       TypeResolver resolver, String className, Class<?> localCls) {
     if (resolver.isCrossLanguage()
         || !(resolver instanceof ClassResolver)
-        || UnknownClass.isUnknowClass(localCls)) {
+        || UnknownClass.isUnknowClass(localCls)
+        || className.startsWith(UNBOUND_LAYER_PREFIX)
+        || UNBOUND_CLASS_NAME.equals(className)) {
       return null;
     }
     try {
@@ -601,7 +764,8 @@ public class TypeDef implements Serializable {
     return NativeTypeDefEncoder.buildTypeDefFromDescriptors(
         (ClassResolver) resolver,
         cls,
-        NativeTypeDefEncoder.buildDescriptors(resolver, cls, resolveParent));
+        NativeTypeDefEncoder.buildDescriptors(resolver, cls, resolveParent),
+        resolveParent);
   }
 
   /** Build class definition from fields of class. */
@@ -610,6 +774,9 @@ public class TypeDef implements Serializable {
   }
 
   public TypeDef replaceRootClassTo(TypeResolver resolver, Class<?> targetCls) {
+    if (isUnbound()) {
+      return this;
+    }
     String name = targetCls.getName();
     List<FieldInfo> fieldInfos =
         fieldsInfo.stream()

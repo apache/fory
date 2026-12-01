@@ -304,7 +304,7 @@ public abstract class XlangTestBase extends ForyTestBase {
     TypeInfo fixedInfo = fory.getTypeResolver().getTypeInfo(FixedOverrideStruct.class, false);
     Assert.assertNotNull(evolvingInfo);
     Assert.assertNotNull(fixedInfo);
-    Assert.assertEquals(evolvingInfo.getTypeId(), Types.NAMED_COMPATIBLE_STRUCT);
+    Assert.assertEquals(evolvingInfo.getTypeId(), Types.COMPATIBLE_STRUCT);
     Assert.assertEquals(fixedInfo.getTypeId(), Types.NAMED_STRUCT);
     if ("1".equals(System.getenv("FORY_STATIC_PROCESSOR_CI"))) {
       Serializer<?> fixedSerializer =

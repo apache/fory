@@ -21,6 +21,7 @@ package org.apache.fory.serializer;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.IdentityHashMap;
@@ -190,6 +191,9 @@ public class FieldGroups {
     public final TypeInfo containerTypeInfo;
     public final Serializer<?> containerSerializerOverride;
     public final FieldCodecCategory codecCategory;
+    public final Type genericFieldType;
+    public final boolean hasTypeVariable;
+    public final boolean hasGenericParameters;
     final boolean requiresFieldValueTypeCheck;
 
     public SerializationFieldInfo(TypeResolver resolver, Descriptor d) {
@@ -267,7 +271,16 @@ public class FieldGroups {
       }
       Class<?> cls = t.getCls();
       genericType = t;
+      hasGenericParameters = t.hasGenericParameters();
       Field field = descriptor.getField();
+      Type rawGenericFieldType = field != null ? field.getGenericType() : null;
+      boolean fieldHasTypeVar =
+          rawGenericFieldType != null
+              && AbstractObjectSerializer.containsTypeVariable(rawGenericFieldType)
+              && (field.getDeclaringClass().getTypeParameters().length > 0
+                  || AbstractObjectSerializer.containsTypeVariable(typeRef.getType()));
+      genericFieldType = fieldHasTypeVar ? rawGenericFieldType : null;
+      hasTypeVariable = fieldHasTypeVar;
       if (field != null) {
         TypeUtils.applyFieldRefTrackingOverride(t, field, resolver.trackingRef());
       }

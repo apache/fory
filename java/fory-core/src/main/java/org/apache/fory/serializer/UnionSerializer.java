@@ -35,6 +35,7 @@ import org.apache.fory.context.WriteContext;
 import org.apache.fory.logging.Logger;
 import org.apache.fory.logging.LoggerFactory;
 import org.apache.fory.memory.MemoryBuffer;
+import org.apache.fory.reflect.ReflectionUtils;
 import org.apache.fory.reflect.TypeRef;
 import org.apache.fory.resolver.TypeInfo;
 import org.apache.fory.resolver.TypeResolver;
@@ -177,14 +178,31 @@ public class UnionSerializer extends Serializer<Union> {
       TypeInfo declared = getFinalCaseTypeInfo(caseId);
       if (declared != null) {
         TypeInfo readTypeInfo = resolver.readTypeInfo(readContext, declared);
-        Serializer serializer = getCaseSerializer(caseId, readTypeInfo.getTypeId(), declared);
+        Serializer serializer = getCaseSerializer(caseId, readTypeInfo.getTypeId(), readTypeInfo);
         GenericType genericType = getCaseGenericType(caseId, readTypeInfo.getTypeId());
         caseValue = readCaseValue(readContext, serializer, genericType);
       } else {
-        TypeInfo readTypeInfo = resolver.readTypeInfo(readContext);
-        readContext.increaseDepth();
-        caseValue = Serializers.read(readContext, readTypeInfo.getSerializer());
-        readContext.decreaseDepth();
+        GenericType unionGenericType =
+            readContext.getGenerics().nextGenericType(readContext.getDepth());
+        GenericType caseGenericType = null;
+        Class<?> caseTargetClass = null;
+        if (unionGenericType != null && caseId < unionGenericType.getTypeParametersCount()) {
+          caseGenericType = unionGenericType.getTypeParameters()[caseId];
+          caseTargetClass = caseGenericType == null ? null : caseGenericType.getCls();
+        }
+        if (caseTargetClass != null && caseTargetClass != Object.class) {
+          TypeInfo readTypeInfo = resolver.readTypeInfo(readContext, caseTargetClass);
+          GenericType nestedGeneric =
+              (caseGenericType != null && caseGenericType.hasGenericParameters())
+                  ? caseGenericType
+                  : null;
+          caseValue = readCaseValue(readContext, readTypeInfo.getSerializer(), nestedGeneric);
+        } else {
+          TypeInfo readTypeInfo = resolver.readTypeInfo(readContext);
+          readContext.increaseDepth();
+          caseValue = Serializers.read(readContext, readTypeInfo.getSerializer());
+          readContext.decreaseDepth();
+        }
       }
       readContext.setReadRef(nextReadRefId, caseValue);
     } else {
@@ -265,6 +283,11 @@ public class UnionSerializer extends Serializer<Union> {
       return;
     }
     typeInfo = getFinalCaseTypeInfo(caseId);
+    if (typeInfo != null
+        && Types.isUserDefinedType(internalTypeId)
+        && typeInfo.getType() != value.getClass()) {
+      typeInfo = resolver.getTypeInfo(value.getClass());
+    }
     if (typeInfo == null) {
       Preconditions.checkArgument(!primitiveArray);
       if (!Types.isUserDefinedType(internalTypeId)) {
@@ -330,8 +353,23 @@ public class UnionSerializer extends Serializer<Union> {
       ReadContext readContext,
       FieldGroups.SerializationFieldInfo fieldInfo) {
     int typeId = Types.getDescriptorTypeId(resolver, fieldInfo.descriptor);
+    Class<?> fieldClass = fieldInfo.descriptor.getRawType();
     if (typeId == Types.UNKNOWN) {
-      return readContext.readRef();
+      if (fieldClass == null || fieldClass == Object.class) {
+        return readContext.readRef();
+      }
+      int nextReadRefId = readContext.tryPreserveRefId();
+      if (nextReadRefId >= Fory.NOT_NULL_VALUE_FLAG) {
+        TypeInfo readTypeInfo = resolver.readTypeInfo(readContext, fieldClass);
+        GenericType nestedGeneric =
+            (fieldInfo.genericType != null && fieldInfo.genericType.hasGenericParameters())
+                ? fieldInfo.genericType
+                : null;
+        Object caseValue = readCaseValue(readContext, readTypeInfo.getSerializer(), nestedGeneric);
+        readContext.setReadRef(nextReadRefId, caseValue);
+        return caseValue;
+      }
+      return readContext.getReadRef();
     }
     int nextReadRefId = readContext.tryPreserveRefId();
     if (nextReadRefId >= Fory.NOT_NULL_VALUE_FLAG) {
@@ -339,6 +377,8 @@ public class UnionSerializer extends Serializer<Union> {
       TypeInfo readTypeInfo;
       if (declared != null) {
         readTypeInfo = resolver.readTypeInfo(readContext, declared);
+      } else if (fieldClass != null && fieldClass != Object.class) {
+        readTypeInfo = resolver.readTypeInfo(readContext, fieldClass);
       } else {
         readTypeInfo = resolver.readTypeInfo(readContext);
       }
@@ -547,12 +587,10 @@ public class UnionSerializer extends Serializer<Union> {
     for (Map.Entry<Integer, TypeRef<?>> entry : caseValueTypes.entrySet()) {
       TypeRef<?> expectedTypeRef = entry.getValue();
       Class<?> expectedType = expectedTypeRef.getRawType();
-      boolean containerCaseType =
-          TypeUtils.isCollection(expectedType) || TypeUtils.isMap(expectedType);
-      if (!containerCaseType && !isFinalCaseType(expectedType)) {
-        continue;
-      }
-      if (expectedType.isPrimitive()) {
+      if (expectedType.isPrimitive()
+          || expectedType == Object.class
+          || expectedType.isInterface()
+          || (!expectedType.isEnum() && ReflectionUtils.isAbstract(expectedType))) {
         continue;
       }
       TypeInfo typeInfo = resolver.getTypeInfo(expectedType);
@@ -572,10 +610,6 @@ public class UnionSerializer extends Serializer<Union> {
         finalCaseGenericTypes.put(entry.getKey(), resolver.buildGenericType(expectedTypeRef));
       }
     }
-  }
-
-  private static boolean isFinalCaseType(Class<?> expectedType) {
-    return expectedType.isArray() || Modifier.isFinal(expectedType.getModifiers());
   }
 
   private Map<Integer, TypeRef<?>> resolveCaseValueTypes(Class<? extends Union> unionClass) {

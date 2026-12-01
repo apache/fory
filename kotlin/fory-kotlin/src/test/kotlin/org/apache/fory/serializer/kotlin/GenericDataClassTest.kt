@@ -20,6 +20,7 @@
 package org.apache.fory.serializer.kotlin
 
 import org.apache.fory.Fory
+import org.apache.fory.kotlin.deserialize
 import org.testng.Assert.assertEquals
 import org.testng.Assert.assertThrows
 import org.testng.annotations.Test
@@ -122,6 +123,31 @@ class GenericDataClassTest {
         "kotlin",
         "Bad.Name",
       )
+    }
+  }
+
+  @Test
+  fun testUnregisteredReifiedDeserialize() {
+    data class UnregItem(val sku: String, val qty: Int)
+    for (compatible in listOf(false, true)) {
+      val fory =
+        Fory.builder()
+          .withXlang(false)
+          .withCompatible(compatible)
+          .requireClassRegistration(true)
+          .build()
+      KotlinSerializers.registerSerializers(fory)
+      val item = UnregItem("SKU-KT", 3)
+      val itemBytes = fory.serialize(item)
+      assertEquals(fory.deserialize<UnregItem>(itemBytes), item)
+
+      val items = listOf(item, UnregItem("SKU-KT-2", 7))
+      val listBytes = fory.serialize(items)
+      assertEquals(fory.deserialize<List<UnregItem>>(listBytes), items)
+
+      val change = Change(item, UnregItem("SKU-KT-3", 9))
+      val changeBytes = fory.serialize(change)
+      assertEquals(fory.deserialize<Change<UnregItem>>(changeBytes), change)
     }
   }
 }

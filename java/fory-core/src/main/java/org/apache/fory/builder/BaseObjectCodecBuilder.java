@@ -130,19 +130,23 @@ import org.apache.fory.resolver.RefMode;
 import org.apache.fory.resolver.TypeInfo;
 import org.apache.fory.resolver.TypeInfoHolder;
 import org.apache.fory.resolver.TypeResolver;
+import org.apache.fory.serializer.AbstractObjectSerializer;
 import org.apache.fory.serializer.CompatibleSerializer;
 import org.apache.fory.serializer.DeferedLazySerializer.DeferredLazyObjectSerializer;
 import org.apache.fory.serializer.EnumSerializer;
+import org.apache.fory.serializer.FieldGroups.SerializationFieldInfo;
 import org.apache.fory.serializer.FinalFieldReplaceResolveSerializer;
 import org.apache.fory.serializer.ObjectSerializer;
 import org.apache.fory.serializer.PrimitiveSerializers.LongSerializer;
 import org.apache.fory.serializer.ReplaceResolveSerializer;
 import org.apache.fory.serializer.Serializer;
 import org.apache.fory.serializer.StringSerializer;
+import org.apache.fory.serializer.UnknownClass.UnknownStruct;
 import org.apache.fory.serializer.UnknownClassSerializers;
 import org.apache.fory.serializer.collection.CollectionFlags;
 import org.apache.fory.serializer.collection.CollectionLikeSerializer;
 import org.apache.fory.serializer.collection.CollectionSerializer;
+import org.apache.fory.serializer.collection.MapFlags;
 import org.apache.fory.serializer.collection.MapLikeSerializer;
 import org.apache.fory.serializer.collection.PrimitiveListSerializers;
 import org.apache.fory.type.BFloat16;
@@ -150,6 +154,7 @@ import org.apache.fory.type.Descriptor;
 import org.apache.fory.type.DispatchId;
 import org.apache.fory.type.Float16;
 import org.apache.fory.type.GenericType;
+import org.apache.fory.type.Generics;
 import org.apache.fory.type.TypeAnnotationUtils;
 import org.apache.fory.type.TypeUtils;
 import org.apache.fory.type.Types;
@@ -175,6 +180,8 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
       TypeRef.of(CollectionLikeSerializer.class);
   private static final TypeRef<?> MAP_SERIALIZER_TYPE = TypeRef.of(MapLikeSerializer.class);
   private static final TypeRef<?> GENERIC_TYPE = TypeRef.of(GenericType.class);
+  private static final TypeRef<?> GENERICS_TYPE = TypeRef.of(Generics.class);
+  private static final TypeRef<?> FIELD_INFO_TYPE = TypeRef.of(SerializationFieldInfo.class);
   private static final TypeRef<?> FINAL_FIELD_SERIALIZER_TYPE =
       TypeRef.of(FinalFieldReplaceResolveSerializer.class);
 
@@ -930,6 +937,11 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
                   classInfo,
                   inlineInvoke(typeResolverRef, "getTypeInfo", classInfoTypeRef, clsExpr))));
     }
+    if (!typeResolver.isCompatible() && clz != Object.class) {
+      writeClassAndObject.add(
+          new Invoke(
+              typeResolverRef, "checkNonEvolvingUnboundSubclass", getClassExpr(clz), classInfo));
+    }
     writeClassAndObject.add(
         typeResolver(r -> r.writeClassExpr(typeResolverRef, writeContextRef(), classInfo)));
     writeClassAndObject.add(
@@ -996,7 +1008,7 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
       // potential recursive call for seq codec generation is handled in `getSerializerClass`.
       Class<? extends Serializer> serializerClass = typeResolver(r -> r.getSerializerClass(cls));
       TypeInfo typeInfo = typeResolver(r -> r.getTypeInfo(cls, false));
-      if (typeInfo != null && typeInfo.getTypeId() == Types.EXT) {
+      if (typeInfo != null && Types.isExtType(typeInfo.getTypeId())) {
         serializerClass = Serializer.class;
       }
       boolean finalClassAsFieldCondition =
@@ -1127,6 +1139,16 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
               return StringUtils.uncapitalize(prefix) + namesForSharedGenericTypeFields.size();
             });
 
+    String rawKey = typeRef.getTypeKey();
+    String lookupKey =
+        typeResolver(
+            r -> {
+              GenericType gt = r.getGenericTypeInStruct(beanClass, rawKey);
+              if (gt.getCls() != Object.class || typeRef.getRawType() == Object.class) {
+                return rawKey;
+              }
+              return TypeRef.of(typeRef.getType()).getTypeKey();
+            });
     return getOrCreateField(
         false,
         GenericType.class,
@@ -1137,7 +1159,7 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
                 "getGenericTypeInStruct",
                 GENERIC_TYPE,
                 beanClassExpr(),
-                ofString(typeRef.getTypeKey())));
+                ofString(lookupKey)));
   }
 
   /**
@@ -1228,8 +1250,20 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
   }
 
   protected Expression readTypeInfo(Class<?> cls, Expression ignored, boolean inlineReadTypeInfo) {
-    if (ReflectionUtils.isMonomorphic(cls)) {
-      Reference classInfoRef = addTypeInfoField(cls).f0;
+    if (cls == UnknownStruct.class) {
+      Expression unknownCls = Literal.ofClass(UnknownStruct.class);
+      return inlineReadTypeInfo
+          ? inlineInvoke(
+              typeResolverRef, "readTypeInfo", classInfoTypeRef, readContextRef, unknownCls)
+          : new Invoke(
+              typeResolverRef, "readTypeInfo", classInfoTypeRef, readContextRef, unknownCls);
+    }
+    if (cls != null
+        && cls != Object.class
+        && !cls.isInterface()
+        && (cls.isEnum() || !ReflectionUtils.isAbstract(cls))
+        && typeResolver(r -> r.isSerializable(cls))) {
+      Reference classInfoRef = addExactTypeInfoField(cls);
       if (inlineReadTypeInfo) {
         return inlineInvoke(
             typeResolverRef, "readTypeInfo", classInfoTypeRef, readContextRef, classInfoRef);
@@ -2268,20 +2302,36 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
             Function.identity(),
             () -> deserializeForMap(buffer, typeRef, serializer, invokeHint));
       } else {
+        Expression obj;
         if (serializer != null) {
-          return read(serializer, buffer, RefMode.TRACKING, OBJECT_TYPE);
-        }
-        if (isMonomorphic(cls)) {
+          obj = read(serializer, buffer, RefMode.TRACKING, OBJECT_TYPE);
+        } else if (isMonomorphic(cls)) {
           Expression newSerializer = getOrCreateSerializer(cls);
           Class<?> returnType =
               ReflectionUtils.getReturnType(getRawType(newSerializer.type()), readMethodName);
-          return read(newSerializer, buffer, RefMode.TRACKING, TypeRef.of(returnType));
+          obj = read(newSerializer, buffer, RefMode.TRACKING, TypeRef.of(returnType));
         } else {
-          return readRef(
-              buffer, Function.identity(), () -> readForNotNullNonFinal(buffer, typeRef, null));
+          obj =
+              readRef(
+                  buffer, Function.identity(), () -> readForNotNullNonFinal(buffer, typeRef, null));
         }
+        return wrapWithGenericTypeIfNeeded(typeRef, cls, obj);
       }
     }
+  }
+
+  private Expression wrapWithGenericTypeIfNeeded(
+      TypeRef<?> typeRef, Class<?> cls, Expression readExpr) {
+    if (!typeRef.hasExplicitTypeArguments() || cls.isArray()) {
+      return readExpr;
+    }
+    Expression genericTypeField = getGenericTypeField(typeRef);
+    Expression genericsRef = inlineInvokeReadContext("getGenerics", GENERICS_TYPE);
+    Expression depthExpr = inlineInvokeReadContext("getDepth", PRIMITIVE_INT_TYPE);
+    Expression push = new Invoke(genericsRef, "pushGenericType", genericTypeField, depthExpr);
+    Expression pop = new Invoke(genericsRef, "popGenericType", depthExpr);
+    Expression value = uninline(readExpr);
+    return new ListExpression(push, value, pop, value);
   }
 
   protected Expression deserializeForNotNull(
@@ -2312,9 +2362,8 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
         obj = deserializeForMap(buffer, typeRef, serializer, invokeHint);
       } else {
         if (serializer != null) {
-          return read(serializer, buffer, OBJECT_TYPE);
-        }
-        if (isMonomorphic(cls)) {
+          obj = read(serializer, buffer, OBJECT_TYPE);
+        } else if (isMonomorphic(cls)) {
           serializer = getOrCreateSerializer(cls);
           Class<?> returnType =
               ReflectionUtils.getReturnType(getRawType(serializer.type()), readMethodName);
@@ -2322,6 +2371,7 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
         } else {
           obj = readForNotNullNonFinal(buffer, typeRef, serializer);
         }
+        obj = wrapWithGenericTypeIfNeeded(typeRef, cls, obj);
       }
       return obj;
     }
@@ -2342,6 +2392,18 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
       Expression buffer, Descriptor descriptor, Function<Expression, Expression> callback) {
     if (hasCompatibleCollectionArrayRead(descriptor)) {
       Expression value = deserializeCompatibleListArrayField(descriptor);
+      return new ListExpression(value, callback.apply(value));
+    }
+    if (isTypeVariableField(descriptor)) {
+      Expression fieldInfo = typeVariableFieldInfo(descriptor);
+      Expression value =
+          new StaticInvoke(
+              AbstractObjectSerializer.class,
+              "readTypeVariableField",
+              OBJECT_TYPE,
+              readContextRef(),
+              typeResolverRef,
+              fieldInfo);
       return new ListExpression(value, callback.apply(value));
     }
     TypeRef<?> typeRef = descriptor.getTypeRef();
@@ -2392,6 +2454,33 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
       }
       return readNullableExpr;
     }
+  }
+
+  protected boolean isTypeVariableField(Descriptor descriptor) {
+    if (beanClass.getTypeParameters().length == 0) {
+      return false;
+    }
+    java.lang.reflect.Field field = descriptor.getField();
+    if (field == null) {
+      return false;
+    }
+    return AbstractObjectSerializer.containsTypeVariable(field.getGenericType());
+  }
+
+  protected Expression typeVariableFieldInfo(Descriptor descriptor) {
+    String fieldName = descriptor.getName();
+    return getOrCreateField(
+        false,
+        SerializationFieldInfo.class,
+        "_f_tv_" + fieldName,
+        () ->
+            new StaticInvoke(
+                AbstractObjectSerializer.class,
+                "buildTypeVariableFieldInfo",
+                FIELD_INFO_TYPE,
+                typeResolverRef,
+                beanClassExpr(),
+                ofString(fieldName)));
   }
 
   protected Expression deserializeCompatibleListArrayField(Descriptor descriptor) {
@@ -2475,9 +2564,8 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
         obj = deserializeForMap(buffer, typeRef, serializer, invokeHint);
       } else {
         if (serializer != null) {
-          return read(serializer, buffer, OBJECT_TYPE);
-        }
-        if (isMonomorphic(descriptor)) {
+          obj = read(serializer, buffer, OBJECT_TYPE);
+        } else if (isMonomorphic(descriptor)) {
           // Use descriptor to get the appropriate serializer
           serializer = getSerializerForField(cls);
           Class<?> returnType =
@@ -2486,6 +2574,7 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
         } else {
           obj = readForNotNullNonFinal(buffer, typeRef, serializer);
         }
+        obj = wrapWithGenericTypeIfNeeded(typeRef, cls, obj);
       }
       return obj;
     }
@@ -2680,7 +2769,9 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
       read = new Invoke(serializer, readMethodName, OBJECT_TYPE, readContextRef(), ofEnum(refMode));
       read = cast(inline(read), returnType);
     }
-    if (ReflectionUtils.isMonomorphic(type) && !TypeUtils.hasExpandableLeafs(type)) {
+    if (ReflectionUtils.isMonomorphic(type)
+        && type.getTypeParameters().length == 0
+        && !TypeUtils.hasExpandableLeafs(type)) {
       return read;
     }
     read = uninline(read);
@@ -2691,24 +2782,7 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
   protected Expression readForNotNullNonFinal(
       Expression buffer, TypeRef<?> typeRef, Expression serializer) {
     if (serializer == null) {
-      Expression classInfo;
-      Class<?> rawType = typeRef.getRawType();
-      if (typeResolver.isCompatible() && rawType != Object.class) {
-        TypeInfo typeInfo = typeResolver(r -> r.getTypeInfo(rawType, false));
-        if (typeInfo == null
-            || (typeInfo.getTypeId() == Types.COMPATIBLE_STRUCT
-                || typeInfo.getTypeId() == Types.NAMED_COMPATIBLE_STRUCT)) {
-          String name = ctx.newName(StringUtils.uncapitalize(rawType.getSimpleName()) + "Class");
-          Expression clsExpr = staticClassFieldExpr(rawType, name);
-          classInfo =
-              inlineInvoke(
-                  typeResolverRef, "readTypeInfo", classInfoTypeRef, readContextRef, clsExpr);
-        } else {
-          classInfo = readTypeInfo(getRawType(typeRef), buffer);
-        }
-      } else {
-        classInfo = readTypeInfo(rawType, buffer);
-      }
+      Expression classInfo = readTypeInfo(typeRef.getRawType(), buffer);
       serializer = inlineInvoke(classInfo, "getSerializer", SERIALIZER_TYPE);
     }
     return read(serializer, buffer, OBJECT_TYPE);
@@ -2763,6 +2837,9 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
     Expression hookRead = readCollectionCodegen(buffer, collection, size, elementType);
     hookRead = new Invoke(serializer, "onCollectionRead", OBJECT_TYPE, hookRead);
     Expression fallbackAction = read(serializer, buffer, OBJECT_TYPE);
+    if (typeRef.hasExplicitTypeArguments()) {
+      fallbackAction = wrapWithGenericTypeIfNeeded(typeRef, typeRef.getRawType(), fallbackAction);
+    }
     Expression fallbackRead =
         invokeGenerated(
             ctx,
@@ -3225,34 +3302,76 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
     Tuple2<Expression, Expression> mapKVSerializer = getMapKVSerializer(keyCls, valueCls);
     Expression keySerializer = mapKVSerializer.f0;
     Expression valueSerializer = mapKVSerializer.f1;
+    boolean keyHasGenerics = keyType.hasExplicitTypeArguments();
+    boolean valueHasGenerics = valueType.hasExplicitTypeArguments();
+    boolean needsNullChunkGenerics =
+        keyHasGenerics
+            || valueHasGenerics
+            || (!keyMonomorphic && keyCls != Object.class)
+            || (!valueMonomorphic && valueCls != Object.class);
+    Expression nullChunkKeySerializer = keyHasGenerics ? nullValue(SERIALIZER_TYPE) : keySerializer;
+    Expression nullChunkValueSerializer =
+        valueHasGenerics ? nullValue(SERIALIZER_TYPE) : valueSerializer;
+    Expression mapGenericTypeField = needsNullChunkGenerics ? getGenericTypeField(typeRef) : null;
     While chunksLoop =
         new While(
             gt(size, ofInt(0)),
             () -> {
               ListExpression exprs = new ListExpression();
               String method = "readJavaNullChunk";
-              if (keyMonomorphic && valueMonomorphic) {
+              if (!needsNullChunkGenerics && keyMonomorphic && valueMonomorphic) {
                 if (!refKey && !refValue) {
                   method = "readNullChunkKVFinalNoRef";
                 }
               }
-              Expression sizeAndHeader =
-                  new Invoke(
-                      mapSerializer,
-                      method,
-                      "sizeAndHeader",
-                      PRIMITIVE_LONG_TYPE,
-                      false,
-                      readContextRef,
-                      newMap,
-                      chunkHeader,
-                      size,
-                      keySerializer,
-                      valueSerializer);
-              exprs.add(
-                  new Assign(
-                      chunkHeader, cast(bitand(sizeAndHeader, ofInt(0xff)), PRIMITIVE_INT_TYPE)),
-                  new Assign(size, cast(shift(">>>", sizeAndHeader, 8), PRIMITIVE_INT_TYPE)));
+              if (needsNullChunkGenerics) {
+                Expression hasNullKv = neq(bitand(chunkHeader, ofInt(MapFlags.KV_NULL)), ofInt(0));
+                Expression genericsRef = inlineInvokeReadContext("getGenerics", GENERICS_TYPE);
+                Expression depthExpr = inlineInvokeReadContext("getDepth", PRIMITIVE_INT_TYPE);
+                Expression sizeAndHeader =
+                    new Invoke(
+                        mapSerializer,
+                        method,
+                        "sizeAndHeader",
+                        PRIMITIVE_LONG_TYPE,
+                        false,
+                        readContextRef,
+                        newMap,
+                        chunkHeader,
+                        size,
+                        nullChunkKeySerializer,
+                        nullChunkValueSerializer);
+                ListExpression nullChunkBody =
+                    new ListExpression(
+                        new Invoke(genericsRef, "pushGenericType", mapGenericTypeField, depthExpr),
+                        new Invoke(readContextRef, "increaseDepth"),
+                        sizeAndHeader,
+                        new Invoke(readContextRef, "decreaseDepth"),
+                        new Invoke(genericsRef, "popGenericType", depthExpr),
+                        new Assign(
+                            chunkHeader,
+                            cast(bitand(sizeAndHeader, ofInt(0xff)), PRIMITIVE_INT_TYPE)),
+                        new Assign(size, cast(shift(">>>", sizeAndHeader, 8), PRIMITIVE_INT_TYPE)));
+                exprs.add(new If(hasNullKv, nullChunkBody));
+              } else {
+                Expression sizeAndHeader =
+                    new Invoke(
+                        mapSerializer,
+                        method,
+                        "sizeAndHeader",
+                        PRIMITIVE_LONG_TYPE,
+                        false,
+                        readContextRef,
+                        newMap,
+                        chunkHeader,
+                        size,
+                        keySerializer,
+                        valueSerializer);
+                exprs.add(
+                    new Assign(
+                        chunkHeader, cast(bitand(sizeAndHeader, ofInt(0xff)), PRIMITIVE_INT_TYPE)),
+                    new Assign(size, cast(shift(">>>", sizeAndHeader, 8), PRIMITIVE_INT_TYPE)));
+              }
               exprs.add(new If(eq(size, ofInt(0)), new Break()));
               Expression sizeAndHeader2 =
                   readChunk(buffer, newMap, size, keyType, valueType, chunkHeader);

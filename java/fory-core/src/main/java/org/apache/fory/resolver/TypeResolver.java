@@ -25,10 +25,13 @@ import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Field;
 import java.lang.reflect.Member;
 import java.lang.reflect.Type;
+import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -65,6 +68,8 @@ import org.apache.fory.context.MetaStringWriter;
 import org.apache.fory.context.MetaWriteContext;
 import org.apache.fory.context.ReadContext;
 import org.apache.fory.context.WriteContext;
+import org.apache.fory.exception.ClassUnregisteredException;
+import org.apache.fory.exception.DeserializationException;
 import org.apache.fory.exception.ForyException;
 import org.apache.fory.exception.InsecureException;
 import org.apache.fory.exception.SerializerUnregisteredException;
@@ -88,6 +93,7 @@ import org.apache.fory.serializer.PrimitiveSerializers;
 import org.apache.fory.serializer.Serializer;
 import org.apache.fory.serializer.SerializerFactory;
 import org.apache.fory.serializer.Serializers;
+import org.apache.fory.serializer.SqlTimeSerializers;
 import org.apache.fory.serializer.StaticGeneratedStructSerializer;
 import org.apache.fory.serializer.UnknownClass;
 import org.apache.fory.serializer.UnknownClass.UnknownEmptyStruct;
@@ -102,6 +108,7 @@ import org.apache.fory.type.GenericType;
 import org.apache.fory.type.ScalaTypes;
 import org.apache.fory.type.TypeUtils;
 import org.apache.fory.type.Types;
+import org.apache.fory.type.union.Union;
 import org.apache.fory.util.ExceptionUtils;
 import org.apache.fory.util.Preconditions;
 import org.apache.fory.util.function.Functions;
@@ -127,6 +134,26 @@ public abstract class TypeResolver {
   private static final float TYPE_ID_MAP_LOAD_FACTOR = 0.5f;
   static final int TYPE_INFO_CACHE_DEPTH_SLACK = 10;
   static final long MAX_USER_TYPE_ID = 0xffff_fffEL;
+  private static final int MAX_UNSCOPED_META_READ_SLOTS = 65536;
+
+  /** Cached root-target metadata for {@code Fory#deserialize(..., Class)}. */
+  @Internal
+  public static final class RootTarget {
+    public final Class<?> type;
+    public final TypeInfo expectedTypeInfo;
+    public final GenericType genericType;
+    public final boolean needsGenerics;
+
+    RootTarget(
+        Class<?> type, TypeInfo expectedTypeInfo, GenericType genericType, boolean needsGenerics) {
+      this.type = type;
+      this.expectedTypeInfo = expectedTypeInfo;
+      this.genericType = genericType;
+      this.needsGenerics = needsGenerics;
+    }
+  }
+
+  private RootTarget cachedRootTarget;
 
   private static final class TransformedTypeInfo {
     final Class<?> readClass;
@@ -515,17 +542,17 @@ public abstract class TypeResolver {
   public abstract TypeInfo getTypeInfo(Class<?> cls, TypeInfoHolder classInfoHolder);
 
   /**
-   * Writes class info to buffer using the unified type system. This is the single implementation
-   * shared by both ClassResolver and XtypeResolver.
+   * Writes class info to buffer using the Fory 2.0 unified type system.
    *
    * <p>Encoding:
    *
    * <ul>
-   *   <li>NAMED_ENUM/NAMED_STRUCT/NAMED_EXT/NAMED_UNION: namespace + typename bytes (or meta-share
-   *       if enabled)
-   *   <li>NAMED_COMPATIBLE_STRUCT: namespace + typename bytes (or meta-share if enabled)
-   *   <li>COMPATIBLE_STRUCT: meta-share when enabled, otherwise only type ID
-   *   <li>Other types: just the type ID
+   *   <li>ENUM/STRUCT/EXT/UNION (UNBOUND): just the 1-byte type ID
+   *   <li>TYPED_ENUM/TYPED_STRUCT/TYPED_EXT/TYPED_UNION: 1-byte type ID + varuint32 userTypeId
+   *   <li>COMPATIBLE_STRUCT: 1-byte type ID + shared TypeDef (carries UNBOUND/BY_ID/BY_NAME)
+   *   <li>NAMED_ENUM/NAMED_STRUCT/NAMED_EXT/NAMED_UNION: MetaStrings or identity-only shared
+   *       TypeDef when meta-share is enabled
+   *   <li>Other built-in types: just the 1-byte type ID
    * </ul>
    */
   public final void writeTypeInfo(WriteContext writeContext, TypeInfo typeInfo) {
@@ -533,15 +560,14 @@ public abstract class TypeResolver {
     int typeId = typeInfo.getTypeId();
     buffer.writeUInt8(typeId);
     switch (typeId) {
-      case Types.ENUM:
-      case Types.STRUCT:
-      case Types.EXT:
+      case Types.TYPED_ENUM:
+      case Types.TYPED_STRUCT:
+      case Types.TYPED_EXT:
       case Types.TYPED_UNION:
         buffer.writeVarUInt32(typeInfo.userTypeId);
         break;
       case Types.COMPATIBLE_STRUCT:
-      case Types.NAMED_COMPATIBLE_STRUCT:
-        writeSharedClassMeta(writeContext, typeInfo);
+        writeSharedClassMeta(writeContext, buffer, typeInfo);
         break;
       case Types.NAMED_ENUM:
       case Types.NAMED_STRUCT:
@@ -554,7 +580,7 @@ public abstract class TypeResolver {
           Preconditions.checkNotNull(typeInfo.typeName);
           metaStringWriter.writeMetaString(buffer, typeInfo.typeName);
         } else {
-          writeSharedClassMeta(writeContext, typeInfo);
+          writeSharedClassMeta(writeContext, buffer, typeInfo);
         }
         break;
       default:
@@ -568,19 +594,13 @@ public abstract class TypeResolver {
   @Internal
   public final void writeCompatibleTypeInfo(
       WriteContext writeContext, MemoryBuffer buffer, TypeInfo typeInfo) {
-    assert isCompatibleStructTypeId(typeInfo.typeId);
-    buffer.writeUInt8(typeInfo.typeId);
+    assert typeInfo.typeId == Types.COMPATIBLE_STRUCT;
+    buffer.writeUInt8(Types.COMPATIBLE_STRUCT);
     writeSharedClassMeta(writeContext, buffer, typeInfo);
   }
 
   private static boolean isCompatibleStructTypeId(int typeId) {
-    switch (typeId) {
-      case Types.COMPATIBLE_STRUCT:
-      case Types.NAMED_COMPATIBLE_STRUCT:
-        return true;
-      default:
-        return false;
-    }
+    return typeId == Types.COMPATIBLE_STRUCT;
   }
 
   static int toUserTypeId(long userTypeId) {
@@ -657,11 +677,10 @@ public abstract class TypeResolver {
   protected abstract TypeDef buildTypeDef(TypeInfo typeInfo);
 
   /**
-   * Reads class info from buffer using the unified type system. This is the single implementation
-   * shared by both ClassResolver and XtypeResolver.
+   * Reads class info from buffer using the unified type system (dynamic / untyped read).
    *
-   * <p>Note: {@link #readTypeInfo(ReadContext, TypeInfo)} is faster since it uses a non-global
-   * class info cache.
+   * <p>Note: {@link #readTypeInfo(ReadContext, TypeInfo)} is faster and binds {@code UNBOUND}
+   * user-defined types to the caller's static target.
    */
   public final TypeInfo readTypeInfo(ReadContext readContext) {
     MemoryBuffer buffer = readContext.getBuffer();
@@ -673,12 +692,22 @@ public abstract class TypeResolver {
       case Types.ENUM:
       case Types.STRUCT:
       case Types.EXT:
+        throwUnboundDynamicTypeError(typeId);
+        return null;
+      case Types.UNION:
+        typeInfo = getInternalTypeInfoByTypeId(Types.UNION);
+        if (typeInfo == null) {
+          throwUnboundDynamicTypeError(typeId);
+        }
+        break;
+      case Types.TYPED_ENUM:
+      case Types.TYPED_STRUCT:
+      case Types.TYPED_EXT:
       case Types.TYPED_UNION:
         typeInfo = readRegisteredTypeInfo(typeId, buffer.readVarUInt32(), cachedTypeInfo);
         break;
       case Types.COMPATIBLE_STRUCT:
-      case Types.NAMED_COMPATIBLE_STRUCT:
-        typeInfo = readSharedClassTypeInfo(readContext, null, cachedTypeInfo, null);
+        typeInfo = readSharedClassTypeInfoDynamic(readContext, cachedTypeInfo, null);
         return typeInfo.serializer == null ? ensureSerializerForTypeInfo(typeInfo) : typeInfo;
       case Types.NAMED_ENUM:
       case Types.NAMED_STRUCT:
@@ -687,7 +716,7 @@ public abstract class TypeResolver {
         if (!metaContextShareEnabled) {
           typeInfo = readTypeInfoFromBytes(readContext, cachedTypeInfo, typeId);
         } else {
-          typeInfo = readSharedClassTypeInfo(readContext, null, cachedTypeInfo, null);
+          typeInfo = readSharedClassTypeInfoDynamic(readContext, cachedTypeInfo, null);
           return typeInfo.serializer == null ? ensureSerializerForTypeInfo(typeInfo) : typeInfo;
         }
         break;
@@ -708,10 +737,194 @@ public abstract class TypeResolver {
   }
 
   /**
-   * Read class info from buffer using a target class. This is used by java serialization APIs that
-   * pass an expected class for meta share resolution.
+   * Resolves and caches the root target metadata for {@code Fory#deserialize(..., Class)} in a
+   * single-slot inline cache.
+   */
+  @Internal
+  public final RootTarget resolveRootTarget(Class<?> type) {
+    RootTarget cached = cachedRootTarget;
+    if (cached != null && cached.type == type) {
+      return cached;
+    }
+    return resolveRootTargetSlow(type);
+  }
+
+  private RootTarget resolveRootTargetSlow(Class<?> type) {
+    boolean needsGenerics =
+        type.getTypeParameters().length > 0
+            || type.isArray()
+            || isCollection(type)
+            || isMap(type)
+            || TypeUtils.isPrimitiveListClass(type)
+            || Union.class.isAssignableFrom(type)
+            || type == Date.class
+            || type == Instant.class
+            || type == LocalDateTime.class
+            || (SqlTimeSerializers.isSqlModuleAvailable()
+                && (type == TypeUtils.SQL_DATE_TYPE.getRawType()
+                    || type == TypeUtils.TIMESTAMP_TYPE.getRawType()));
+    TypeInfo expectedTypeInfo = null;
+    if (type != UnknownStruct.class
+        && !type.isInterface()
+        && (type.isEnum() || !ReflectionUtils.isAbstract(type))) {
+      expectedTypeInfo = classInfoMap.get(type);
+      if (expectedTypeInfo == null || expectedTypeInfo.serializer == null) {
+        expectedTypeInfo = getTypeInfo(type);
+      }
+    }
+    GenericType genericType = needsGenerics ? buildGenericType(type) : null;
+    RootTarget resolved = new RootTarget(type, expectedTypeInfo, genericType, needsGenerics);
+    cachedRootTarget = resolved;
+    return resolved;
+  }
+
+  /**
+   * Read class info from buffer using a target class. Binds {@code UNBOUND} types and adapts
+   * compatible/asymmetric schemas to {@code targetClass}.
    */
   public final TypeInfo readTypeInfo(ReadContext readContext, Class<?> targetClass) {
+    if (targetClass == null || targetClass == Object.class) {
+      return readTypeInfo(readContext);
+    }
+    if (targetClass == UnknownStruct.class) {
+      return readTypeInfoForSkip(readContext);
+    }
+    if (targetClass.isInterface()
+        || (!targetClass.isEnum() && ReflectionUtils.isAbstract(targetClass))) {
+      return readTypeInfoForPolymorphicTarget(readContext, targetClass);
+    }
+    TypeInfo expectedTypeInfo = classInfoMap.get(targetClass);
+    if (expectedTypeInfo == null) {
+      expectedTypeInfo = getTypeInfo(targetClass);
+    }
+    return readTypeInfo(readContext, expectedTypeInfo);
+  }
+
+  /**
+   * Read class info from buffer with a pre-resolved static target {@link TypeInfo}. Serves as both
+   * the L0 fast-path cache and the static target owner for {@code UNBOUND} and asymmetric reads.
+   */
+  @CodegenInvoke
+  public final TypeInfo readTypeInfo(ReadContext readContext, TypeInfo expectedTypeInfo) {
+    if (expectedTypeInfo == null || expectedTypeInfo == NIL_TYPE_INFO) {
+      return readTypeInfo(readContext);
+    }
+    if (expectedTypeInfo.type == UnknownStruct.class) {
+      return readTypeInfoForSkip(readContext);
+    }
+    MemoryBuffer buffer = readContext.getBuffer();
+    int typeId = buffer.readUInt8();
+    TypeInfo typeInfo;
+    switch (typeId) {
+      case Types.COMPATIBLE_STRUCT:
+        return readSharedClassTypeInfoForTarget(readContext, expectedTypeInfo);
+      case Types.ENUM:
+        typeInfo = bindUnboundEnumTarget(expectedTypeInfo);
+        break;
+      case Types.STRUCT:
+        typeInfo = bindUnboundStructTarget(expectedTypeInfo);
+        break;
+      case Types.EXT:
+        typeInfo = bindUnboundExtTarget(expectedTypeInfo);
+        break;
+      case Types.UNION:
+        typeInfo = bindUnboundUnionTarget(expectedTypeInfo);
+        break;
+      case Types.TYPED_ENUM:
+      case Types.TYPED_STRUCT:
+      case Types.TYPED_EXT:
+      case Types.TYPED_UNION:
+        typeInfo =
+            readRegisteredTypeInfoForTarget(typeId, buffer.readVarUInt32(), expectedTypeInfo);
+        break;
+      case Types.NAMED_ENUM:
+      case Types.NAMED_STRUCT:
+      case Types.NAMED_EXT:
+      case Types.NAMED_UNION:
+        if (!metaContextShareEnabled) {
+          typeInfo = readTypeInfoFromBytesForTarget(readContext, expectedTypeInfo, typeId);
+        } else {
+          return readSharedClassTypeInfoForTarget(readContext, expectedTypeInfo);
+        }
+        break;
+      case Types.LIST:
+        typeInfo = readListTypeInfo(readContext);
+        break;
+      case Types.TIMESTAMP:
+        typeInfo = readTimestampTypeInfo(readContext);
+        break;
+      default:
+        typeInfo = Objects.requireNonNull(getInternalTypeInfoByTypeId(typeId));
+    }
+    if (typeInfo.serializer == null) {
+      typeInfo = ensureSerializerForTypeInfo(typeInfo);
+    }
+    return typeInfo;
+  }
+
+  /**
+   * Read class info from buffer with TypeInfoHolder cache (dynamic / untyped read). Updates the
+   * holder on cache miss.
+   */
+  @CodegenInvoke
+  public final TypeInfo readTypeInfo(ReadContext readContext, TypeInfoHolder classInfoHolder) {
+    MemoryBuffer buffer = readContext.getBuffer();
+    int typeId = buffer.readUInt8();
+    TypeInfo cachedTypeInfo = classInfoHolder.typeInfo;
+    TypeInfo typeInfo;
+    switch (typeId) {
+      case Types.ENUM:
+      case Types.STRUCT:
+      case Types.EXT:
+        throwUnboundDynamicTypeError(typeId);
+        return null;
+      case Types.UNION:
+        typeInfo = getInternalTypeInfoByTypeId(Types.UNION);
+        if (typeInfo == null) {
+          throwUnboundDynamicTypeError(typeId);
+        }
+        break;
+      case Types.TYPED_ENUM:
+      case Types.TYPED_STRUCT:
+      case Types.TYPED_EXT:
+      case Types.TYPED_UNION:
+        typeInfo = readRegisteredTypeInfo(typeId, buffer.readVarUInt32(), cachedTypeInfo);
+        break;
+      case Types.COMPATIBLE_STRUCT:
+        typeInfo = readSharedClassTypeInfoDynamic(readContext, cachedTypeInfo, classInfoHolder);
+        return typeInfo.serializer == null ? ensureSerializerForTypeInfo(typeInfo) : typeInfo;
+      case Types.NAMED_ENUM:
+      case Types.NAMED_STRUCT:
+      case Types.NAMED_EXT:
+      case Types.NAMED_UNION:
+        if (!metaContextShareEnabled) {
+          typeInfo = readTypeInfoFromBytes(readContext, cachedTypeInfo, typeId);
+        } else {
+          typeInfo = readSharedClassTypeInfoDynamic(readContext, cachedTypeInfo, classInfoHolder);
+          return typeInfo.serializer == null ? ensureSerializerForTypeInfo(typeInfo) : typeInfo;
+        }
+        break;
+      case Types.LIST:
+        typeInfo = readListTypeInfo(readContext);
+        break;
+      case Types.TIMESTAMP:
+        typeInfo = readTimestampTypeInfo(readContext);
+        break;
+      default:
+        typeInfo = Objects.requireNonNull(getInternalTypeInfoByTypeId(typeId));
+    }
+    // Do not return internal TypeInfo above before this check: lazy codegen can briefly clear a
+    // cached TypeInfo serializer while resolving recursive serializers.
+    if (typeInfo.serializer == null) {
+      typeInfo = ensureSerializerForTypeInfo(typeInfo);
+    }
+    if (typeInfo != cachedTypeInfo) {
+      classInfoHolder.typeInfo = typeInfo;
+    }
+    return typeInfo;
+  }
+
+  private TypeInfo readTypeInfoForPolymorphicTarget(ReadContext readContext, Class<?> targetClass) {
     MemoryBuffer buffer = readContext.getBuffer();
     int depth = readContext.getDepth();
     TypeInfo cachedTypeInfo = typeInfoCache[depth];
@@ -721,13 +934,22 @@ public abstract class TypeResolver {
       case Types.ENUM:
       case Types.STRUCT:
       case Types.EXT:
+        throwUnboundDynamicTypeError(typeId);
+        return null;
+      case Types.UNION:
+        typeInfo = getInternalTypeInfoByTypeId(Types.UNION);
+        if (typeInfo == null) {
+          throwUnboundDynamicTypeError(typeId);
+        }
+        break;
+      case Types.TYPED_ENUM:
+      case Types.TYPED_STRUCT:
+      case Types.TYPED_EXT:
       case Types.TYPED_UNION:
         typeInfo = readRegisteredTypeInfo(typeId, buffer.readVarUInt32(), cachedTypeInfo);
         break;
       case Types.COMPATIBLE_STRUCT:
-      case Types.NAMED_COMPATIBLE_STRUCT:
         typeInfo = readSharedClassMeta(readContext, targetClass, cachedTypeInfo);
-        // readSharedClassMeta caches the source TypeInfo, before target adaptation.
         return typeInfo.serializer == null ? ensureSerializerForTypeInfo(typeInfo) : typeInfo;
       case Types.NAMED_ENUM:
       case Types.NAMED_STRUCT:
@@ -756,38 +978,58 @@ public abstract class TypeResolver {
     return typeInfo;
   }
 
-  /**
-   * Read class info from buffer with TypeInfo cache. This version is faster than {@link
-   * #readTypeInfo(ReadContext)} because it uses the provided classInfoCache to reduce map lookups
-   * when reading class from binary.
-   *
-   * @param typeInfoCache cache for class info to speed up repeated reads
-   * @return the TypeInfo read from buffer
-   */
-  @CodegenInvoke
-  public final TypeInfo readTypeInfo(ReadContext readContext, TypeInfo typeInfoCache) {
+  private TypeInfo readTypeInfoForSkip(ReadContext readContext) {
     MemoryBuffer buffer = readContext.getBuffer();
     int typeId = buffer.readUInt8();
     TypeInfo typeInfo;
     switch (typeId) {
+      case Types.COMPATIBLE_STRUCT:
+        return readSharedClassTypeInfoForSkip(readContext);
       case Types.ENUM:
+        return getUnknownEnumTypeInfo();
+      case Types.UNION:
+        typeInfo = getInternalTypeInfoByTypeId(Types.UNION);
+        if (typeInfo != null) {
+          return typeInfo;
+        }
+        throwUnboundDynamicTypeError(typeId);
+        return null;
       case Types.STRUCT:
       case Types.EXT:
+        throw new DeserializationException(
+            "Cannot skip non-evolving unbound type " + typeId + " without schema metadata");
+      case Types.TYPED_ENUM:
+        {
+          int userTypeId = buffer.readVarUInt32();
+          TypeInfo registered = userTypeIdToTypeInfo.get(userTypeId);
+          return registered != null ? ensureSerializer(registered) : getUnknownEnumTypeInfo();
+        }
       case Types.TYPED_UNION:
-        typeInfo = readRegisteredTypeInfo(typeId, buffer.readVarUInt32(), typeInfoCache);
-        break;
-      case Types.COMPATIBLE_STRUCT:
-      case Types.NAMED_COMPATIBLE_STRUCT:
-        typeInfo = readSharedClassTypeInfo(readContext, null, typeInfoCache, null);
+        {
+          int userTypeId = buffer.readVarUInt32();
+          TypeInfo registered = userTypeIdToTypeInfo.get(userTypeId);
+          if (registered != null) {
+            return ensureSerializer(registered);
+          }
+          typeInfo = getInternalTypeInfoByTypeId(Types.UNION);
+          if (typeInfo != null) {
+            return typeInfo;
+          }
+          throwUnboundDynamicTypeError(typeId);
+          return null;
+        }
+      case Types.TYPED_STRUCT:
+      case Types.TYPED_EXT:
+        typeInfo = readRegisteredTypeInfo(typeId, buffer.readVarUInt32(), NIL_TYPE_INFO);
         break;
       case Types.NAMED_ENUM:
       case Types.NAMED_STRUCT:
       case Types.NAMED_EXT:
       case Types.NAMED_UNION:
         if (!metaContextShareEnabled) {
-          typeInfo = readTypeInfoFromBytes(readContext, typeInfoCache, typeId);
+          typeInfo = readTypeInfoFromBytesForSkip(readContext, typeId);
         } else {
-          typeInfo = readSharedClassTypeInfo(readContext, null, typeInfoCache, null);
+          return readSharedClassTypeInfoForSkip(readContext);
         }
         break;
       case Types.LIST:
@@ -799,74 +1041,150 @@ public abstract class TypeResolver {
       default:
         typeInfo = Objects.requireNonNull(getInternalTypeInfoByTypeId(typeId));
     }
-    if (typeInfo.serializer == null) {
-      typeInfo = ensureSerializerForTypeInfo(typeInfo);
+    return ensureSerializer(typeInfo);
+  }
+
+  private TypeInfo ensureSerializer(TypeInfo typeInfo) {
+    return typeInfo.serializer == null ? ensureSerializerForTypeInfo(typeInfo) : typeInfo;
+  }
+
+  private TypeInfo getUnknownEnumTypeInfo() {
+    TypeInfo info = classInfoMap.get(UnknownClass.UnknownEnum.class);
+    if (info == null || info.serializer == null) {
+      info =
+          new TypeInfo(
+              UnknownClass.UnknownEnum.class,
+              null,
+              null,
+              new UnknownClassSerializers.UnknownEnumSerializer(this),
+              Types.ENUM,
+              INVALID_USER_TYPE_ID,
+              Types.IDENTITY_UNBOUND);
+      classInfoMap.put(UnknownClass.UnknownEnum.class, info);
     }
-    return typeInfo;
+    return info;
+  }
+
+  private TypeInfo bindUnboundEnumTarget(TypeInfo expectedTypeInfo) {
+    if (Types.isEnumType(expectedTypeInfo.typeId) || expectedTypeInfo.type.isEnum()) {
+      return expectedTypeInfo;
+    }
+    throw new DeserializationException(
+        "Wire type ENUM (UNBOUND) does not match target " + expectedTypeInfo.type.getName());
+  }
+
+  private TypeInfo bindUnboundStructTarget(TypeInfo expectedTypeInfo) {
+    if (Types.isStructType(expectedTypeInfo.typeId)) {
+      return expectedTypeInfo;
+    }
+    throw new DeserializationException(
+        "Wire type STRUCT (UNBOUND) does not match target " + expectedTypeInfo.type.getName());
+  }
+
+  private TypeInfo bindUnboundExtTarget(TypeInfo expectedTypeInfo) {
+    if (Types.isExtType(expectedTypeInfo.typeId) || expectedTypeInfo.type.isArray()) {
+      return expectedTypeInfo;
+    }
+    throw new DeserializationException(
+        "Wire type EXT (UNBOUND) does not match target " + expectedTypeInfo.type.getName());
+  }
+
+  private TypeInfo bindUnboundUnionTarget(TypeInfo expectedTypeInfo) {
+    if (Types.isUnionType(expectedTypeInfo.typeId)
+        || org.apache.fory.type.union.Union.class.isAssignableFrom(expectedTypeInfo.type)) {
+      return expectedTypeInfo;
+    }
+    throw new DeserializationException(
+        "Wire type UNION (UNBOUND) does not match target " + expectedTypeInfo.type.getName());
+  }
+
+  private void throwUnboundDynamicTypeError(int typeId) {
+    String msg =
+        "Cannot deserialize unbound wire type "
+            + typeId
+            + " without a static target type. Pass the target Class/TypeRef to deserialize(...) "
+            + "or register the type.";
+    if (isCrossLanguage()) {
+      throw new ClassUnregisteredException(msg);
+    }
+    throw new InsecureException(msg);
   }
 
   /**
-   * Read class info from buffer with TypeInfoHolder cache. This version updates the classInfoHolder
-   * if the cache doesn't hit, allowing callers to maintain the cache across calls.
-   *
-   * @param classInfoHolder holder containing cache, will be updated on cache miss
-   * @return the TypeInfo read from buffer
+   * Rejects writing an unregistered {@code UNBOUND} subclass into a non-evolving typed field where
+   * the reader would bind the declared base class and leave subclass fields unread in the stream.
    */
   @CodegenInvoke
-  public final TypeInfo readTypeInfo(ReadContext readContext, TypeInfoHolder classInfoHolder) {
-    MemoryBuffer buffer = readContext.getBuffer();
-    int typeId = buffer.readUInt8();
-    TypeInfo cachedTypeInfo = classInfoHolder.typeInfo;
-    TypeInfo typeInfo;
-    switch (typeId) {
-      case Types.ENUM:
-      case Types.STRUCT:
-      case Types.EXT:
-      case Types.TYPED_UNION:
-        typeInfo = readRegisteredTypeInfo(typeId, buffer.readVarUInt32(), cachedTypeInfo);
-        break;
-      case Types.COMPATIBLE_STRUCT:
-      case Types.NAMED_COMPATIBLE_STRUCT:
-        typeInfo = readSharedClassTypeInfo(readContext, null, cachedTypeInfo, classInfoHolder);
-        return typeInfo.serializer == null ? ensureSerializerForTypeInfo(typeInfo) : typeInfo;
-      case Types.NAMED_ENUM:
-      case Types.NAMED_STRUCT:
-      case Types.NAMED_EXT:
-      case Types.NAMED_UNION:
-        if (!metaContextShareEnabled) {
-          typeInfo = readTypeInfoFromBytes(readContext, cachedTypeInfo, typeId);
-        } else {
-          typeInfo = readSharedClassTypeInfo(readContext, null, cachedTypeInfo, classInfoHolder);
-          return typeInfo.serializer == null ? ensureSerializerForTypeInfo(typeInfo) : typeInfo;
-        }
-        break;
-      case Types.LIST:
-        typeInfo = readListTypeInfo(readContext);
-        break;
-      case Types.TIMESTAMP:
-        typeInfo = readTimestampTypeInfo(readContext);
-        break;
-      default:
-        typeInfo = Objects.requireNonNull(getInternalTypeInfoByTypeId(typeId));
+  public final void checkNonEvolvingUnboundSubclass(
+      Class<?> declaredClass, TypeInfo actualTypeInfo) {
+    if (!isCompatible()
+        && actualTypeInfo.isUnbound()
+        && actualTypeInfo.type != declaredClass
+        && declaredClass != Object.class) {
+      throwNonEvolvingUnboundSubclassError(declaredClass, actualTypeInfo.type);
     }
-    // Do not return internal TypeInfo above before this check: lazy codegen can briefly clear a
-    // cached TypeInfo serializer while resolving recursive serializers.
-    if (typeInfo.serializer == null) {
-      typeInfo = ensureSerializerForTypeInfo(typeInfo);
+  }
+
+  private void throwNonEvolvingUnboundSubclassError(Class<?> declaredClass, Class<?> actualClass) {
+    String msg =
+        "Cannot serialize unregistered subclass "
+            + actualClass.getName()
+            + " for non-evolving declared field type "
+            + declaredClass.getName()
+            + ". Register "
+            + actualClass.getName()
+            + " or enable compatible mode.";
+    if (isCrossLanguage()) {
+      throw new ClassUnregisteredException(msg);
     }
-    if (typeInfo != cachedTypeInfo) {
-      classInfoHolder.typeInfo = typeInfo;
-    }
-    return typeInfo;
+    throw new InsecureException(msg);
   }
 
   private TypeInfo readRegisteredTypeInfo(int typeId, int userTypeId, TypeInfo cachedTypeInfo) {
     TypeInfo typeInfo = cachedTypeInfo;
     if (typeInfo.typeId != typeId || typeInfo.userTypeId != userTypeId) {
       typeInfo = userTypeIdToTypeInfo.get(userTypeId);
-      assert typeInfo != null;
+      if (typeInfo == null) {
+        String msg = "User type id " + Integer.toUnsignedString(userTypeId) + " is not registered";
+        if (isCrossLanguage()) {
+          throw new ClassUnregisteredException(msg);
+        }
+        throw new InsecureException(msg);
+      }
     }
     return typeInfo;
+  }
+
+  private TypeInfo readRegisteredTypeInfoForTarget(
+      int typeId, int userTypeId, TypeInfo expectedTypeInfo) {
+    if (expectedTypeInfo.typeId == typeId && expectedTypeInfo.userTypeId == userTypeId) {
+      return expectedTypeInfo;
+    }
+    TypeInfo registered = userTypeIdToTypeInfo.get(userTypeId);
+    if (registered != null) {
+      return registered;
+    }
+    // Asymmetric non-evolving registration: sender registered by ID, receiver did not register.
+    if (matchesNonEvolvingCategory(typeId, expectedTypeInfo)) {
+      return expectedTypeInfo;
+    }
+    throw new DeserializationException(
+        "Unregistered wire type "
+            + typeId
+            + " (userTypeId="
+            + Integer.toUnsignedString(userTypeId)
+            + ") does not match expected target "
+            + expectedTypeInfo.type.getName());
+  }
+
+  private static boolean matchesNonEvolvingCategory(int wireTypeId, TypeInfo expectedTypeInfo) {
+    int expectedTypeId = expectedTypeInfo.typeId;
+    int wireCategory = Types.stripUserIdentity(wireTypeId);
+    int expectedCategory = Types.stripUserIdentity(expectedTypeId);
+    if (wireCategory == expectedCategory) {
+      return true;
+    }
+    return Types.isStructType(wireTypeId) && Types.isStructType(expectedTypeId);
   }
 
   /**
@@ -903,25 +1221,94 @@ public abstract class TypeResolver {
     return loadBytesToTypeInfo(header, namespaceBytes, simpleClassNameBytes);
   }
 
+  private TypeInfo readTypeInfoFromBytesForTarget(
+      ReadContext readContext, TypeInfo expectedTypeInfo, int wireTypeId) {
+    MemoryBuffer buffer = readContext.getBuffer();
+    EncodedMetaString typeNameBytesCache = expectedTypeInfo.typeName;
+    EncodedMetaString namespaceBytes;
+    EncodedMetaString simpleClassNameBytes;
+    MetaStringReader metaStringReader = readContext.getMetaStringReader();
+    if (typeNameBytesCache != null) {
+      EncodedMetaString packageNameBytesCache = expectedTypeInfo.namespace;
+      namespaceBytes = metaStringReader.readMetaString(buffer, packageNameBytesCache);
+      assert packageNameBytesCache != null;
+      simpleClassNameBytes = metaStringReader.readMetaString(buffer, typeNameBytesCache);
+      if (typeNameBytesCache == simpleClassNameBytes && packageNameBytesCache == namespaceBytes) {
+        return expectedTypeInfo;
+      }
+    } else {
+      namespaceBytes = metaStringReader.readMetaString(buffer);
+      simpleClassNameBytes = metaStringReader.readMetaString(buffer);
+    }
+    TypeInfo resolved =
+        loadBytesToTypeInfoIfKnown(wireTypeId, namespaceBytes, simpleClassNameBytes);
+    if (resolved != null) {
+      return resolved;
+    }
+    // Asymmetric non-evolving registration: sender registered by name, receiver did not register.
+    if (matchesNonEvolvingCategory(wireTypeId, expectedTypeInfo)) {
+      return expectedTypeInfo;
+    }
+    return loadBytesToTypeInfo(wireTypeId, namespaceBytes, simpleClassNameBytes);
+  }
+
+  private TypeInfo readTypeInfoFromBytesForSkip(ReadContext readContext, int wireTypeId) {
+    MemoryBuffer buffer = readContext.getBuffer();
+    MetaStringReader metaStringReader = readContext.getMetaStringReader();
+    EncodedMetaString namespaceBytes = metaStringReader.readMetaString(buffer);
+    EncodedMetaString simpleClassNameBytes = metaStringReader.readMetaString(buffer);
+    TypeInfo resolved =
+        loadBytesToTypeInfoIfKnown(wireTypeId, namespaceBytes, simpleClassNameBytes);
+    if (resolved != null) {
+      return resolved;
+    }
+    if (wireTypeId == Types.NAMED_ENUM) {
+      return getUnknownEnumTypeInfo();
+    }
+    if (wireTypeId == Types.NAMED_UNION) {
+      TypeInfo unionInfo = getInternalTypeInfoByTypeId(Types.UNION);
+      if (unionInfo != null) {
+        return unionInfo;
+      }
+    }
+    return loadBytesToTypeInfo(wireTypeId, namespaceBytes, simpleClassNameBytes);
+  }
+
+  /**
+   * Resolves a wire `(namespace, typeName)` pair if it is already registered or loadable under
+   * non-strict native mode, returning {@code null} instead of throwing when unregistered so static
+   * target / compatible-skip callers can handle asymmetric registration without exception overhead.
+   */
+  protected TypeInfo loadBytesToTypeInfoIfKnown(
+      int typeId, EncodedMetaString namespaceBytes, EncodedMetaString simpleClassNameBytes) {
+    return null;
+  }
+
   public final TypeInfo readSharedClassMeta(ReadContext readContext, Class<?> targetClass) {
     return readSharedClassMeta(readContext, targetClass, null);
   }
 
   private TypeInfo readSharedClassMeta(
       ReadContext readContext, Class<?> targetClass, TypeInfo cachedTypeInfo) {
-    TypeInfo typeInfo = readSharedClassTypeInfo(readContext, targetClass, cachedTypeInfo, null);
+    TypeInfo typeInfo =
+        readSharedClassTypeInfoDynamic(readContext, cachedTypeInfo, null, targetClass);
     Class<?> readClass = typeInfo.getType();
-    if (targetClass != readClass) {
+    if (targetClass != null && targetClass != readClass) {
       return getTargetTypeInfo(typeInfo, targetClass);
     }
     return typeInfo;
   }
 
-  private TypeInfo readSharedClassTypeInfo(
+  private TypeInfo readSharedClassTypeInfoDynamic(
+      ReadContext readContext, TypeInfo cachedTypeInfo, TypeInfoHolder classInfoHolder) {
+    return readSharedClassTypeInfoDynamic(readContext, cachedTypeInfo, classInfoHolder, null);
+  }
+
+  private TypeInfo readSharedClassTypeInfoDynamic(
       ReadContext readContext,
-      Class<?> targetClass,
       TypeInfo cachedTypeInfo,
-      TypeInfoHolder classInfoHolder) {
+      TypeInfoHolder classInfoHolder,
+      Class<?> polymorphicTarget) {
     MemoryBuffer buffer = readContext.getBuffer();
     MetaReadContext metaReadContext = readContext.getMetaReadContext();
     assert metaReadContext != null : SET_META_READ_CONTEXT_MSG;
@@ -930,57 +1317,506 @@ public abstract class TypeResolver {
     int index = indexMarker >>> 1;
     TypeInfo typeInfo;
     if (isRef) {
-      // Reference to previously read type in this stream
       typeInfo = getMetaReadTypeInfo(metaReadContext, index);
-    } else {
-      // New type in stream, with optimized reuse by validated TypeDef header. A header-cache
-      // hit intentionally skips the body without rehashing: entries are published only after the
-      // TypeDef body has parsed successfully and matched the 52-bit metadata hash. Do not add
-      // body/hash/schema-limit/exact-local checks here; the header-miss path owns them before
-      // cache publish.
-      long header = buffer.readInt64();
-      long headerHash = TypeDef.headerHash(header);
-      typeInfo = null;
-      if (cachedTypeInfo != null) {
-        TypeDef cachedTypeDef = cachedTypeInfo.getTypeDef();
-        // The 52-bit hash is the schema identity. Low header bits describe only this frame and
-        // must not reopen validation of a concrete TypeInfo already bound by a checked miss.
-        if (cachedTypeDef != null && TypeDef.headerHash(cachedTypeDef.getId()) == headerHash) {
-          typeInfo = cachedTypeInfo;
-        }
+      if (typeInfo.isUnbound()) {
+        return handleDynamicUnboundSlot(typeInfo);
       }
-      if (typeInfo == null) {
-        typeInfo = extRegistry.typeInfoByHeaderHash.get(headerHash);
+      if (typeInfo.type == UnknownStruct.class && !config.deserializeUnknownClass()) {
+        throwUnregisteredDynamicWireType(typeInfo);
       }
-      boolean cacheTypeInfo = true;
-      if (typeInfo != null) {
-        TypeDef.skipTypeDef(buffer, header);
-      } else {
-        typeInfo = readSharedTypeDefInfo(buffer, header, headerHash, targetClass);
-        // Only the miss checks publication. Overflow owners must not enter depth or field
-        // hints, which would otherwise skip validation across roots outside the bounded cache.
-        cacheTypeInfo = extRegistry.typeInfoByHeaderHash.get(headerHash) == typeInfo;
-      }
-      if (cacheTypeInfo && typeInfo != cachedTypeInfo) {
-        // Hints retain the source owner, before any requested-target adaptation.
-        if (classInfoHolder == null) {
-          typeInfoCache[readContext.getDepth()] = typeInfo;
-        } else {
-          classInfoHolder.typeInfo = typeInfo;
-        }
-      }
-      // index == readTypeInfos.size() since types are written sequentially
-      metaReadContext.readTypeInfos.add(typeInfo);
+      return typeInfo;
     }
+    long header = buffer.readInt64();
+    long headerHash = TypeDef.headerHash(header);
+    typeInfo = null;
+    if (cachedTypeInfo != null && !cachedTypeInfo.isUnbound()) {
+      if (cachedTypeInfo.localHeaderHash == headerHash) {
+        typeInfo = cachedTypeInfo;
+      }
+    }
+    if (typeInfo == null) {
+      typeInfo = extRegistry.typeInfoByHeaderHash.get(headerHash);
+    }
+    boolean cacheTypeInfo = true;
+    if (typeInfo != null) {
+      TypeDef.skipTypeDef(buffer, header);
+      if (typeInfo.isUnbound()) {
+        addMetaReadTypeInfo(metaReadContext, typeInfo);
+        return handleDynamicUnboundSlot(typeInfo);
+      }
+      if (typeInfo.type == UnknownStruct.class && !config.deserializeUnknownClass()) {
+        addMetaReadTypeInfo(metaReadContext, typeInfo);
+        throwUnregisteredDynamicWireType(typeInfo);
+      }
+    } else {
+      typeInfo = readSharedTypeDefInfoDynamic(buffer, header, headerHash, polymorphicTarget);
+      if (typeInfo.isUnbound()) {
+        addMetaReadTypeInfo(metaReadContext, typeInfo);
+        return handleDynamicUnboundSlot(typeInfo);
+      }
+      if (typeInfo.type == UnknownStruct.class && !config.deserializeUnknownClass()) {
+        addMetaReadTypeInfo(metaReadContext, typeInfo);
+        throwUnregisteredDynamicWireType(typeInfo);
+      }
+      cacheTypeInfo = extRegistry.typeInfoByHeaderHash.get(headerHash) == typeInfo;
+    }
+    if (cacheTypeInfo && typeInfo != cachedTypeInfo) {
+      if (classInfoHolder == null) {
+        typeInfoCache[readContext.getDepth()] = typeInfo;
+      } else {
+        classInfoHolder.typeInfo = typeInfo;
+      }
+    }
+    addMetaReadTypeInfo(metaReadContext, typeInfo);
     return typeInfo;
   }
 
-  private TypeInfo readSharedTypeDefInfo(
+  private TypeInfo handleDynamicUnboundSlot(TypeInfo slot) {
+    if (config.isDeserializeUnknownClassExplicitlyEnabled()) {
+      return ensureUnknownStructSerializer(slot);
+    }
+    throwUnboundDynamicTypeError(Types.COMPATIBLE_STRUCT);
+    return null;
+  }
+
+  private void throwUnregisteredDynamicWireType(TypeInfo slot) {
+    String name = slot.typeDef != null ? slot.typeDef.getClassName() : "unknown";
+    if (isCrossLanguage()) {
+      throw new ClassUnregisteredException(name);
+    }
+    throw new InsecureException(String.format("Class %s is not registered.", name));
+  }
+
+  private TypeInfo readSharedClassTypeInfoForSkip(ReadContext readContext) {
+    MemoryBuffer buffer = readContext.getBuffer();
+    MetaReadContext metaReadContext = readContext.getMetaReadContext();
+    assert metaReadContext != null : SET_META_READ_CONTEXT_MSG;
+    int indexMarker = buffer.readVarUInt32Small14();
+    if ((indexMarker & 1) == 1) {
+      TypeInfo slot = getMetaReadTypeInfo(metaReadContext, indexMarker >>> 1);
+      return slot.isUnbound() ? ensureUnknownStructSerializer(slot) : ensureSerializer(slot);
+    }
+    long header = buffer.readInt64();
+    long headerHash = TypeDef.headerHash(header);
+    TypeInfo typeInfo = extRegistry.typeInfoByHeaderHash.get(headerHash);
+    if (typeInfo != null) {
+      TypeDef.skipTypeDef(buffer, header);
+      addMetaReadTypeInfo(metaReadContext, typeInfo);
+      return typeInfo.isUnbound()
+          ? ensureUnknownStructSerializer(typeInfo)
+          : ensureSerializer(typeInfo);
+    }
+    TypeDef cachedWireDef = sharedRegistry.remoteTypeDefByHeaderHash.get(headerHash);
+    if (cachedWireDef != null) {
+      TypeDef.skipTypeDef(buffer, header);
+      typeInfo =
+          cachedWireDef.isUnbound()
+              ? cacheWireUnboundTypeInfo(cachedWireDef, headerHash)
+              : buildCachedMetaSharedTypeInfo(cachedWireDef);
+      addMetaReadTypeInfo(metaReadContext, typeInfo);
+      return typeInfo.isUnbound()
+          ? ensureUnknownStructSerializer(typeInfo)
+          : ensureSerializer(typeInfo);
+    }
+    TypeDef remoteTypeDef = TypeDef.readTypeDef(this, buffer, header);
+    if (remoteTypeDef.isUnbound()) {
+      typeInfo =
+          buildCheckedUnboundWireTypeInfo(
+              remoteTypeDef, SharedRegistry.ANONYMOUS_UNBOUND_QUOTA_KEY);
+      addMetaReadTypeInfo(metaReadContext, typeInfo);
+      return ensureUnknownStructSerializer(typeInfo);
+    }
+    if (remoteTypeDef.getClassSpec().type == UnknownStruct.class) {
+      // Unregistered BY_ID/BY_NAME struct being skipped in a removed field: skip safely even if
+      // deserializeUnknownClass is false.
+      typeInfo = buildCheckedSkipUnknownTypeInfo(remoteTypeDef);
+      addMetaReadTypeInfo(metaReadContext, typeInfo);
+      return ensureSerializer(typeInfo);
+    }
+    typeInfo = buildCheckedMetaSharedTypeInfo(remoteTypeDef);
+    addMetaReadTypeInfo(metaReadContext, typeInfo);
+    return ensureSerializer(typeInfo);
+  }
+
+  private TypeInfo readSharedClassTypeInfoForTarget(
+      ReadContext readContext, TypeInfo expectedTypeInfo) {
+    MemoryBuffer buffer = readContext.getBuffer();
+    MetaReadContext metaReadContext = readContext.getMetaReadContext();
+    assert metaReadContext != null : SET_META_READ_CONTEXT_MSG;
+    int indexMarker = buffer.readVarUInt32Small14();
+    if ((indexMarker & 1) == 1) {
+      TypeInfo slot = getMetaReadTypeInfo(metaReadContext, indexMarker >>> 1);
+      long expectedHash = expectedTypeInfo.localHeaderHash;
+      // L0 back-ref hit: exact target match OR same 52-bit schema hash (handles Point2D/Vector2D
+      // hash sharing cleanly by returning expectedTypeInfo instead of slot).
+      if (slot == expectedTypeInfo
+          || (expectedHash != -1L && slot.localHeaderHash == expectedHash)) {
+        return expectedTypeInfo.serializer == null
+            ? ensureSerializerForTypeInfo(expectedTypeInfo)
+            : expectedTypeInfo;
+      }
+      return resolveTargetFromSlot(slot, expectedTypeInfo);
+    }
+    long header = buffer.readInt64();
+    long headerHash = TypeDef.headerHash(header);
+    // L0 inline local hit: 1 primitive compare, skip body, 0 map lookup, 0 allocation.
+    if (headerHash == expectedTypeInfo.localHeaderHash) {
+      TypeDef.skipTypeDef(buffer, header);
+      addMetaReadTypeInfo(metaReadContext, expectedTypeInfo);
+      return expectedTypeInfo.serializer == null
+          ? ensureSerializerForTypeInfo(expectedTypeInfo)
+          : expectedTypeInfo;
+    }
+    // L2 per-target adapted hit: tiny primitive-long linear array on expectedTypeInfo (0 alloc).
+    TypeInfo.AdaptedTypeInfo[] adapted = expectedTypeInfo.adaptedByHash;
+    if (adapted != null) {
+      for (int i = 0; i < adapted.length; i++) {
+        TypeInfo.AdaptedTypeInfo entry = adapted[i];
+        if (entry.headerHash == headerHash) {
+          TypeDef.skipTypeDef(buffer, header);
+          addMetaReadTypeInfo(metaReadContext, entry.wireTypeInfo);
+          TypeInfo result = entry.adaptedTypeInfo;
+          return result.serializer == null ? ensureSerializerForTypeInfo(result) : result;
+        }
+      }
+    }
+    return readSharedClassTypeInfoForTargetSlow(
+        readContext, buffer, metaReadContext, header, headerHash, expectedTypeInfo);
+  }
+
+  private TypeInfo readSharedClassTypeInfoForTargetSlow(
+      ReadContext readContext,
+      MemoryBuffer buffer,
+      MetaReadContext metaReadContext,
+      long header,
+      long headerHash,
+      TypeInfo expectedTypeInfo) {
+    Class<?> targetClass = expectedTypeInfo.type;
+    // Lazily populate localHeaderHash once on first read for this target so all later reads hit L0.
+    if (expectedTypeInfo.localHeaderHash == -1L
+        && !UnknownClass.class.isAssignableFrom(TypeUtils.getComponentIfArray(targetClass))
+        && !targetClass.isInterface()
+        && (targetClass.isEnum() || !ReflectionUtils.isAbstract(targetClass))) {
+      TypeDef localDef = ensureLocalTypeDef(expectedTypeInfo);
+      if (localDef != null && expectedTypeInfo.localHeaderHash == headerHash) {
+        TypeDef.skipTypeDef(buffer, header);
+        // Publish concrete local owner to hash cache ONLY when registered (non-UNBOUND); UNBOUND
+        // concrete classes must never occupy the global hash map (Point2D vs Vector2D isolation).
+        if (!expectedTypeInfo.isUnbound()) {
+          extRegistry.typeInfoByHeaderHash.put(headerHash, expectedTypeInfo);
+        }
+        addMetaReadTypeInfo(metaReadContext, expectedTypeInfo);
+        return ensureSerializer(expectedTypeInfo);
+      }
+    }
+    // Check L1 resolver-local checked wire cache.
+    TypeInfo wireTypeInfo = extRegistry.typeInfoByHeaderHash.get(headerHash);
+    if (wireTypeInfo != null) {
+      TypeDef.skipTypeDef(buffer, header);
+      addMetaReadTypeInfo(metaReadContext, wireTypeInfo);
+      return adaptWireTypeInfoToTarget(wireTypeInfo, expectedTypeInfo, headerHash, true);
+    }
+    // Check L1 SharedRegistry checked remote wire cache.
+    TypeDef sharedWireDef = sharedRegistry.remoteTypeDefByHeaderHash.get(headerHash);
+    if (sharedWireDef != null) {
+      TypeDef.skipTypeDef(buffer, header);
+      wireTypeInfo =
+          sharedWireDef.isUnbound()
+              ? cacheWireUnboundTypeInfo(sharedWireDef, headerHash)
+              : buildCachedMetaSharedTypeInfo(sharedWireDef);
+      addMetaReadTypeInfo(metaReadContext, wireTypeInfo);
+      return adaptWireTypeInfoToTarget(wireTypeInfo, expectedTypeInfo, headerHash, true);
+    }
+    // Cold miss: parse, validate flags/limits/52-bit hash, and check policy.
+    TypeDef remoteTypeDef = TypeDef.readTypeDef(this, buffer, header);
+    boolean cacheable;
+    if (remoteTypeDef.isUnbound()) {
+      wireTypeInfo = buildCheckedUnboundWireTypeInfo(remoteTypeDef, targetClass);
+      cacheable = extRegistry.typeInfoByHeaderHash.get(headerHash) == wireTypeInfo;
+    } else {
+      Class<?> resolvedWireClass = loadClassIfKnown(remoteTypeDef.getClassSpec());
+      if (resolvedWireClass == null) {
+        // Asymmetric registration: sender sent BY_NAME or unregistered BY_ID, receiver did not
+        // register the wire type, and caller supplied a concrete target. Do not load unknown
+        // class names; validate kind compatibility and adapt field metadata to targetClass.
+        if (!remoteTypeDef.isStructSchemaKind()
+            && !matchesNonEvolvingCategory(remoteTypeDef.getClassSpec().typeId, expectedTypeInfo)) {
+          throw new DeserializationException(
+              "Remote metadata type "
+                  + remoteTypeDef.getClassName()
+                  + " does not match expected type "
+                  + targetClass.getName());
+        }
+        wireTypeInfo = buildCheckedSkipUnknownTypeInfo(remoteTypeDef);
+        cacheable = extRegistry.typeInfoByHeaderHash.get(headerHash) == wireTypeInfo;
+      } else {
+        checkTargetTypeDefForConcreteTarget(remoteTypeDef, resolvedWireClass, expectedTypeInfo);
+        wireTypeInfo = buildCheckedMetaSharedTypeInfo(remoteTypeDef);
+        cacheable = extRegistry.typeInfoByHeaderHash.get(headerHash) == wireTypeInfo;
+        if (cacheable && !wireTypeInfo.isUnbound() && wireTypeInfo.type != UnknownStruct.class) {
+          typeInfoCache[readContext.getDepth()] = wireTypeInfo;
+        }
+      }
+    }
+    addMetaReadTypeInfo(metaReadContext, wireTypeInfo);
+    return adaptWireTypeInfoToTarget(wireTypeInfo, expectedTypeInfo, headerHash, cacheable);
+  }
+
+  private TypeInfo resolveTargetFromSlot(TypeInfo slot, TypeInfo expectedTypeInfo) {
+    long slotHash = slot.localHeaderHash;
+    if (expectedTypeInfo.localHeaderHash == -1L) {
+      ensureLocalTypeDef(expectedTypeInfo);
+      if (slotHash != -1L && expectedTypeInfo.localHeaderHash == slotHash) {
+        return ensureSerializer(expectedTypeInfo);
+      }
+    }
+    if (slotHash != -1L) {
+      TypeInfo.AdaptedTypeInfo[] adapted = expectedTypeInfo.adaptedByHash;
+      if (adapted != null) {
+        for (int i = 0; i < adapted.length; i++) {
+          TypeInfo.AdaptedTypeInfo entry = adapted[i];
+          if (entry.headerHash == slotHash) {
+            TypeInfo result = entry.adaptedTypeInfo;
+            return result.serializer == null ? ensureSerializerForTypeInfo(result) : result;
+          }
+        }
+      }
+    }
+    boolean cacheable =
+        slotHash != -1L
+            && (slot.type != UnknownStruct.class
+                || extRegistry.typeInfoByHeaderHash.get(slotHash) == slot);
+    return adaptWireTypeInfoToTarget(slot, expectedTypeInfo, slotHash, cacheable);
+  }
+
+  private TypeInfo adaptWireTypeInfoToTarget(
+      TypeInfo wireTypeInfo, TypeInfo expectedTypeInfo, long headerHash, boolean cacheable) {
+    Class<?> targetClass = expectedTypeInfo.type;
+    Class<?> wireClass = wireTypeInfo.type;
+    // Polymorphic or exact registered match ONLY when wire carried an explicit identity
+    // (BY_ID/BY_NAME). An UNBOUND slot carries no nominal class identity and always binds to
+    // targetClass.
+    if (!wireTypeInfo.isUnbound()
+        && wireClass != null
+        && (wireClass == targetClass
+            || (!UnknownClass.isUnknowClass(wireClass)
+                && targetClass.isAssignableFrom(wireClass)))) {
+      TypeInfo resolved = ensureSerializer(wireTypeInfo);
+      if (cacheable && headerHash != -1L) {
+        putAdaptedTypeInfo(expectedTypeInfo, headerHash, wireTypeInfo, resolved);
+      }
+      return resolved;
+    }
+    TypeDef remoteTypeDef = wireTypeInfo.typeDef;
+    if (remoteTypeDef == null) {
+      throw new DeserializationException(
+          "Remote metadata type "
+              + (wireClass == null ? "unknown" : wireClass.getName())
+              + " does not match expected type "
+              + targetClass.getName());
+    }
+    // Identity-only non-struct NAMED_* TypeDef with unregistered remote name: asymmetric fallback
+    // to expectedTypeInfo if category matches.
+    if (!remoteTypeDef.isStructSchemaKind()) {
+      if (wireClass == UnknownStruct.class
+          && matchesNonEvolvingCategory(remoteTypeDef.getClassSpec().typeId, expectedTypeInfo)) {
+        TypeInfo resolved = ensureSerializer(expectedTypeInfo);
+        if (cacheable && headerHash != -1L) {
+          putAdaptedTypeInfo(expectedTypeInfo, headerHash, wireTypeInfo, resolved);
+        }
+        return resolved;
+      }
+      throw new DeserializationException(
+          "Remote metadata type "
+              + (wireClass == null ? remoteTypeDef.getClassName() : wireClass.getName())
+              + " does not match expected type "
+              + targetClass.getName());
+    }
+    // Non-evolving NAMED_STRUCT identity-only TypeDef (0 fields): bind directly to targetClass
+    // when fields are absent and target is a struct.
+    if (!remoteTypeDef.isCompatible() && remoteTypeDef.getFieldsInfo().isEmpty()) {
+      TypeInfo resolved = ensureSerializer(expectedTypeInfo);
+      if (cacheable && headerHash != -1L) {
+        putAdaptedTypeInfo(expectedTypeInfo, headerHash, wireTypeInfo, resolved);
+      }
+      return resolved;
+    }
+    // Isomorphic fast-path promotion: if remote fields match targetClass's local schema
+    // field-for-field (typical for asymmetric registration), bind targetClass's fast direct
+    // serializer instead of generating a compatible adapter.
+    TypeDef localTypeDef = ensureLocalTypeDef(expectedTypeInfo);
+    TypeInfo localWithSerializer = ensureSerializer(expectedTypeInfo);
+    if (localTypeDef != null
+        && isStructSerializer(localWithSerializer.serializer)
+        && remoteTypeDef.isIsomorphicFields(localTypeDef, isCrossLanguage())) {
+      if (cacheable && headerHash != -1L) {
+        putAdaptedTypeInfo(expectedTypeInfo, headerHash, wireTypeInfo, localWithSerializer);
+      }
+      return localWithSerializer;
+    }
+    TypeInfo adapted =
+        getMetaSharedTypeInfo(
+            remoteTypeDef.replaceRootClassTo(this, targetClass), targetClass, cacheable);
+    adapted = ensureSerializer(adapted);
+    if (cacheable && headerHash != -1L) {
+      putAdaptedTypeInfo(expectedTypeInfo, headerHash, wireTypeInfo, adapted);
+    }
+    return adapted;
+  }
+
+  private void putAdaptedTypeInfo(
+      TypeInfo targetTypeInfo, long headerHash, TypeInfo wireTypeInfo, TypeInfo adaptedTypeInfo) {
+    TypeInfo.AdaptedTypeInfo[] existing = targetTypeInfo.adaptedByHash;
+    int maxVersions = config.maxSchemaVersionsPerType();
+    if (existing != null) {
+      for (int i = 0; i < existing.length; i++) {
+        if (existing[i].headerHash == headerHash) {
+          return;
+        }
+      }
+      if (existing.length >= maxVersions) {
+        return;
+      }
+      TypeInfo.AdaptedTypeInfo[] next = new TypeInfo.AdaptedTypeInfo[existing.length + 1];
+      System.arraycopy(existing, 0, next, 0, existing.length);
+      next[existing.length] =
+          new TypeInfo.AdaptedTypeInfo(headerHash, wireTypeInfo, adaptedTypeInfo);
+      targetTypeInfo.adaptedByHash = next;
+    } else {
+      targetTypeInfo.adaptedByHash =
+          new TypeInfo.AdaptedTypeInfo[] {
+            new TypeInfo.AdaptedTypeInfo(headerHash, wireTypeInfo, adaptedTypeInfo)
+          };
+    }
+  }
+
+  private TypeDef ensureLocalTypeDef(TypeInfo typeInfo) {
+    TypeDef typeDef = typeInfo.typeDef;
+    if (typeDef != null) {
+      return typeDef;
+    }
+    Class<?> cls = typeInfo.type;
+    if (cls == null
+        || UnknownClass.class.isAssignableFrom(TypeUtils.getComponentIfArray(cls))
+        || cls.isInterface()
+        || (!cls.isEnum() && ReflectionUtils.isAbstract(cls))) {
+      return null;
+    }
+    if (typeInfo.serializer == null) {
+      typeInfo = ensureSerializerForTypeInfo(typeInfo);
+    }
+    if (typeInfo.typeDef != null) {
+      return typeInfo.typeDef;
+    }
+    return buildTypeDef(typeInfo);
+  }
+
+  private TypeInfo cacheWireUnboundTypeInfo(TypeDef wireTypeDef, long headerHash) {
+    TypeInfo existing = extRegistry.typeInfoByHeaderHash.get(headerHash);
+    if (existing != null) {
+      return existing;
+    }
+    TypeInfo wireInfo =
+        new TypeInfo(
+            UnknownStruct.class,
+            null,
+            null,
+            null,
+            wireTypeDef.getClassSpec().typeId,
+            INVALID_USER_TYPE_ID,
+            Types.IDENTITY_UNBOUND);
+    wireInfo.setTypeDef(wireTypeDef);
+    extRegistry.typeInfoByHeaderHash.put(headerHash, wireInfo);
+    return wireInfo;
+  }
+
+  private TypeInfo buildCheckedUnboundWireTypeInfo(TypeDef remoteTypeDef, Object quotaKey) {
+    long headerHash = TypeDef.headerHash(remoteTypeDef.getId());
+    TypeInfo wireInfo =
+        new TypeInfo(
+            UnknownStruct.class,
+            null,
+            null,
+            null,
+            remoteTypeDef.getClassSpec().typeId,
+            INVALID_USER_TYPE_ID,
+            Types.IDENTITY_UNBOUND);
+    wireInfo.setTypeDef(remoteTypeDef);
+    if (!sharedRegistry.canCacheRemoteTypeDef(remoteTypeDef, quotaKey)) {
+      return wireInfo;
+    }
+    TypeDef cached = sharedRegistry.getOrCreateRemoteTypeDef(remoteTypeDef, quotaKey);
+    if (cached != remoteTypeDef) {
+      return cacheWireUnboundTypeInfo(cached, headerHash);
+    }
+    if (sharedRegistry.remoteTypeDefByHeaderHash.containsKey(headerHash)) {
+      extRegistry.typeInfoByHeaderHash.put(headerHash, wireInfo);
+    }
+    return wireInfo;
+  }
+
+  private TypeInfo buildCheckedSkipUnknownTypeInfo(TypeDef remoteTypeDef) {
+    long headerHash = TypeDef.headerHash(remoteTypeDef.getId());
+    Object quotaKey = remoteTypeKey(remoteTypeDef);
+    TypeInfo wireInfo =
+        new TypeInfo(
+            UnknownStruct.class,
+            null,
+            null,
+            new UnknownClassSerializers.UnknownStructSerializer(this, remoteTypeDef),
+            remoteTypeDef.getClassSpec().typeId,
+            remoteTypeDef.getClassSpec().userTypeId,
+            remoteTypeDef.getClassSpec().identityKind);
+    wireInfo.setTypeDef(remoteTypeDef);
+    if (!sharedRegistry.canCacheRemoteTypeDef(remoteTypeDef, quotaKey)) {
+      return wireInfo;
+    }
+    TypeDef cached = sharedRegistry.getOrCreateRemoteTypeDef(remoteTypeDef, quotaKey);
+    if (cached != remoteTypeDef) {
+      return buildCachedMetaSharedTypeInfo(cached);
+    }
+    if (sharedRegistry.remoteTypeDefByHeaderHash.containsKey(headerHash)) {
+      extRegistry.typeInfoByHeaderHash.put(headerHash, wireInfo);
+    }
+    return wireInfo;
+  }
+
+  private TypeInfo ensureUnknownStructSerializer(TypeInfo slot) {
+    if (slot.type == UnknownStruct.class && slot.serializer != null) {
+      return slot;
+    }
+    TypeDef td = slot.typeDef;
+    if (td == null) {
+      throwUnboundDynamicTypeError(Types.COMPATIBLE_STRUCT);
+    }
+    if (slot.type == UnknownStruct.class) {
+      slot.setSerializer(this, new UnknownClassSerializers.UnknownStructSerializer(this, td));
+      return slot;
+    }
+    // Slot was an L0 concrete UNBOUND TypeInfo (e.g., Point2D) referenced from a removed field or
+    // explicit UnknownStruct dynamic read; materialize an UnknownStruct wrapper without mutating
+    // the local Point2D TypeInfo.
+    TypeInfo skipInfo =
+        new TypeInfo(
+            UnknownStruct.class,
+            null,
+            null,
+            new UnknownClassSerializers.UnknownStructSerializer(this, td),
+            Types.COMPATIBLE_STRUCT,
+            INVALID_USER_TYPE_ID,
+            Types.IDENTITY_UNBOUND);
+    skipInfo.setTypeDef(td);
+    return skipInfo;
+  }
+
+  private TypeInfo readSharedTypeDefInfoDynamic(
       MemoryBuffer buffer, long header, long headerHash, Class<?> targetClass) {
     TypeDef typeDef = sharedRegistry.remoteTypeDefByHeaderHash.get(headerHash);
     if (typeDef != null) {
       TypeDef.skipTypeDef(buffer, header);
-      return buildCachedMetaSharedTypeInfo(typeDef);
+      return typeDef.isUnbound()
+          ? cacheWireUnboundTypeInfo(typeDef, headerHash)
+          : buildCachedMetaSharedTypeInfo(typeDef);
     }
     // Local schema resolution belongs to a cache miss. Repeating it before the cache lookups
     // sends every scoped read through the shared TypeDef maps, even after all types are known.
@@ -992,6 +1828,9 @@ public abstract class TypeResolver {
       }
     }
     typeDef = TypeDef.readTypeDef(this, buffer, header);
+    if (typeDef.isUnbound()) {
+      return buildCheckedUnboundWireTypeInfo(typeDef, SharedRegistry.ANONYMOUS_UNBOUND_QUOTA_KEY);
+    }
     // The target check is needed only for a newly parsed TypeDef, before it can be
     // cached or counted. Cache hits were already accepted; the caller applies target
     // adaptation after resolving TypeInfo.
@@ -999,6 +1838,19 @@ public abstract class TypeResolver {
       checkTargetTypeDef(typeDef, targetClass);
     }
     return buildCheckedMetaSharedTypeInfo(typeDef);
+  }
+
+  private void addMetaReadTypeInfo(MetaReadContext metaReadContext, TypeInfo typeInfo) {
+    if (!config.isScopedMetaShareEnabled()
+        && metaReadContext.readTypeInfos.size >= MAX_UNSCOPED_META_READ_SLOTS) {
+      throwMetaReadSlotLimitExceeded();
+    }
+    metaReadContext.readTypeInfos.add(typeInfo);
+  }
+
+  private static void throwMetaReadSlotLimitExceeded() {
+    throw new InsecureException(
+        "Unscoped MetaReadContext exceeded maximum slot limit " + MAX_UNSCOPED_META_READ_SLOTS);
   }
 
   private static TypeInfo getMetaReadTypeInfo(MetaReadContext metaReadContext, int index) {
@@ -1038,6 +1890,52 @@ public abstract class TypeResolver {
               + readClass.getName()
               + " does not match expected type "
               + targetClass.getName());
+    }
+  }
+
+  private void checkTargetTypeDefForConcreteTarget(
+      TypeDef typeDef, Class<?> readClass, TypeInfo expectedTypeInfo) {
+    Class<?> targetClass = expectedTypeInfo.type;
+    checkClassForDeserialization(readClass);
+    if (!typeDef.isStructSchemaKind()
+        && readClass != targetClass
+        && !targetClass.isAssignableFrom(readClass)) {
+      if (readClass == UnknownStruct.class
+          && matchesNonEvolvingCategory(typeDef.getClassSpec().typeId, expectedTypeInfo)) {
+        return;
+      }
+      throw new ForyException(
+          "Remote metadata type "
+              + readClass.getName()
+              + " does not match expected type "
+              + targetClass.getName());
+    }
+  }
+
+  private Class<?> loadClassIfKnown(ClassSpec classSpec) {
+    if (classSpec.type != null) {
+      return classSpec.type == UnknownStruct.class ? null : classSpec.type;
+    }
+    String className = classSpec.entireClassName;
+    Class<?> cls = extRegistry.registeredClasses.get(className);
+    if (cls != null) {
+      return cls;
+    }
+    if (isCrossLanguage() || config.requireClassRegistration()) {
+      if (!isCrossLanguage() && DefaultJdkClassAllowList.contains(className)) {
+        return loadClass(classSpec);
+      }
+      return null;
+    }
+    if (!checkType(className)) {
+      throw new InsecureException(
+          String.format("Class %s is forbidden for deserialization.", className));
+    }
+    DisallowedList.checkNotInDisallowedList(className);
+    try {
+      return loadClassFromLoader(className);
+    } catch (IllegalStateException e) {
+      return null;
     }
   }
 
@@ -1175,11 +2073,16 @@ public abstract class TypeResolver {
 
   private TypeInfo cacheMetaSharedTypeInfo(TypeDef typeDef, Class<?> cls) {
     TypeInfo typeInfo = createMetaSharedTypeInfo(typeDef, cls, true);
-    extRegistry.typeInfoByHeaderHash.put(TypeDef.headerHash(typeDef.getId()), typeInfo);
+    if (cls == UnknownStruct.class || (!typeInfo.isUnbound() && !typeDef.isUnbound())) {
+      extRegistry.typeInfoByHeaderHash.put(TypeDef.headerHash(typeDef.getId()), typeInfo);
+    }
     return typeInfo;
   }
 
   private TypeInfo getOrCreateLocalTypeInfo(TypeDef localTypeDef, Class<?> cls) {
+    if (localTypeDef.isUnbound()) {
+      return createMetaSharedTypeInfo(localTypeDef, cls, true);
+    }
     long headerHash = TypeDef.headerHash(localTypeDef.getId());
     TypeInfo typeInfo = extRegistry.typeInfoByHeaderHash.get(headerHash);
     // Reuse the source schema owner across scoped reads. Target adaptations are cached separately
@@ -1290,8 +2193,14 @@ public abstract class TypeResolver {
       Serializer<?> serializer = newMetaSharedExtSerializer(cls, typeDef, localTypeInfo);
       if (serializer != null) {
         TypeInfo typeInfo =
-            new TypeInfo(this, cls, null, localTypeInfo.typeId, typeDef.getClassSpec().userTypeId);
-        typeInfo.typeDef = typeDef;
+            new TypeInfo(
+                this,
+                cls,
+                null,
+                localTypeInfo.typeId,
+                typeDef.getClassSpec().userTypeId,
+                localTypeInfo.getIdentityKind());
+        typeInfo.setTypeDef(typeDef);
         typeInfo.setSerializer(this, serializer);
         return typeInfo;
       }
@@ -1299,22 +2208,39 @@ public abstract class TypeResolver {
     }
     Integer classId = extRegistry.registeredClassIdMap.get(cls);
     int typeId;
-    if (classId != null) {
+    byte identityKind;
+    if (cls == UnknownStruct.class) {
+      typeId =
+          typeDef.getClassSpec().typeId != Types.UNKNOWN
+              ? typeDef.getClassSpec().typeId
+              : Types.COMPATIBLE_STRUCT;
+      identityKind = typeDef.getClassSpec().identityKind;
+    } else if (classId != null) {
       TypeInfo registeredInfo = classInfoMap.get(cls);
       if (registeredInfo == null) {
         registeredInfo = getTypeInfo(cls);
       }
       typeId = registeredInfo.typeId;
+      identityKind = registeredInfo.getIdentityKind();
     } else {
       TypeInfo cachedInfo = classInfoMap.get(cls);
       if (cachedInfo != null) {
         typeId = cachedInfo.typeId;
+        identityKind = cachedInfo.getIdentityKind();
       } else {
         typeId = buildUnregisteredTypeId(cls, null);
+        identityKind =
+            (isCrossLanguage() || config.requireClassRegistration())
+                ? Types.IDENTITY_UNBOUND
+                : Types.IDENTITY_BY_NAME;
       }
     }
-    TypeInfo typeInfo = new TypeInfo(this, cls, null, typeId, typeDef.getClassSpec().userTypeId);
-    typeInfo.typeDef = typeDef;
+    if (typeDef.isUnbound()) {
+      identityKind = Types.IDENTITY_UNBOUND;
+    }
+    TypeInfo typeInfo =
+        new TypeInfo(this, cls, null, typeId, typeDef.getClassSpec().userTypeId, identityKind);
+    typeInfo.setTypeDef(typeDef);
     if (UnknownClass.class.isAssignableFrom(TypeUtils.getComponentIfArray(cls))) {
       if (cls == UnknownStruct.class) {
         typeInfo.setSerializer(
@@ -1330,7 +2256,7 @@ public abstract class TypeResolver {
       }
       return typeInfo;
     }
-    if (clz.isArray() || cls.isEnum()) {
+    if (clz.isArray() || cls.isEnum() || typeDef.isIdentityOnly()) {
       return getTypeInfo(cls);
     }
     if (ReflectionUtils.isAbstract(cls) || cls.isInterface()) {
@@ -1441,20 +2367,46 @@ public abstract class TypeResolver {
     return CodecUtils.loadOrGenStaticCompatibleCodecClass(this, cls, typeDef);
   }
 
-  protected int buildUnregisteredTypeId(Class<?> cls, Serializer<?> serializer) {
+  protected int buildNamedTypeId(Class<?> cls, Serializer<?> serializer) {
     if (cls.isEnum()) {
       return Types.NAMED_ENUM;
+    }
+    if (Union.class.isAssignableFrom(cls)) {
+      return Types.NAMED_UNION;
     }
     if (serializer != null && !isStructSerializer(serializer)) {
       return Types.NAMED_EXT;
     }
     if (useStructEvolution(cls, isCompatible() && metaContextShareEnabled)) {
-      return Types.NAMED_COMPATIBLE_STRUCT;
+      return Types.COMPATIBLE_STRUCT;
     }
     return Types.NAMED_STRUCT;
   }
 
-  protected boolean useStructEvolution(Class<?> cls, boolean inheritedEvolutionEnabled) {
+  protected int buildUnboundTypeId(Class<?> cls, Serializer<?> serializer) {
+    if (cls.isEnum()) {
+      return Types.ENUM;
+    }
+    if (Union.class.isAssignableFrom(cls)) {
+      return Types.UNION;
+    }
+    if (serializer != null && !isStructSerializer(serializer)) {
+      return Types.EXT;
+    }
+    if (useStructEvolution(cls, isCompatible() && metaContextShareEnabled)) {
+      return Types.COMPATIBLE_STRUCT;
+    }
+    return Types.STRUCT;
+  }
+
+  protected int buildUnregisteredTypeId(Class<?> cls, Serializer<?> serializer) {
+    if (isCrossLanguage() || config.requireClassRegistration()) {
+      return buildUnboundTypeId(cls, serializer);
+    }
+    return buildNamedTypeId(cls, serializer);
+  }
+
+  public boolean useStructEvolution(Class<?> cls, boolean inheritedEvolutionEnabled) {
     Evolution evolution = getStructEvolution(cls);
     if (evolution == Evolution.DISABLED) {
       return false;
@@ -1720,7 +2672,40 @@ public abstract class TypeResolver {
   public GenericType getGenericTypeInStruct(Class<?> cls, String genericTypeStr) {
     Map<String, GenericType> map =
         extRegistry.classGenericTypes.computeIfAbsent(cls, this::buildGenericMap);
-    return map.getOrDefault(genericTypeStr, OBJECT_GENERIC_TYPE);
+    GenericType genericType = map.get(genericTypeStr);
+    if (genericType != null) {
+      return genericType;
+    }
+    if (genericTypeStr.indexOf('#') >= 0) {
+      genericType = map.get(stripTypeExtMetaFromKey(genericTypeStr));
+      if (genericType != null) {
+        return genericType;
+      }
+    }
+    return OBJECT_GENERIC_TYPE;
+  }
+
+  private static String stripTypeExtMetaFromKey(String key) {
+    StringBuilder sb = new StringBuilder(key.length());
+    int i = 0;
+    int len = key.length();
+    while (i < len) {
+      char c = key.charAt(i);
+      if (c == '#') {
+        i++;
+        while (i < len) {
+          char m = key.charAt(i);
+          if (m == '<' || m == '>' || m == ',' || m == '[') {
+            break;
+          }
+          i++;
+        }
+      } else {
+        sb.append(c);
+        i++;
+      }
+    }
+    return sb.toString();
   }
 
   public abstract void initialize();
@@ -1737,6 +2722,11 @@ public abstract class TypeResolver {
   }
 
   public final TypeDef cacheTypeDef(TypeDef typeDef) {
+    if (typeDef.isUnbound()) {
+      // UNBOUND local classes with identical schemas (e.g. Point2D vs Vector2D) share the same
+      // 52-bit hash and must not collide in SharedRegistry's hash-keyed local TypeDef cache.
+      return typeDef;
+    }
     return sharedRegistry.getOrCreateTypeDef(typeDef);
   }
 
@@ -1751,6 +2741,9 @@ public abstract class TypeResolver {
   }
 
   private static Object remoteTypeKey(TypeDef typeDef) {
+    if (typeDef.isUnbound()) {
+      return SharedRegistry.ANONYMOUS_UNBOUND_QUOTA_KEY;
+    }
     if (typeDef.isNamed()) {
       return typeDef.getClassSpec().entireClassName;
     }
@@ -2066,8 +3059,11 @@ public abstract class TypeResolver {
   protected final Serializer<?> newSerializer(
       Class<?> cls, Class<? extends Serializer> serializerClass) {
     if (StaticGeneratedStructSerializer.class.isAssignableFrom(serializerClass)) {
+      TypeDef localTypeDef = isShareMeta() ? getTypeDef(cls, true) : null;
       return newStaticGeneratedStructSerializer(
-          serializerClass, cls, isShareMeta() ? getTypeDef(cls, true) : null);
+          serializerClass,
+          cls,
+          localTypeDef != null && !localTypeDef.isIdentityOnly() ? localTypeDef : null);
     }
     return Serializers.newSerializer(this, cls, serializerClass);
   }
@@ -2332,7 +3328,11 @@ public abstract class TypeResolver {
     if (map.containsKey(typeKey)) {
       return;
     }
-    map.put(typeKey, buildGenericType(typeRef));
+    GenericType built = buildGenericType(typeRef);
+    map.put(typeKey, built);
+    if (typeRef.hasTypeExtMeta()) {
+      map.putIfAbsent(TypeRef.of(typeRef.getType()).getTypeKey(), built);
+    }
     Class<?> rawType = typeRef.getRawType();
     if (TypeUtils.isMap(rawType)) {
       Tuple2<TypeRef<?>, TypeRef<?>> kvTypes = TypeUtils.getMapKeyValueType(typeRef);
@@ -2344,6 +3344,10 @@ public abstract class TypeResolver {
     } else if (rawType.isArray()) {
       TypeRef<?> arrayComponent = TypeUtils.getArrayComponent(typeRef);
       buildGenericMap(map, arrayComponent);
+    } else if (typeRef.hasExplicitTypeArguments()) {
+      for (TypeRef<?> arg : typeRef.getTypeArguments()) {
+        buildGenericMap(map, arg);
+      }
     }
   }
 

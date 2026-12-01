@@ -73,6 +73,8 @@ public class XlangBenchmark {
 
     public Fory foryWriter;
     public Fory foryReader;
+    public Fory foryUnregisteredWriter;
+    public Fory foryUnregisteredReader;
     public boolean schemaMismatch;
 
     public NumericStruct numericStruct;
@@ -85,9 +87,11 @@ public class XlangBenchmark {
     public byte[] foryNumericStructBytes;
     public byte[] forySampleBytes;
     public byte[] foryMediaContentBytes;
+    public byte[] foryMediaContentUnregisteredBytes;
     public byte[] foryNumericStructListBytes;
     public byte[] forySampleListBytes;
     public byte[] foryMediaContentListBytes;
+    public byte[] foryMediaContentListUnregisteredBytes;
 
     public byte[] protobufNumericStructBytes;
     public byte[] protobufSampleBytes;
@@ -121,6 +125,8 @@ public class XlangBenchmark {
       } else {
         foryReader = foryWriter;
       }
+      foryUnregisteredWriter = newBenchmarkFory(codegen);
+      foryUnregisteredReader = schemaMismatch ? newBenchmarkFory(codegen) : foryUnregisteredWriter;
 
       numericStruct = createNumericStruct();
       sample = createSample();
@@ -132,9 +138,11 @@ public class XlangBenchmark {
       foryNumericStructBytes = foryWriter.serialize(numericStruct);
       forySampleBytes = foryWriter.serialize(sample);
       foryMediaContentBytes = foryWriter.serialize(mediaContent);
+      foryMediaContentUnregisteredBytes = foryUnregisteredWriter.serialize(mediaContent);
       foryNumericStructListBytes = foryWriter.serialize(numericStructList);
       forySampleListBytes = foryWriter.serialize(sampleList);
       foryMediaContentListBytes = foryWriter.serialize(mediaContentList);
+      foryMediaContentListUnregisteredBytes = foryUnregisteredWriter.serialize(mediaContentList);
 
       if (!schemaMismatch) {
         protobufNumericStructBytes = toFixedProto(numericStruct).toByteArray();
@@ -173,6 +181,9 @@ public class XlangBenchmark {
         verifySchemaMismatch();
       } else {
         foryReader.deserialize(foryNumericStructBytes);
+        foryUnregisteredReader.deserialize(foryMediaContentUnregisteredBytes, MediaContent.class);
+        foryUnregisteredReader.deserialize(
+            foryMediaContentListUnregisteredBytes, MediaContentList.class);
         fromProtoStruct(protobufNumericStructBytes);
         fromFlatBufferNumericStruct(flatbufferNumericStructBuffer);
       }
@@ -359,6 +370,17 @@ public class XlangBenchmark {
   }
 
   @Benchmark
+  public Object BM_Fory_MediaContent_Unregistered_Serialize(XlangState state) {
+    return state.foryUnregisteredWriter.serialize(state.mediaContent);
+  }
+
+  @Benchmark
+  public Object BM_Fory_MediaContent_Unregistered_Deserialize(XlangState state) {
+    return state.foryUnregisteredReader.deserialize(
+        state.foryMediaContentUnregisteredBytes, MediaContent.class);
+  }
+
+  @Benchmark
   public Object BM_Protobuf_MediaContent_Serialize(XlangState state) {
     rejectNonForySchemaMismatch();
     return toProto(state.mediaContent).toByteArray();
@@ -458,6 +480,17 @@ public class XlangBenchmark {
   @Benchmark
   public Object BM_Fory_MediaContentList_Deserialize(XlangState state) {
     return state.foryReader.deserialize(state.foryMediaContentListBytes);
+  }
+
+  @Benchmark
+  public Object BM_Fory_MediaContentList_Unregistered_Serialize(XlangState state) {
+    return state.foryUnregisteredWriter.serialize(state.mediaContentList);
+  }
+
+  @Benchmark
+  public Object BM_Fory_MediaContentList_Unregistered_Deserialize(XlangState state) {
+    return state.foryUnregisteredReader.deserialize(
+        state.foryMediaContentListUnregisteredBytes, MediaContentList.class);
   }
 
   @Benchmark
