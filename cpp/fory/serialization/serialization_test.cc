@@ -575,7 +575,7 @@ TEST(SerializationTest, DateExposesDaysSinceEpochAccessorAndRoundTrips) {
 
   std::vector<uint8_t> bytes = std::move(serialize_result).value();
   Buffer expected;
-  expected.write_uint8(0b1);
+  expected.write_uint8(0x41);
   expected.write_int8(NOT_NULL_VALUE_FLAG);
   expected.write_uint8(static_cast<uint8_t>(TypeId::DATE));
   expected.write_var_int64(-1);
@@ -663,7 +663,7 @@ TEST(SerializationTest, DecimalRejectsNonCanonicalBigPayloads) {
       Fory::builder().xlang(true).compatible(false).track_ref(false).build();
 
   Buffer zero_big_encoding;
-  zero_big_encoding.write_uint8(0b1);
+  zero_big_encoding.write_uint8(0x41);
   zero_big_encoding.write_int8(NOT_NULL_VALUE_FLAG);
   zero_big_encoding.write_uint8(static_cast<uint8_t>(TypeId::DECIMAL));
   zero_big_encoding.write_var_int32(0);
@@ -677,7 +677,7 @@ TEST(SerializationTest, DecimalRejectsNonCanonicalBigPayloads) {
       std::string::npos);
 
   Buffer trailing_zero_payload;
-  trailing_zero_payload.write_uint8(0b1);
+  trailing_zero_payload.write_uint8(0x41);
   trailing_zero_payload.write_int8(NOT_NULL_VALUE_FLAG);
   trailing_zero_payload.write_uint8(static_cast<uint8_t>(TypeId::DECIMAL));
   trailing_zero_payload.write_var_int32(0);
@@ -1019,7 +1019,7 @@ TEST(SerializationTest, EnumSerializesOrdinalValue) {
   ASSERT_GE(bytes.size(), 1 + 1 + 1 + 1 + 1);
   size_t offset = 1;
   EXPECT_EQ(bytes[offset], static_cast<uint8_t>(NOT_NULL_VALUE_FLAG));
-  EXPECT_EQ(bytes[offset + 1], static_cast<uint8_t>(TypeId::ENUM));
+  EXPECT_EQ(bytes[offset + 1], static_cast<uint8_t>(TypeId::TYPED_ENUM));
   EXPECT_EQ(bytes[offset + 2], 1);
   // Ordinal 2 encoded as varuint32 is just 1 byte with value 2
   EXPECT_EQ(bytes[offset + 3], 2);
@@ -1039,7 +1039,7 @@ TEST(SerializationTest, OldEnumSerializesOrdinalValue) {
   ASSERT_GE(bytes.size(), 1 + 1 + 1 + 1 + 1);
   size_t offset = 1;
   EXPECT_EQ(bytes[offset], static_cast<uint8_t>(NOT_NULL_VALUE_FLAG));
-  EXPECT_EQ(bytes[offset + 1], static_cast<uint8_t>(TypeId::ENUM));
+  EXPECT_EQ(bytes[offset + 1], static_cast<uint8_t>(TypeId::TYPED_ENUM));
   EXPECT_EQ(bytes[offset + 2], 1);
   // Ordinal 2 encoded as varuint32 is just 1 byte with value 2
   EXPECT_EQ(bytes[offset + 3], 2);
@@ -1059,7 +1059,7 @@ TEST(SerializationTest, EnumOrdinalMappingHandlesNonZeroStart) {
   ASSERT_GE(bytes.size(), 1 + 1 + 1 + 1 + 1);
   size_t offset = 1;
   EXPECT_EQ(bytes[offset], static_cast<uint8_t>(NOT_NULL_VALUE_FLAG));
-  EXPECT_EQ(bytes[offset + 1], static_cast<uint8_t>(TypeId::ENUM));
+  EXPECT_EQ(bytes[offset + 1], static_cast<uint8_t>(TypeId::TYPED_ENUM));
   EXPECT_EQ(bytes[offset + 2], 1);
   // Ordinal 0 encoded as varuint32 is just 1 byte with value 0
   EXPECT_EQ(bytes[offset + 3], 0);
@@ -1104,7 +1104,7 @@ TEST(SerializationTest, SparseEnumSerializesExplicitValue) {
   ASSERT_GE(bytes.size(), 1 + 1 + 1 + 1 + 2);
   size_t offset = 1;
   EXPECT_EQ(bytes[offset], static_cast<uint8_t>(NOT_NULL_VALUE_FLAG));
-  EXPECT_EQ(bytes[offset + 1], static_cast<uint8_t>(TypeId::ENUM));
+  EXPECT_EQ(bytes[offset + 1], static_cast<uint8_t>(TypeId::TYPED_ENUM));
   EXPECT_EQ(bytes[offset + 2], 1);
   EXPECT_EQ(bytes[offset + 3], 0x80);
   EXPECT_EQ(bytes[offset + 4], 0x40);
@@ -1129,7 +1129,7 @@ TEST(SerializationTest, OldEnumOrdinalMappingHandlesNonZeroStart) {
   ASSERT_GE(bytes.size(), 1 + 1 + 1 + 1 + 1);
   size_t offset = 1;
   EXPECT_EQ(bytes[offset], static_cast<uint8_t>(NOT_NULL_VALUE_FLAG));
-  EXPECT_EQ(bytes[offset + 1], static_cast<uint8_t>(TypeId::ENUM));
+  EXPECT_EQ(bytes[offset + 1], static_cast<uint8_t>(TypeId::TYPED_ENUM));
   EXPECT_EQ(bytes[offset + 2], 1);
   // Ordinal 0 encoded as varuint32 is just 1 byte with value 0
   EXPECT_EQ(bytes[offset + 3], 0);
@@ -1255,7 +1255,7 @@ TEST(SerializationTest, RootHeaderUsesXlangBitZero) {
   ASSERT_TRUE(bytes_result.ok())
       << "Serialization failed: " << bytes_result.error().to_string();
   ASSERT_FALSE(bytes_result.value().empty());
-  EXPECT_EQ(bytes_result.value()[0], 0x01);
+  EXPECT_EQ(bytes_result.value()[0], 0x41);
 }
 
 TEST(SerializationTest, DeserializeRejectsRootHeaderReservedBits) {
@@ -1265,7 +1265,7 @@ TEST(SerializationTest, DeserializeRejectsRootHeaderReservedBits) {
       << "Serialization failed: " << bytes_result.error().to_string();
 
   std::vector<uint8_t> bytes = bytes_result.value();
-  bytes[0] = 0x05;
+  bytes[0] = 0x45;
   auto result = fory.deserialize<int32_t>(bytes.data(), bytes.size());
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code(), ErrorCode::InvalidData);
@@ -1278,7 +1278,7 @@ TEST(SerializationTest, DeserializeRejectsOutOfBandRootHeader) {
       << "Serialization failed: " << bytes_result.error().to_string();
 
   std::vector<uint8_t> bytes = bytes_result.value();
-  bytes[0] = 0x03;
+  bytes[0] = 0x43;
   auto result = fory.deserialize<int32_t>(bytes.data(), bytes.size());
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code(), ErrorCode::InvalidData);
@@ -1340,7 +1340,7 @@ static std::vector<uint8_t> make_remote_type_meta(const std::string &type_name,
   fields.emplace_back(
       field, FieldType(static_cast<uint32_t>(TypeId::VARINT32), false));
   TypeMeta meta =
-      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::NAMED_STRUCT),
+      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT),
                             "example", type_name, true, 0, std::move(fields));
   auto bytes = meta.to_bytes();
   EXPECT_TRUE(bytes.ok()) << "TypeMeta serialization failed: "
@@ -1475,7 +1475,7 @@ read_collection_owner_mismatch(ReadContext &ctx,
   Buffer frame;
   frame.write_var_uint32(1);
   frame.write_uint8(COLL_IS_SAME_TYPE);
-  frame.write_uint8(static_cast<uint8_t>(TypeId::NAMED_STRUCT));
+  frame.write_uint8(static_cast<uint8_t>(TypeId::COMPATIBLE_STRUCT));
   frame.write_var_uint32(marker);
   if ((marker & 1) == 0) {
     frame.write_bytes(remote_type_meta.data(),
@@ -1500,7 +1500,7 @@ read_map_owner_mismatch(ReadContext &ctx,
   frame.write_var_uint32(1);
   frame.write_uint8(DECL_KEY_TYPE);
   frame.write_uint8(1);
-  frame.write_uint8(static_cast<uint8_t>(TypeId::NAMED_STRUCT));
+  frame.write_uint8(static_cast<uint8_t>(TypeId::COMPATIBLE_STRUCT));
   frame.write_var_uint32(marker);
   if ((marker & 1) == 0) {
     frame.write_bytes(remote_type_meta.data(),
@@ -1702,16 +1702,18 @@ TEST(SerializationTest, ExpectedLocalTypeMetaStaysRootLocal) {
   check_local_hit(ext_info.value());
   check_local_hit(union_info.value());
 
+  // Fory 2.0 rejects wire TypeMeta whose category conflicts with a locally
+  // registered type of the same name.
   auto enum_remote = append_and_read_type_meta(
       ctx, make_remote_non_struct_type_meta(TypeId::NAMED_EXT, "ExpectedEnum"));
-  EXPECT_TRUE(enum_remote.ok()) << enum_remote.error().to_string();
+  EXPECT_FALSE(enum_remote.ok());
   auto ext_remote = append_and_read_type_meta(
       ctx, make_remote_non_struct_type_meta(TypeId::NAMED_ENUM, "ExpectedExt"));
-  EXPECT_TRUE(ext_remote.ok()) << ext_remote.error().to_string();
+  EXPECT_FALSE(ext_remote.ok());
   auto union_remote = append_and_read_type_meta(
       ctx,
       make_remote_non_struct_type_meta(TypeId::NAMED_EXT, "ExpectedUnion"));
-  EXPECT_TRUE(union_remote.ok()) << union_remote.error().to_string();
+  EXPECT_FALSE(union_remote.ok());
 }
 
 TEST(SerializationTest, LocalTypeMetaPrecedesRemoteCache) {
@@ -1786,12 +1788,12 @@ TEST(SerializationTest, StaticTypeMetaChecksOwner) {
   expect_static_meta_cold_mismatch<SignedScopedStatus>(ctx, enum_b.value());
   auto enum_remote = append_and_read_type_meta(
       ctx, make_remote_non_struct_type_meta(TypeId::NAMED_EXT, "EnumB"));
-  EXPECT_TRUE(enum_remote.ok()) << enum_remote.error().to_string();
+  EXPECT_FALSE(enum_remote.ok());
 
   expect_static_meta_cold_mismatch<UnionA>(ctx, union_b.value());
   auto union_remote = append_and_read_type_meta(
       ctx, make_remote_non_struct_type_meta(TypeId::NAMED_EXT, "UnionB"));
-  EXPECT_TRUE(union_remote.ok()) << union_remote.error().to_string();
+  EXPECT_FALSE(union_remote.ok());
 }
 
 TEST(SerializationTest, CachedTypeMetaChecksOwner) {
@@ -1954,12 +1956,26 @@ TEST(SerializationTest, ExactLocalNonStructTypeMetaBypassesLimit) {
   ASSERT_TRUE(local_type_info.ok()) << local_type_info.error().to_string();
   std::vector<uint8_t> exact = local_type_info.value()->type_def;
   ReadContext ctx(fory.config(), fory.type_resolver().clone());
+  auto ctx_local_type_info =
+      ctx.type_resolver().get_type_info<SignedScopedStatus>();
+  ASSERT_TRUE(ctx_local_type_info.ok());
 
   auto first = append_and_read_type_meta(ctx, exact);
   ASSERT_TRUE(first.ok()) << first.error().to_string();
+  EXPECT_EQ(first.value(), ctx_local_type_info.value());
+  // Exact local hit must not publish into remote checked cache, so a corrupted
+  // body with the same top-52 hash is still parsed and rejected.
+  auto forged = make_type_meta_hash_frame(
+      exact, static_cast<uint32_t>(exact.size() - sizeof(uint64_t) + 1));
+  Buffer forged_buf(forged);
+  ctx.reset();
+  ctx.attach(forged_buf);
+  EXPECT_FALSE(ctx.read_type_meta().ok());
+  ctx.detach();
+  // Mismatched category under the registered name is rejected.
   auto second = append_and_read_type_meta(
       ctx, make_remote_non_struct_type_meta(TypeId::NAMED_EXT, "SharedEnum"));
-  ASSERT_TRUE(second.ok()) << second.error().to_string();
+  EXPECT_FALSE(second.ok());
 }
 
 TEST(SerializationTest, ExactLocalNamedUnionTypeMetaBypassesLimit) {
@@ -1975,12 +1991,22 @@ TEST(SerializationTest, ExactLocalNamedUnionTypeMetaBypassesLimit) {
   std::vector<uint8_t> exact = local_type_info.value()->type_def;
   ASSERT_FALSE(exact.empty());
   ReadContext ctx(fory.config(), fory.type_resolver().clone());
+  auto ctx_local_type_info = ctx.type_resolver().get_type_info<LocalUnion>();
+  ASSERT_TRUE(ctx_local_type_info.ok());
 
   auto first = append_and_read_type_meta(ctx, exact);
   ASSERT_TRUE(first.ok()) << first.error().to_string();
+  EXPECT_EQ(first.value(), ctx_local_type_info.value());
+  auto forged = make_type_meta_hash_frame(
+      exact, static_cast<uint32_t>(exact.size() - sizeof(uint64_t) + 1));
+  Buffer forged_buf(forged);
+  ctx.reset();
+  ctx.attach(forged_buf);
+  EXPECT_FALSE(ctx.read_type_meta().ok());
+  ctx.detach();
   auto second = append_and_read_type_meta(
       ctx, make_remote_non_struct_type_meta(TypeId::NAMED_EXT, "SharedUnion"));
-  ASSERT_TRUE(second.ok()) << second.error().to_string();
+  EXPECT_FALSE(second.ok());
 }
 
 TEST(SerializationTest, RemoteSchemaLimitKeepsUnknownTypesSeparate) {
@@ -2076,8 +2102,8 @@ TEST(SerializationTest, LocalTypeMetaFinalizationIgnoresReceiveBodyLimit) {
 
 TEST(SerializationTest, TypeMetaRejectsOverConsumedDeclaredSize) {
   TypeMeta meta =
-      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::STRUCT), "", "S",
-                            false, 1, std::vector<FieldInfo>{});
+      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT),
+                            "", "S", false, 1, std::vector<FieldInfo>{});
   auto bytes_result = meta.to_bytes();
   ASSERT_TRUE(bytes_result.ok())
       << "TypeMeta serialization failed: " << bytes_result.error().to_string();
@@ -2102,8 +2128,9 @@ TEST(SerializationTest, TypeMetaHeaderUses52BitMetadataHash) {
   std::vector<FieldInfo> fields;
   fields.emplace_back(
       "value", FieldType(static_cast<uint32_t>(TypeId::VARINT32), false));
-  TypeMeta meta = TypeMeta::from_fields(static_cast<uint32_t>(TypeId::STRUCT),
-                                        "", "S", false, 1, std::move(fields));
+  TypeMeta meta =
+      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT),
+                            "", "S", false, 1, std::move(fields));
   auto bytes_result = meta.to_bytes();
   ASSERT_TRUE(bytes_result.ok())
       << "TypeMeta serialization failed: " << bytes_result.error().to_string();
@@ -2126,8 +2153,7 @@ TEST(SerializationTest, TypeMetaHeaderUses52BitMetadataHash) {
   ASSERT_GT(meta_size, 0);
   uint8_t body_header = bytes[sizeof(uint64_t)];
   EXPECT_EQ(body_header & 0x80, 0x80);
-  EXPECT_EQ(body_header & 0x40, 0);
-  EXPECT_EQ(body_header & 0x20, 0);
+  EXPECT_EQ((body_header >> 5) & 0x03, 1); // IdentityKind::BY_ID
   EXPECT_EQ(body_header & 0x1F, 1);
 
   std::vector<uint8_t> parse_bytes = bytes;
@@ -2143,7 +2169,8 @@ TEST(SerializationTest, TypeMetaParsesDeepFieldTypeIteratively) {
   constexpr uint64_t kMetaSizeMask = 0xff;
 
   Buffer body;
-  body.write_uint8(0x81);
+  // bit7=1 (field-bearing), identity_kind=01 (BY_ID), num_fields=1 -> 0xA1
+  body.write_uint8(0xA1);
   body.write_var_uint32(1);
   body.write_uint8(0xc0);
   body.write_uint8(static_cast<uint8_t>(TypeId::LIST));
@@ -2193,7 +2220,7 @@ TEST(SerializationTest, TypeMetaParsesDeepFieldTypeIteratively) {
 
 TEST(SerializationTest, TypeMetaCannotReadPastDeclaredBody) {
   Buffer body;
-  body.write_uint8(0x81);
+  body.write_uint8(0xA1);
   body.write_var_uint32(1);
   body.write_uint8(0xc0);
   body.write_uint8(static_cast<uint8_t>(TypeId::LIST));
@@ -2231,8 +2258,9 @@ TEST(SerializationTest, TypeMetaRejectsMaxTypeFields) {
       "first", FieldType(static_cast<uint32_t>(TypeId::VARINT32), false));
   fields.emplace_back(
       "second", FieldType(static_cast<uint32_t>(TypeId::VARINT32), false));
-  TypeMeta meta = TypeMeta::from_fields(static_cast<uint32_t>(TypeId::STRUCT),
-                                        "", "S", false, 1, std::move(fields));
+  TypeMeta meta =
+      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT),
+                            "", "S", false, 1, std::move(fields));
   auto bytes_result = meta.to_bytes();
   ASSERT_TRUE(bytes_result.ok())
       << "TypeMeta serialization failed: " << bytes_result.error().to_string();
@@ -2253,8 +2281,9 @@ TEST(SerializationTest, TypeMetaRejectsMaxTypeMetaBytes) {
   std::vector<FieldInfo> fields;
   fields.emplace_back(
       "value", FieldType(static_cast<uint32_t>(TypeId::VARINT32), false));
-  TypeMeta meta = TypeMeta::from_fields(static_cast<uint32_t>(TypeId::STRUCT),
-                                        "", "S", false, 1, std::move(fields));
+  TypeMeta meta =
+      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT),
+                            "", "S", false, 1, std::move(fields));
   auto bytes_result = meta.to_bytes();
   ASSERT_TRUE(bytes_result.ok())
       << "TypeMeta serialization failed: " << bytes_result.error().to_string();
@@ -2273,8 +2302,8 @@ TEST(SerializationTest, TypeMetaRejectsMaxTypeMetaBytes) {
 
 TEST(SerializationTest, TypeMetaRejectsBodyOnlyHeaderHash) {
   TypeMeta meta =
-      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::STRUCT), "", "S",
-                            false, 1, std::vector<FieldInfo>{});
+      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT),
+                            "", "S", false, 1, std::vector<FieldInfo>{});
   auto bytes_result = meta.to_bytes();
   ASSERT_TRUE(bytes_result.ok())
       << "TypeMeta serialization failed: " << bytes_result.error().to_string();
@@ -2302,8 +2331,8 @@ TEST(SerializationTest, TypeMetaRejectsBodyOnlyHeaderHash) {
 
 TEST(SerializationTest, TypeMetaNonStructHeaderUsesDenseKindCode) {
   TypeMeta meta =
-      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::ENUM), "", "E", false,
-                            7, std::vector<FieldInfo>{});
+      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::NAMED_ENUM), "pkg",
+                            "E", true, 0, std::vector<FieldInfo>{});
   auto bytes_result = meta.to_bytes();
   ASSERT_TRUE(bytes_result.ok())
       << "TypeMeta serialization failed: " << bytes_result.error().to_string();
@@ -2315,13 +2344,14 @@ TEST(SerializationTest, TypeMetaNonStructHeaderUsesDenseKindCode) {
   Buffer buffer(bytes);
   auto parsed = TypeMeta::from_bytes(buffer, nullptr);
   ASSERT_TRUE(parsed.ok()) << parsed.error().to_string();
-  EXPECT_EQ(parsed.value()->get_type_id(), static_cast<uint32_t>(TypeId::ENUM));
+  EXPECT_EQ(parsed.value()->get_type_id(),
+            static_cast<uint32_t>(TypeId::NAMED_ENUM));
 }
 
 TEST(SerializationTest, TypeMetaRejectsNonStructReservedKindBits) {
   TypeMeta meta =
-      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::ENUM), "", "E", false,
-                            7, std::vector<FieldInfo>{});
+      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::NAMED_ENUM), "pkg",
+                            "E", true, 0, std::vector<FieldInfo>{});
   auto bytes_result = meta.to_bytes();
   ASSERT_TRUE(bytes_result.ok())
       << "TypeMeta serialization failed: " << bytes_result.error().to_string();
@@ -2345,8 +2375,8 @@ TEST(SerializationTest, TypeMetaRejectsNonStructReservedKindBits) {
 
 TEST(SerializationTest, TypeMetaRejectsReservedHeaderBits) {
   TypeMeta meta =
-      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::STRUCT), "", "S",
-                            false, 1, std::vector<FieldInfo>{});
+      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT),
+                            "", "S", false, 1, std::vector<FieldInfo>{});
   auto bytes_result = meta.to_bytes();
   ASSERT_TRUE(bytes_result.ok())
       << "TypeMeta serialization failed: " << bytes_result.error().to_string();
@@ -2365,8 +2395,8 @@ TEST(SerializationTest, TypeMetaRejectsReservedHeaderBits) {
 
 TEST(SerializationTest, TypeMetaRejectsUnsupportedCompressedHeader) {
   TypeMeta meta =
-      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::STRUCT), "", "S",
-                            false, 1, std::vector<FieldInfo>{});
+      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT),
+                            "", "S", false, 1, std::vector<FieldInfo>{});
   auto bytes_result = meta.to_bytes();
   ASSERT_TRUE(bytes_result.ok())
       << "TypeMeta serialization failed: " << bytes_result.error().to_string();
@@ -2385,8 +2415,8 @@ TEST(SerializationTest, TypeMetaRejectsUnsupportedCompressedHeader) {
 
 TEST(SerializationTest, TypeMetaRejectsBodyHashMismatchAfterParse) {
   TypeMeta meta =
-      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::STRUCT), "", "S",
-                            false, 1, std::vector<FieldInfo>{});
+      TypeMeta::from_fields(static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT),
+                            "", "S", false, 1, std::vector<FieldInfo>{});
   auto bytes_result = meta.to_bytes();
   ASSERT_TRUE(bytes_result.ok())
       << "TypeMeta serialization failed: " << bytes_result.error().to_string();

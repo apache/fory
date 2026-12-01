@@ -304,24 +304,17 @@ public:
 
   /// Fastest path - write struct type_id directly without any lookups.
   /// Use this when the type_id is already known (e.g., from a cache).
-  /// Only for STRUCT types (not NAMED_STRUCT, COMPATIBLE_STRUCT, etc.)
+  /// Only for STRUCT / TYPED_STRUCT types (not NAMED_STRUCT or
+  /// COMPATIBLE_STRUCT).
   ///
   /// @param type_id The pre-computed Fory type_id
   inline void write_struct_type_id_direct(uint32_t type_id,
                                           uint32_t user_type_id) {
     buffer_.write_uint8(static_cast<uint8_t>(type_id));
-    switch (static_cast<TypeId>(type_id)) {
-    case TypeId::ENUM:
-    case TypeId::STRUCT:
-    case TypeId::COMPATIBLE_STRUCT:
-    case TypeId::EXT:
-    case TypeId::TYPED_UNION:
+    if (is_typed_user_type(static_cast<TypeId>(type_id))) {
       FORY_CHECK(user_type_id != kInvalidUserTypeId)
-          << "User type id is required for struct type";
+          << "User type id is required for typed user type";
       buffer_.write_var_uint32(user_type_id);
-      break;
-    default:
-      break;
     }
   }
 
@@ -333,13 +326,18 @@ public:
   /// Looks up the type info and delegates to write_any_type_info.
   Result<void, Error> write_enum_type_info(const std::type_index &type);
 
-  /// write type info for a registered enum type using TypeInfo pointer.
-  /// Avoids type_index creation and lookup overhead.
+  /// write type info for an enum type (registered or UNBOUND) using TypeInfo*.
   Result<void, Error> write_enum_type_info(const TypeInfo *type_info);
 
-  /// write type info for a registered enum type using compile-time type lookup.
-  /// Faster than the std::type_index version - uses type_index<E>().
+  /// write type info for an enum type (registered or UNBOUND) via O(1) slot.
   template <typename E> Result<void, Error> write_enum_type_info();
+
+  /// write type info for an extension type (registered or UNBOUND) via O(1)
+  /// slot.
+  template <typename T> Result<void, Error> write_ext_type_info();
+
+  /// write type info for a union type (registered or UNBOUND) via O(1) slot.
+  template <typename T> Result<void, Error> write_union_type_info();
 
   /// reset context for reuse.
   void reset();
@@ -630,6 +628,42 @@ public:
   /// Read enum type info without a statically declared C++ owner.
   Result<const TypeInfo *, Error> read_enum_type_info(uint32_t base_type_id);
 
+  /// Read compatible struct metadata for static target T using L0/L1/L2 caches.
+  /// Returns nullptr on exact local match (L0 hit, L2 isomorphic promotion, or
+  /// non-evolving wire struct) so caller reads directly via fast path.
+  /// On error, sets `error` and returns nullptr.
+  template <typename T>
+  FORY_ALWAYS_INLINE const TypeInfo *
+  read_compatible_struct_meta_for(Error &error);
+
+  /// Adapt a pre-read wire TypeInfo (e.g. from a homogeneous collection/map
+  /// header) for static struct target T via L2 cache.
+  /// Returns nullptr when exact local layout applies; sets `error` on conflict.
+  template <typename T>
+  FORY_ALWAYS_INLINE const TypeInfo *
+  adapt_struct_meta_for(const TypeInfo *wire_type_info, Error &error);
+
+  /// Read and validate non-compatible struct type info for static target T
+  /// (accepts UNBOUND STRUCT and non-conflicting TYPED_STRUCT / NAMED_STRUCT).
+  template <typename T>
+  FORY_ALWAYS_INLINE void
+  read_non_compatible_struct_type_info_for(Error &error);
+
+  /// Read and validate enum type info for static target E (registered or
+  /// UNBOUND).
+  template <typename E>
+  FORY_ALWAYS_INLINE void read_enum_type_info_for(Error &error);
+
+  /// Read and validate ext type info for static target T (registered or
+  /// UNBOUND).
+  template <typename T>
+  FORY_ALWAYS_INLINE void read_ext_type_info_for(Error &error);
+
+  /// Read and validate union type info for static target T (registered or
+  /// UNBOUND).
+  template <typename T>
+  FORY_ALWAYS_INLINE void read_union_type_info_for(Error &error);
+
   /// Read TypeMeta inline using streaming protocol.
   /// Reads index marker: if LSB=0, reads new TypeDef inline; if LSB=1, returns
   /// reference.
@@ -644,9 +678,10 @@ public:
   /// This mirrors Rust's read_any_type_info implementation.
   ///
   /// Handles different type categories:
-  /// - COMPATIBLE_STRUCT/NAMED_COMPATIBLE_STRUCT: read meta_index
-  /// - NAMED_ENUM/NAMED_STRUCT/NAMED_EXT: read namespace/type_name
-  ///   (as raw strings if share_meta is disabled, or meta_index if enabled)
+  /// - COMPATIBLE_STRUCT: read meta_index
+  /// - NAMED_ENUM/NAMED_STRUCT/NAMED_EXT/NAMED_UNION: read namespace/type_name
+  ///   (as raw strings if compatible/share_meta is disabled, or identity-only
+  ///   meta_index if enabled)
   /// - Other types: look up by type_id
   ///
   /// @return const pointer to TypeInfo for the read type, or error
@@ -675,18 +710,44 @@ private:
   struct ReadTypeInfo {
     const TypeInfo *type_info;
     const TypeInfo *concrete_owner;
+    bool wire_is_cached = true;
   };
 
   struct CachedTypeInfo {
     TypeInfo type_info;
     const TypeInfo *concrete_owner = nullptr;
+    bool wire_is_cached = true;
   };
 
+  const TypeInfo *read_compatible_struct_meta_slot(LocalTypeSlot &slot,
+                                                   Error &error);
+  const TypeInfo *read_compatible_struct_meta_inline(LocalTypeSlot &slot,
+                                                     Error &error);
+  const TypeInfo *adapt_struct_meta_slot(LocalTypeSlot &slot,
+                                         const TypeInfo *wire_type_info,
+                                         bool wire_is_cached, Error &error);
+  void read_non_compatible_struct_type_info_slot(const LocalTypeSlot &slot,
+                                                 Error &error);
+  void read_user_type_info_slot(const LocalTypeSlot &slot, TypeId unbound_tid,
+                                TypeId typed_tid, TypeId named_tid,
+                                Error &error);
+  void validate_typed_wire_identity(const LocalTypeSlot &slot, TypeId wire_tid,
+                                    uint32_t remote_uid, Error &error);
+  void validate_named_wire_identity(const LocalTypeSlot &slot, TypeId wire_tid,
+                                    const std::string &ns,
+                                    const std::string &name, Error &error);
+  void read_named_wire_identity_meta(const LocalTypeSlot &slot, TypeId wire_tid,
+                                     Error &error);
   Result<const TypeInfo *, Error>
   read_enum_type_info_owner(const TypeInfo *expected_type_info,
                             uint32_t base_type_id);
   Result<const TypeInfo *, Error>
   read_type_meta_owner(const TypeInfo *expected_type_info);
+  Result<const CachedTypeInfo *, Error>
+  resolve_wire_type_meta(int64_t meta_header, int64_t meta_hash,
+                         const TypeInfo *expected_owner,
+                         bool allow_structural_adaptation,
+                         const TypeInfo **exact_local_out = nullptr);
   Result<const TypeInfo *, Error>
   read_any_type_info_owner(const TypeInfo *expected_type_info);
   const TypeInfo *read_any_type_info_owner(Error &error,
@@ -713,9 +774,12 @@ private:
   size_t remaining_unbacked_container_items_ = 0;
 
   // Meta sharing state (for compatible mode)
-  // Persistent cache storage for TypeInfo objects keyed by the protocol
+  // Persistent cache storage for L1 TypeInfo objects keyed by the protocol
   // 52-bit TypeMeta header hash.
   std::vector<std::unique_ptr<CachedTypeInfo>> cached_type_infos_;
+  // Persistent storage for L2 adapted TypeInfo objects referenced from
+  // LocalTypeSlot::adapted.
+  std::vector<std::unique_ptr<TypeInfo>> adapted_type_infos_;
   // Root-local TypeMeta entries retain both their read TypeInfo and the
   // registration-owned concrete TypeInfo authorized for that metadata.
   std::vector<ReadTypeInfo> reading_type_infos_;
@@ -734,6 +798,7 @@ private:
   // normal roots retain its field layout. The root owns these schemas until
   // reset.
   std::vector<std::unique_ptr<CachedTypeInfo>> uncached_type_infos_;
+  std::vector<std::unique_ptr<TypeInfo>> uncached_adapted_type_infos_;
 };
 
 } // namespace serialization

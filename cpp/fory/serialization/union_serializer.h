@@ -1034,33 +1034,14 @@ struct Serializer<T, std::enable_if_t<detail::is_union_type_v<T>>> {
   static constexpr bool read_data_always_advances = true;
 
   static inline void write_type_info(WriteContext &ctx) {
-    auto type_info_res = ctx.type_resolver().template get_type_info<T>();
-    if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
-      ctx.set_error(std::move(type_info_res).error());
-      return;
-    }
-    auto result = ctx.write_any_type_info(type_info_res.value());
+    auto result = ctx.write_union_type_info<T>();
     if (FORY_PREDICT_FALSE(!result.ok())) {
       ctx.set_error(std::move(result).error());
     }
   }
 
   static inline void read_type_info(ReadContext &ctx) {
-    auto type_info_res = ctx.type_resolver().template get_type_info<T>();
-    if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
-      ctx.set_error(std::move(type_info_res).error());
-      return;
-    }
-    const TypeInfo *expected = type_info_res.value();
-    const TypeInfo *remote =
-        ctx.read_any_type_info_owner(ctx.error(), expected);
-    if (FORY_PREDICT_FALSE(ctx.has_error())) {
-      return;
-    }
-    if (!remote || remote->type_id != expected->type_id) {
-      ctx.set_error(Error::type_mismatch(remote ? remote->type_id : 0u,
-                                         expected->type_id));
-    }
+    ctx.read_union_type_info_for<T>(ctx.error());
   }
 
   static inline void write(const T &obj, WriteContext &ctx, RefMode ref_mode,

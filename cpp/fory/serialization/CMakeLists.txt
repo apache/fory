@@ -131,6 +131,11 @@ if(FORY_BUILD_TESTS)
     fory_configure_target(fory_serialization_stream_test)
     target_link_libraries(fory_serialization_stream_test fory_serialization GTest::gtest GTest::gtest_main)
     gtest_discover_tests(fory_serialization_stream_test)
+
+    add_executable(fory_serialization_fory_2_0_test fory_2_0_test.cc)
+    fory_configure_target(fory_serialization_fory_2_0_test)
+    target_link_libraries(fory_serialization_fory_2_0_test fory_serialization fory_thirdparty GTest::gtest GTest::gtest_main)
+    gtest_discover_tests(fory_serialization_fory_2_0_test)
 endif()
 
 # xlang test binary

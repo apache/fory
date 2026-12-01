@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <any>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -227,21 +228,28 @@ public:
 class TypeMeta {
 public:
   int64_t hash;     // Type hash for fast comparison
-  uint32_t type_id; // Type ID (for non-named registration)
+  uint32_t type_id; // Wire TypeId (COMPATIBLE_STRUCT or NAMED_*)
   // Stored as unsigned; 0xffffffff means "unset".
-  uint32_t user_type_id;     // User type ID (for non-named registration)
-  std::string namespace_str; // Namespace (for named registration)
-  std::string type_name;     // Type name (for named registration)
-  bool register_by_name;     // Whether registered by name
+  uint32_t user_type_id; // User type ID (when identity_kind == BY_ID)
+  IdentityKind identity_kind;
+  std::string namespace_str; // Namespace (when identity_kind == BY_NAME)
+  std::string type_name;     // Type name (when identity_kind == BY_NAME)
+  bool register_by_name;     // Convenience mirror of identity_kind == BY_NAME
   std::vector<FieldInfo> field_infos; // Field information
 
   TypeMeta()
       : hash(0), type_id(0), user_type_id(kInvalidUserTypeId),
-        register_by_name(false) {}
+        identity_kind(IdentityKind::UNBOUND), register_by_name(false) {}
 
   /// Create TypeMeta from field information
   static TypeMeta from_fields(uint32_t tid, const std::string &ns,
                               const std::string &name, bool by_name,
+                              uint32_t user_type_id,
+                              std::vector<FieldInfo> fields);
+
+  /// Create TypeMeta with explicit wire identity kind.
+  static TypeMeta from_fields(uint32_t tid, IdentityKind ik,
+                              const std::string &ns, const std::string &name,
                               uint32_t user_type_id,
                               std::vector<FieldInfo> fields);
 
@@ -281,9 +289,16 @@ public:
   assign_local_dispatch_ids(const TypeMeta *local_type,
                             std::vector<FieldInfo> &remote_fields);
 
+  /// Return true when adapted remote fields match the local struct fields
+  /// 1-to-1 in exact sorted order with exact wire shapes (no conversions).
+  static bool
+  is_isomorphic_to_local(const TypeMeta &local_type,
+                         const std::vector<FieldInfo> &remote_fields);
+
   const std::vector<FieldInfo> &get_field_infos() const { return field_infos; }
   int64_t get_hash() const { return hash; }
   uint32_t get_type_id() const { return type_id; }
+  IdentityKind get_identity_kind() const { return identity_kind; }
   const std::string &get_type_name() const { return type_name; }
   const std::string &get_namespace() const { return namespace_str; }
 
@@ -790,6 +805,8 @@ Result<void, Error> add_tuple_element_types(TypeResolver &resolver,
   }
 }
 
+inline bool type_resolver_is_compatible(const TypeResolver &resolver);
+
 template <typename T>
 Result<FieldType, Error> build_field_type_with_resolver(TypeResolver &resolver,
                                                         bool nullable) {
@@ -889,30 +906,20 @@ Result<FieldType, Error> build_field_type_with_resolver(TypeResolver &resolver,
   } else {
     FieldType ft = FieldTypeBuilder<Decayed>::build(nullable);
     if (is_user_type(static_cast<TypeId>(ft.type_id))) {
+      // Fory 2.0 (P0-1): FieldType strips wire registration identity so
+      // schemas match regardless of whether nested types are registered by ID,
+      // by name, or left unregistered.
       if constexpr (std::is_enum_v<Decayed>) {
-        auto info_result = get_type_info_with_resolver<Decayed>(resolver);
-        if (info_result.ok()) {
-          uint32_t resolved_type_id = info_result.value()->type_id;
-          if (resolved_type_id == static_cast<uint32_t>(TypeId::NAMED_ENUM)) {
-            resolved_type_id = static_cast<uint32_t>(TypeId::ENUM);
-          }
-          ft.set_type_id(resolved_type_id);
-        }
-      } else {
-        FORY_TRY(info, get_type_info_with_resolver<Decayed>(resolver));
-        uint32_t resolved_type_id = info->type_id;
-        switch (static_cast<TypeId>(resolved_type_id)) {
-        case TypeId::NAMED_ENUM:
-          resolved_type_id = static_cast<uint32_t>(TypeId::ENUM);
-          break;
-        case TypeId::TYPED_UNION:
-        case TypeId::NAMED_UNION:
-          resolved_type_id = static_cast<uint32_t>(TypeId::UNION);
-          break;
-        default:
-          break;
-        }
+        ft.set_type_id(static_cast<uint32_t>(TypeId::ENUM));
+      } else if constexpr (is_fory_serializable_v<Decayed>) {
+        const uint32_t resolved_type_id =
+            type_resolver_is_compatible(resolver) &&
+                    meta::StructEvolving<Decayed>::value
+                ? static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT)
+                : static_cast<uint32_t>(TypeId::STRUCT);
         ft.set_type_id(resolved_type_id);
+      } else {
+        ft.set_type_id(strip_user_type_identity(ft.type_id));
       }
     }
     return ft;
@@ -1357,6 +1364,25 @@ public:
   /// @return const pointer to TypeInfo if found, error otherwise
   template <typename T> Result<const TypeInfo *, Error> get_type_info() const;
 
+  /// Process-unique dense slot index for a concrete C++ type T (distinct across
+  /// template instantiations such as PageResult<Order> vs PageResult<User>).
+  template <typename T> static inline uint32_t local_type_slot_index() {
+    static const uint32_t idx = next_local_type_slot_index();
+    return idx;
+  }
+
+  /// O(1) lookup (and lazy UNBOUND initialization on first miss) of the
+  /// per-target LocalTypeSlot for any concrete struct, enum, union, or ext
+  /// type.
+  template <typename T>
+  FORY_ALWAYS_INLINE Result<LocalTypeSlot *, Error> get_or_init_local_slot();
+
+  /// Convenience O(1) lookup returning the local TypeInfo (registered or
+  /// lazily initialized UNBOUND) for concrete static target T.
+  template <typename T>
+  FORY_ALWAYS_INLINE Result<const TypeInfo *, Error>
+  get_or_init_local_type_info();
+
   template <typename T> Result<void, Error> register_any_type();
 
   /// Builds the final TypeResolver by completing all partial type infos
@@ -1506,6 +1532,13 @@ private:
   static std::string make_name_key(const std::string &ns,
                                    const std::string &name);
   static uint64_t make_user_type_key(uint32_t type_id, uint32_t user_type_id);
+  static uint32_t next_local_type_slot_index();
+
+  template <typename T>
+  FORY_NOINLINE Result<LocalTypeSlot *, Error>
+  init_unbound_local_slot(uint32_t idx);
+
+  void bind_registered_local_slot(TypeInfo *info);
 
   /// Register a TypeInfo, taking ownership and storing in primary storage.
   /// Returns pointer to the stored TypeInfo (owned by TypeResolver).
@@ -1528,8 +1561,13 @@ private:
   std::thread::id registration_thread_id_;
   bool finalized_;
 
-  // Primary storage - owns all TypeInfo objects
+  // Primary storage - owns all registered/builtin TypeInfo objects
   std::vector<std::unique_ptr<TypeInfo>> type_infos_;
+  // Owns lazily initialized UNBOUND TypeInfo objects and their wire stubs.
+  // Never exposed to dynamic registries.
+  std::vector<std::unique_ptr<TypeInfo>> local_unbound_type_infos_;
+  // Per-target O(1) slot table indexed by local_type_slot_index<T>().
+  std::vector<LocalTypeSlot> local_slots_;
 
   // Lookup maps - store raw pointers (borrowed from primary storage)
   // Using compile-time type ID (uint64_t) - fast for template lookups
@@ -1706,32 +1744,216 @@ inline std::any any_read_adapter_abstract(ReadContext &ctx) {
   return std::any();
 }
 
+inline bool type_resolver_is_compatible(const TypeResolver &resolver) {
+  return resolver.compatible();
+}
+
 } // namespace detail
 
 template <typename T> const TypeMeta &TypeResolver::struct_meta() {
-  constexpr uint64_t ctid = type_index<T>();
-  TypeInfo *info = type_info_by_ctid_.get_or_default(ctid, nullptr);
-  FORY_CHECK(info != nullptr) << "Type not registered";
-  FORY_CHECK(info->type_meta)
+  auto slot_res = get_or_init_local_slot<T>();
+  FORY_CHECK(slot_res.ok()) << slot_res.error().to_string();
+  const TypeInfo *info = slot_res.value()->type_info;
+  FORY_CHECK(info != nullptr && info->type_meta)
       << "Type metadata not initialized for requested struct";
   return *info->type_meta;
 }
 
 template <typename T> TypeMeta TypeResolver::clone_struct_meta() {
-  constexpr uint64_t ctid = type_index<T>();
-  TypeInfo *info = type_info_by_ctid_.get_or_default(ctid, nullptr);
-  FORY_CHECK(info != nullptr) << "Type not registered";
-  FORY_CHECK(info->type_meta)
-      << "Type metadata not initialized for requested struct";
-  return *info->type_meta;
+  return struct_meta<T>();
 }
 
 template <typename T>
 const std::vector<size_t> &TypeResolver::sorted_indices() {
-  constexpr uint64_t ctid = type_index<T>();
-  TypeInfo *info = type_info_by_ctid_.get_or_default(ctid, nullptr);
-  FORY_CHECK(info != nullptr) << "Type not registered";
+  auto slot_res = get_or_init_local_slot<T>();
+  FORY_CHECK(slot_res.ok()) << slot_res.error().to_string();
+  const TypeInfo *info = slot_res.value()->type_info;
+  FORY_CHECK(info != nullptr) << "Type info not initialized for struct";
   return info->sorted_indices;
+}
+
+inline void TypeResolver::bind_registered_local_slot(TypeInfo *info) {
+  if (info == nullptr || info->local_slot_index == kInvalidLocalSlotIndex) {
+    return;
+  }
+  const uint32_t idx = info->local_slot_index;
+  if (idx >= local_slots_.size()) {
+    local_slots_.resize(idx + 1);
+  }
+  LocalTypeSlot &slot = local_slots_[idx];
+  slot.type_info = info;
+  slot.wire_type_info = info;
+  slot.is_registered = true;
+  if (info->type_id == static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT) &&
+      info->type_meta != nullptr) {
+    slot.local_header_hash = info->type_meta->hash;
+  } else {
+    slot.local_header_hash = std::numeric_limits<int64_t>::min();
+  }
+}
+
+template <typename T>
+FORY_ALWAYS_INLINE Result<LocalTypeSlot *, Error>
+TypeResolver::get_or_init_local_slot() {
+  const uint32_t idx = local_type_slot_index<T>();
+  if (FORY_PREDICT_TRUE(idx < local_slots_.size() &&
+                        local_slots_[idx].type_info != nullptr)) {
+    return &local_slots_[idx];
+  }
+  return init_unbound_local_slot<T>(idx);
+}
+
+template <typename T>
+FORY_ALWAYS_INLINE Result<const TypeInfo *, Error>
+TypeResolver::get_or_init_local_type_info() {
+  FORY_TRY(slot, get_or_init_local_slot<T>());
+  return slot->type_info;
+}
+
+template <typename T>
+FORY_NOINLINE Result<LocalTypeSlot *, Error>
+TypeResolver::init_unbound_local_slot(uint32_t idx) {
+  // Check if already registered in ctid map (e.g. before slot binding).
+  constexpr uint64_t ctid = type_index<T>();
+  if (TypeInfo *existing = type_info_by_ctid_.get_or_default(ctid, nullptr);
+      existing != nullptr) {
+    existing->local_slot_index = idx;
+    bind_registered_local_slot(existing);
+    return &local_slots_[idx];
+  }
+
+  if (idx >= local_slots_.size()) {
+    local_slots_.resize(idx + 1);
+  }
+
+  if constexpr (is_fory_serializable_v<T>) {
+    const uint32_t actual_type_id =
+        compatible_ && meta::StructEvolving<T>::value
+            ? static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT)
+            : static_cast<uint32_t>(TypeId::STRUCT);
+    auto entry = std::make_unique<TypeInfo>();
+    entry->type_id = actual_type_id;
+    entry->user_type_id = kInvalidUserTypeId;
+    entry->identity_kind = IdentityKind::UNBOUND;
+    entry->register_by_name = false;
+    entry->is_external = false;
+    entry->local_slot_index = idx;
+
+    using MetaDesc = decltype(fory_field_info(std::declval<T>()));
+    constexpr size_t field_count = MetaDesc::Size;
+    const auto field_names = MetaDesc::Names;
+    entry->type_name = std::string(MetaDesc::Name);
+
+    entry->name_to_index.reserve(field_count);
+    for (size_t i = 0; i < field_count; ++i) {
+      constexpr size_t max_snake_len = 128;
+      auto [snake_buffer, snake_len] =
+          ::fory::to_snake_case<max_snake_len>(field_names[i]);
+      entry->name_to_index.emplace(std::string(snake_buffer.data(), snake_len),
+                                   i);
+    }
+
+    FORY_TRY(sorted_fields, harness_struct_sorted_fields<T>(*this));
+    entry->sorted_indices.reserve(field_count);
+    for (const auto &sorted_field : sorted_fields) {
+      auto *name_entry = entry->name_to_index.find(sorted_field.field_name);
+      FORY_CHECK(name_entry != nullptr);
+      entry->sorted_indices.push_back(name_entry->second);
+    }
+
+    TypeMeta meta =
+        TypeMeta::from_fields(actual_type_id, IdentityKind::UNBOUND, "", "",
+                              kInvalidUserTypeId, std::move(sorted_fields));
+    int64_t local_hash = std::numeric_limits<int64_t>::min();
+    if (actual_type_id == static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT)) {
+      FORY_TRY(type_def, meta.to_bytes());
+      entry->type_def = std::move(type_def);
+      Buffer buf(entry->type_def.data(),
+                 static_cast<uint32_t>(entry->type_def.size()), false);
+      buf.writer_index(static_cast<uint32_t>(entry->type_def.size()));
+      FORY_TRY(parsed_meta,
+               TypeMeta::from_bytes(buf, nullptr,
+                                    std::numeric_limits<uint32_t>::max(),
+                                    std::numeric_limits<uint32_t>::max()));
+      local_hash = parsed_meta->hash;
+      entry->type_meta = std::move(parsed_meta);
+    } else {
+      entry->type_meta = std::make_unique<TypeMeta>(std::move(meta));
+    }
+
+    // UNBOUND wire stub shares the exact same TypeMeta but holds an empty
+    // Harness so stream back-refs can never dispatch dynamically or leak this
+    // local target to sibling structs.
+    auto wire_stub = std::make_unique<TypeInfo>();
+    wire_stub->type_id = actual_type_id;
+    wire_stub->user_type_id = kInvalidUserTypeId;
+    wire_stub->identity_kind = IdentityKind::UNBOUND;
+    wire_stub->register_by_name = false;
+    wire_stub->is_external = false;
+    wire_stub->type_meta = std::make_unique<TypeMeta>(*entry->type_meta);
+
+    const TypeInfo *entry_ptr = entry.get();
+    const TypeInfo *stub_ptr = wire_stub.get();
+    local_unbound_type_infos_.push_back(std::move(entry));
+    local_unbound_type_infos_.push_back(std::move(wire_stub));
+
+    LocalTypeSlot &slot = local_slots_[idx];
+    slot.type_info = entry_ptr;
+    slot.wire_type_info = stub_ptr;
+    slot.local_header_hash = local_hash;
+    slot.is_registered = false;
+    return &slot;
+  } else if constexpr (std::is_enum_v<T>) {
+    auto entry = std::make_unique<TypeInfo>();
+    entry->type_id = static_cast<uint32_t>(TypeId::ENUM);
+    entry->user_type_id = kInvalidUserTypeId;
+    entry->identity_kind = IdentityKind::UNBOUND;
+    entry->register_by_name = false;
+    entry->is_external = false;
+    entry->local_slot_index = idx;
+    const TypeInfo *entry_ptr = entry.get();
+    local_unbound_type_infos_.push_back(std::move(entry));
+    LocalTypeSlot &slot = local_slots_[idx];
+    slot.type_info = entry_ptr;
+    slot.wire_type_info = entry_ptr;
+    slot.local_header_hash = std::numeric_limits<int64_t>::min();
+    slot.is_registered = false;
+    return &slot;
+  } else if constexpr (is_union_type(Serializer<T>::type_id)) {
+    auto entry = std::make_unique<TypeInfo>();
+    entry->type_id = static_cast<uint32_t>(TypeId::UNION);
+    entry->user_type_id = kInvalidUserTypeId;
+    entry->identity_kind = IdentityKind::UNBOUND;
+    entry->register_by_name = false;
+    entry->is_external = false;
+    entry->local_slot_index = idx;
+    const TypeInfo *entry_ptr = entry.get();
+    local_unbound_type_infos_.push_back(std::move(entry));
+    LocalTypeSlot &slot = local_slots_[idx];
+    slot.type_info = entry_ptr;
+    slot.wire_type_info = entry_ptr;
+    slot.local_header_hash = std::numeric_limits<int64_t>::min();
+    slot.is_registered = false;
+    return &slot;
+  } else if constexpr (is_ext_type(Serializer<T>::type_id)) {
+    auto entry = std::make_unique<TypeInfo>();
+    entry->type_id = static_cast<uint32_t>(TypeId::EXT);
+    entry->user_type_id = kInvalidUserTypeId;
+    entry->identity_kind = IdentityKind::UNBOUND;
+    entry->register_by_name = false;
+    entry->is_external = true;
+    entry->local_slot_index = idx;
+    const TypeInfo *entry_ptr = entry.get();
+    local_unbound_type_infos_.push_back(std::move(entry));
+    LocalTypeSlot &slot = local_slots_[idx];
+    slot.type_info = entry_ptr;
+    slot.wire_type_info = entry_ptr;
+    slot.local_header_hash = std::numeric_limits<int64_t>::min();
+    slot.is_registered = false;
+    return &slot;
+  } else {
+    return Unexpected(Error::type_error("Type not registered"));
+  }
 }
 
 template <typename T>
@@ -1802,7 +2024,7 @@ Result<void, Error> TypeResolver::register_by_id(uint32_t type_id) {
     uint32_t actual_type_id =
         compatible_ && meta::StructEvolving<T>::value
             ? static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT)
-            : static_cast<uint32_t>(TypeId::STRUCT);
+            : static_cast<uint32_t>(TypeId::TYPED_STRUCT);
     uint32_t user_type_id = type_id;
 
     FORY_TRY(info, build_struct_type_info<T>(actual_type_id, user_type_id, "",
@@ -1819,7 +2041,7 @@ Result<void, Error> TypeResolver::register_by_id(uint32_t type_id) {
     register_type_internal_runtime(std::type_index(typeid(T)), stored_ptr);
     return Result<void, Error>();
   } else if constexpr (std::is_enum_v<T>) {
-    uint32_t actual_type_id = static_cast<uint32_t>(TypeId::ENUM);
+    uint32_t actual_type_id = static_cast<uint32_t>(TypeId::TYPED_ENUM);
     uint32_t user_type_id = type_id;
 
     FORY_TRY(info, build_enum_type_info<T>(actual_type_id, user_type_id, "", "",
@@ -1858,9 +2080,11 @@ TypeResolver::register_by_name(const std::string &ns,
   constexpr uint64_t ctid = type_index<T>();
 
   if constexpr (is_fory_serializable_v<T>) {
+    // Fory 2.0 unifies compatible struct wire ID under COMPATIBLE_STRUCT;
+    // identity_kind (BY_NAME) is encoded inside TypeMeta.
     uint32_t actual_type_id =
         compatible_ && meta::StructEvolving<T>::value
-            ? static_cast<uint32_t>(TypeId::NAMED_COMPATIBLE_STRUCT)
+            ? static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT)
             : static_cast<uint32_t>(TypeId::NAMED_STRUCT);
 
     FORY_TRY(info, build_struct_type_info<T>(actual_type_id, kInvalidUserTypeId,
@@ -1905,7 +2129,7 @@ Result<void, Error> TypeResolver::register_ext_type_by_id(uint32_t type_id) {
 
   constexpr uint64_t ctid = type_index<T>();
 
-  uint32_t actual_type_id = static_cast<uint32_t>(TypeId::EXT);
+  uint32_t actual_type_id = static_cast<uint32_t>(TypeId::TYPED_EXT);
   uint32_t user_type_id = type_id;
 
   FORY_TRY(info,
@@ -2005,9 +2229,14 @@ TypeResolver::build_struct_type_info(uint32_t type_id, uint32_t user_type_id,
   auto entry = std::make_unique<TypeInfo>();
   entry->type_id = type_id;
   entry->user_type_id = user_type_id;
+  entry->identity_kind = register_by_name ? IdentityKind::BY_NAME
+                                          : (user_type_id != kInvalidUserTypeId
+                                                 ? IdentityKind::BY_ID
+                                                 : IdentityKind::UNBOUND);
   entry->namespace_name = std::move(ns);
   entry->register_by_name = register_by_name;
   entry->is_external = false;
+  entry->local_slot_index = local_type_slot_index<T>();
 
   using MetaDesc = decltype(fory_field_info(std::declval<T>()));
   constexpr size_t field_count = MetaDesc::Size;
@@ -2074,9 +2303,14 @@ TypeResolver::build_enum_type_info(uint32_t type_id, uint32_t user_type_id,
   auto entry = std::make_unique<TypeInfo>();
   entry->type_id = type_id;
   entry->user_type_id = user_type_id;
+  entry->identity_kind = register_by_name ? IdentityKind::BY_NAME
+                                          : (user_type_id != kInvalidUserTypeId
+                                                 ? IdentityKind::BY_ID
+                                                 : IdentityKind::UNBOUND);
   entry->namespace_name = std::move(ns);
   entry->register_by_name = register_by_name;
   entry->is_external = false;
+  entry->local_slot_index = local_type_slot_index<T>();
 
   // When a user explicitly provides a type_name via registration, Java stores
   // and writes that exact name. The ENUM_PREFIX "2" is only added when Java
@@ -2119,10 +2353,15 @@ TypeResolver::build_ext_type_info(uint32_t type_id, uint32_t user_type_id,
   auto entry = std::make_unique<TypeInfo>();
   entry->type_id = type_id;
   entry->user_type_id = user_type_id;
+  entry->identity_kind = register_by_name ? IdentityKind::BY_NAME
+                                          : (user_type_id != kInvalidUserTypeId
+                                                 ? IdentityKind::BY_ID
+                                                 : IdentityKind::UNBOUND);
   entry->namespace_name = ns;
   entry->type_name = type_name;
   entry->register_by_name = register_by_name;
   entry->is_external = true;
+  entry->local_slot_index = local_type_slot_index<T>();
   entry->harness = make_serializer_harness<T>();
 
   if (!entry->harness.valid()) {
@@ -2136,14 +2375,14 @@ TypeResolver::build_ext_type_info(uint32_t type_id, uint32_t user_type_id,
   FORY_TRY(enc_tn, encode_meta_string(entry->type_name, false));
   entry->encoded_type_name = std::move(enc_tn);
 
-  // Create TypeMeta for extension type (with empty fields) and generate
-  // type_def. Extension types need type_def for meta sharing in compatible
-  // mode.
-  TypeMeta meta = TypeMeta::from_fields(
-      type_id, entry->namespace_name, entry->type_name, register_by_name,
-      entry->user_type_id, std::vector<FieldInfo>{});
-  FORY_TRY(type_def, meta.to_bytes());
-  entry->type_def = std::move(type_def);
+  // Only NAMED_EXT carries identity-only TypeMeta when meta_share is enabled.
+  if (register_by_name) {
+    TypeMeta meta = TypeMeta::from_fields(
+        type_id, IdentityKind::BY_NAME, entry->namespace_name, entry->type_name,
+        entry->user_type_id, std::vector<FieldInfo>{});
+    FORY_TRY(type_def, meta.to_bytes());
+    entry->type_def = std::move(type_def);
+  }
 
   return entry;
 }
@@ -2156,6 +2395,10 @@ TypeResolver::build_union_type_info(uint32_t type_id, uint32_t user_type_id,
   auto entry = std::make_unique<TypeInfo>();
   entry->type_id = type_id;
   entry->user_type_id = user_type_id;
+  entry->identity_kind = register_by_name ? IdentityKind::BY_NAME
+                                          : (user_type_id != kInvalidUserTypeId
+                                                 ? IdentityKind::BY_ID
+                                                 : IdentityKind::UNBOUND);
   entry->namespace_name = std::move(ns);
   if (!type_name.empty()) {
     entry->type_name = std::move(type_name);
@@ -2163,6 +2406,7 @@ TypeResolver::build_union_type_info(uint32_t type_id, uint32_t user_type_id,
     entry->type_name = std::string(typeid(T).name());
   }
   entry->register_by_name = register_by_name;
+  entry->local_slot_index = local_type_slot_index<T>();
   entry->harness = make_serializer_harness<T>();
 
   if (!entry->harness.valid()) {
@@ -2176,7 +2420,7 @@ TypeResolver::build_union_type_info(uint32_t type_id, uint32_t user_type_id,
 
   if (register_by_name) {
     TypeMeta meta = TypeMeta::from_fields(
-        type_id, entry->namespace_name, entry->type_name, register_by_name,
+        type_id, IdentityKind::BY_NAME, entry->namespace_name, entry->type_name,
         entry->user_type_id, std::vector<FieldInfo>{});
     FORY_TRY(type_def, meta.to_bytes());
     entry->type_def = std::move(type_def);
@@ -2348,7 +2592,21 @@ inline std::string TypeResolver::make_name_key(const std::string &ns,
 
 inline uint64_t TypeResolver::make_user_type_key(uint32_t type_id,
                                                  uint32_t user_type_id) {
-  return (static_cast<uint64_t>(type_id) << 32) |
+  // Scope numeric user_type_id by logical user-type family so COMPATIBLE_STRUCT
+  // and TYPED_STRUCT share one lookup namespace without colliding with
+  // ENUM/EXT/UNION.
+  uint32_t family = type_id;
+  const TypeId tid = static_cast<TypeId>(type_id);
+  if (is_struct_type(tid)) {
+    family = static_cast<uint32_t>(TypeId::STRUCT);
+  } else if (is_enum_type(tid)) {
+    family = static_cast<uint32_t>(TypeId::ENUM);
+  } else if (is_ext_type(tid)) {
+    family = static_cast<uint32_t>(TypeId::EXT);
+  } else if (is_union_type(tid)) {
+    family = static_cast<uint32_t>(TypeId::UNION);
+  }
+  return (static_cast<uint64_t>(family) << 32) |
          static_cast<uint64_t>(user_type_id);
 }
 
@@ -2463,8 +2721,90 @@ TypeResolver::get_type_info_by_name(const std::string &ns,
 // ============================================================================
 
 template <typename E> Result<void, Error> WriteContext::write_enum_type_info() {
-  FORY_TRY(type_info, type_resolver_->get_type_info<E>());
+  FORY_TRY(type_info, type_resolver_->get_or_init_local_type_info<E>());
   return write_enum_type_info(type_info);
+}
+
+template <typename T> Result<void, Error> WriteContext::write_ext_type_info() {
+  FORY_TRY(type_info, type_resolver_->get_or_init_local_type_info<T>());
+  return write_any_type_info(type_info);
+}
+
+template <typename T>
+Result<void, Error> WriteContext::write_union_type_info() {
+  FORY_TRY(type_info, type_resolver_->get_or_init_local_type_info<T>());
+  return write_any_type_info(type_info);
+}
+
+// ============================================================================
+// ReadContext template implementations
+// ============================================================================
+
+template <typename T>
+FORY_ALWAYS_INLINE const TypeInfo *
+ReadContext::read_compatible_struct_meta_for(Error &error) {
+  auto slot_res = type_resolver_->get_or_init_local_slot<T>();
+  if (FORY_PREDICT_FALSE(!slot_res.ok())) {
+    error = std::move(slot_res).error();
+    return nullptr;
+  }
+  return read_compatible_struct_meta_slot(*slot_res.value(), error);
+}
+
+template <typename T>
+FORY_ALWAYS_INLINE const TypeInfo *
+ReadContext::adapt_struct_meta_for(const TypeInfo *wire_type_info,
+                                   Error &error) {
+  auto slot_res = type_resolver_->get_or_init_local_slot<T>();
+  if (FORY_PREDICT_FALSE(!slot_res.ok())) {
+    error = std::move(slot_res).error();
+    return nullptr;
+  }
+  return adapt_struct_meta_slot(*slot_res.value(), wire_type_info, true, error);
+}
+
+template <typename T>
+FORY_ALWAYS_INLINE void
+ReadContext::read_non_compatible_struct_type_info_for(Error &error) {
+  auto slot_res = type_resolver_->get_or_init_local_slot<T>();
+  if (FORY_PREDICT_FALSE(!slot_res.ok())) {
+    error = std::move(slot_res).error();
+    return;
+  }
+  read_non_compatible_struct_type_info_slot(*slot_res.value(), error);
+}
+
+template <typename E>
+FORY_ALWAYS_INLINE void ReadContext::read_enum_type_info_for(Error &error) {
+  auto slot_res = type_resolver_->get_or_init_local_slot<E>();
+  if (FORY_PREDICT_FALSE(!slot_res.ok())) {
+    error = std::move(slot_res).error();
+    return;
+  }
+  read_user_type_info_slot(*slot_res.value(), TypeId::ENUM, TypeId::TYPED_ENUM,
+                           TypeId::NAMED_ENUM, error);
+}
+
+template <typename T>
+FORY_ALWAYS_INLINE void ReadContext::read_ext_type_info_for(Error &error) {
+  auto slot_res = type_resolver_->get_or_init_local_slot<T>();
+  if (FORY_PREDICT_FALSE(!slot_res.ok())) {
+    error = std::move(slot_res).error();
+    return;
+  }
+  read_user_type_info_slot(*slot_res.value(), TypeId::EXT, TypeId::TYPED_EXT,
+                           TypeId::NAMED_EXT, error);
+}
+
+template <typename T>
+FORY_ALWAYS_INLINE void ReadContext::read_union_type_info_for(Error &error) {
+  auto slot_res = type_resolver_->get_or_init_local_slot<T>();
+  if (FORY_PREDICT_FALSE(!slot_res.ok())) {
+    error = std::move(slot_res).error();
+    return;
+  }
+  read_user_type_info_slot(*slot_res.value(), TypeId::UNION,
+                           TypeId::TYPED_UNION, TypeId::NAMED_UNION, error);
 }
 
 } // namespace serialization
