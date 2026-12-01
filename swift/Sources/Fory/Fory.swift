@@ -292,14 +292,14 @@ public final class Fory {
     @inlinable
     @inline(__always)
     func writeHead(buffer: ByteBuffer) {
-        buffer.writeUInt8(ForyHeaderFlag.isXlang)
+        buffer.writeUInt8(ForyHeaderFlag.xlangV2)
     }
 
     @inlinable
     @inline(__always)
     func readHead(buffer: ByteBuffer) throws {
         let bitmap = try buffer.readUInt8()
-        let expected = ForyHeaderFlag.isXlang
+        let expected = ForyHeaderFlag.xlangV2
         if bitmap != expected {
             try readHeadSlow(bitmap: bitmap, expected: expected)
         }
@@ -308,6 +308,11 @@ public final class Fory {
     @usableFromInline
     @inline(never)
     func readHeadSlow(bitmap: UInt8, expected: UInt8) throws {
+        let generation = bitmap & ForyHeaderFlag.protocolGenMask
+        if generation != ForyHeaderFlag.protocolGenV2 {
+            throw ForyError.invalidData(
+                "unsupported protocol generation in root header bitmap 0x\(String(bitmap, radix: 16))")
+        }
         if (bitmap & ~ForyHeaderFlag.knownMask) != 0 || (bitmap & ForyHeaderFlag.isOutOfBand) != 0 {
             throw ForyError.invalidData("unsupported root header bitmap 0x\(String(bitmap, radix: 16))")
         }

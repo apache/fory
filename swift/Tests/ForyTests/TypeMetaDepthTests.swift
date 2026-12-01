@@ -80,7 +80,7 @@ func remoteTypeMetaUsesFixedDepth() throws {
     #expect(throws: ForyError.self) {
         _ = try context(rejected.0).readTypeInfo(for: Address.self)
     }
-    #expect(resolver.getTypeInfo(forHeaderHash: typeMetaHashFromHeader(rejected.1)) == nil)
+    #expect(resolver.getCheckedTypeMeta(forHeaderHash: typeMetaHashFromHeader(rejected.1)) == nil)
 
     let acceptedBytes = encodedListTypeMeta(
         depth: 20,
@@ -89,7 +89,7 @@ func remoteTypeMetaUsesFixedDepth() throws {
     )
     let accepted = (acceptedBytes, try ByteBuffer(bytes: acceptedBytes).readUInt64())
     _ = try context(accepted.0).readTypeInfo(for: Address.self)
-    #expect(resolver.getTypeInfo(forHeaderHash: typeMetaHashFromHeader(accepted.1)) != nil)
+    #expect(resolver.getCheckedTypeMeta(forHeaderHash: typeMetaHashFromHeader(accepted.1)) != nil)
 }
 
 @Test
@@ -155,7 +155,10 @@ func cachedMetaUsesHeaderHash() throws {
     let owner = try #require(missOwner)
     let localTypeInfo = try resolver.requireTypeInfo(for: Person.self)
     #expect(owner !== localTypeInfo)
-    #expect(resolver.getTypeInfo(forHeaderHash: headerHash) === owner)
+    #expect(
+        resolver.getCheckedTypeMeta(forHeaderHash: headerHash)?
+            .adaptedTypeInfo(for: localTypeInfo.serializerTypeID) === owner
+    )
 
     let currentBody: [UInt8] = [0xA1, 0xB2]
     let currentHeader = (headerHash << 12) | UInt64(currentBody.count)
@@ -273,7 +276,7 @@ func genericMetaUsesResolvedHash() throws {
         targetTypeID: ObjectIdentifier(TypeInfo.self),
         typeID: .structType,
         userTypeID: 903,
-        registerByName: false,
+        identityKind: .byID,
         evolving: true,
         namespace: emptyNamespace,
         typeName: emptyTypeName,
@@ -286,14 +289,9 @@ func genericMetaUsesResolvedHash() throws {
         reader: { _ in () },
         compatibleReader: { _, _ in () }
     )
-    let localOwner = try resolver.cacheTypeInfo(
-        decoded,
-        forHeaderHash: decoded.headerHash,
-        localTypeInfo: localTypeInfo,
-        config: config
-    )
+    let localOwner = try resolver.adaptWireTypeMeta(decoded, for: localTypeInfo)
     #expect(localOwner === localTypeInfo)
-    #expect(resolver.getTypeInfo(forHeaderHash: decoded.headerHash) == nil)
+    #expect(resolver.getCheckedTypeMeta(forHeaderHash: decoded.headerHash) == nil)
 
     let changed = try typeMeta(fields: [field("remoteId"), field("remoteValue")])
     let changedBytes = try changed.encode()
@@ -306,14 +304,19 @@ func genericMetaUsesResolvedHash() throws {
         maxTypeMetaBytes: config.maxTypeMetaBytes
     )
     #expect(typeMetaHashFromHeader(changedHeader) != decoded.headerHash)
-    let remoteOwner = try resolver.cacheTypeInfo(
+    let remoteOwner = try resolver.adaptWireTypeMeta(changedMeta, for: localTypeInfo)
+    _ = resolver.storeRemoteCheckedTypeMeta(
         changedMeta,
-        forHeaderHash: changedMeta.headerHash,
-        localTypeInfo: localTypeInfo,
+        owner: localTypeInfo,
+        targetTypeInfo: localTypeInfo,
+        adaptedTypeInfo: remoteOwner,
         config: config
     )
     #expect(remoteOwner !== localTypeInfo)
-    #expect(resolver.getTypeInfo(forHeaderHash: changedMeta.headerHash) === remoteOwner)
+    #expect(
+        resolver.getCheckedTypeMeta(forHeaderHash: changedMeta.headerHash)?
+            .adaptedTypeInfo(for: localTypeInfo.serializerTypeID) === remoteOwner
+    )
 }
 
 private func compatibleTypeInfoFrame(header: UInt64) -> ByteBuffer {
@@ -331,8 +334,10 @@ private func encodedListTypeMeta(
     userTypeID: UInt32 = 901
 ) -> [UInt8] {
     precondition(depth > 0)
+    _ = compatible
     let body = ByteBuffer()
-    body.writeUInt8((compatible ? 0b1100_0000 : 0b1000_0000) | 1)
+    // Fory 2.0 field-bearing COMPATIBLE_STRUCT with BY_ID (01) identity and 1 field: 0b1010_0001
+    body.writeUInt8(0b1010_0000 | 1)
     body.writeVarUInt32(userTypeID)
     body.writeUInt8(0)
     body.writeUInt8(UInt8(TypeId.list.rawValue))
