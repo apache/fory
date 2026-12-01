@@ -997,6 +997,15 @@ func isBuiltinPrimitiveElem(t reflect.Type) bool {
 	return t.PkgPath() == "" || t == float16Type || t == bfloat16Type
 }
 
+// isUnregisteredEnumType reports whether t is a user-defined named integer type
+// (the idiomatic Go enum representation) that is not a built-in numeric alias.
+func isUnregisteredEnumType(t reflect.Type) bool {
+	if t == nil || t.PkgPath() == "" || t == durationType || t == float16Type || t == bfloat16Type {
+		return false
+	}
+	return isNumericKind(t.Kind())
+}
+
 // typeIdFromKind derives a TypeId from a reflect.Type's kind
 // This is used when the type is not registered in typesInfo
 // Note: Uses VARINT32/VARINT64/VAR_UINT32/VAR_UINT64 to match Java xlang mode and Rust
@@ -1012,6 +1021,9 @@ func typeIdFromKind(type_ reflect.Type) TypeId {
 	}
 	if type_ == decimalType {
 		return DECIMAL
+	}
+	if isUnregisteredEnumType(type_) {
+		return ENUM
 	}
 	switch type_.Kind() {
 	case reflect.Bool:

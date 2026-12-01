@@ -65,6 +65,7 @@ import org.apache.fory.type.BFloat16Array;
 import org.apache.fory.type.Descriptor;
 import org.apache.fory.type.Float16Array;
 import org.apache.fory.type.GenericType;
+import org.apache.fory.type.ScalaTypes;
 import org.apache.fory.type.TypeAnnotationUtils;
 import org.apache.fory.type.TypeUtils;
 import org.apache.fory.type.Types;
@@ -77,7 +78,9 @@ public class FieldTypes {
 
   /** Returns true if the remote field type can be used for decoding this local descriptor. */
   static boolean useFieldType(Class<?> parsedType, Descriptor descriptor) {
-    if (parsedType.isEnum() || parsedType.isAssignableFrom(descriptor.getRawType())) {
+    if (parsedType.isEnum()
+        || (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(parsedType))
+        || parsedType.isAssignableFrom(descriptor.getRawType())) {
       return true;
     }
     if (parsedType.isArray()) {
@@ -217,7 +220,8 @@ public class FieldTypes {
           } else {
             typeId = Types.LIST;
           }
-        } else if (rawType.isEnum()) {
+        } else if (rawType.isEnum()
+            || (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(rawType))) {
           typeId = Types.ENUM;
         } else if (resolver.isSet(rawType)) {
           typeId = Types.SET;
@@ -350,7 +354,7 @@ public class FieldTypes {
       // unified basic types for xlang and native mode
       return new RegisteredFieldType(nullable, trackingRef, typeId, -1);
     } else {
-      if (rawType.isEnum()) {
+      if (rawType.isEnum() || (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(rawType))) {
         return new EnumFieldType(nullable, Types.ENUM, -1);
       }
       if (rawType.isArray()) {
@@ -793,7 +797,11 @@ public class FieldTypes {
     public TypeRef<?> toTypeToken(TypeResolver resolver, TypeRef<?> declared) {
       Class<?> cls;
       int internalTypeId = typeId;
-      if (declared != null && internalTypeId == Types.ENUM && declared.getRawType().isEnum()) {
+      if (declared != null
+          && internalTypeId == Types.ENUM
+          && (declared.getRawType().isEnum()
+              || (ScalaTypes.SCALA_AVAILABLE
+                  && ScalaTypes.isScalaEnumType(declared.getRawType())))) {
         return TypeRef.of(
             declared.getRawType(), typeExtMeta(typeId, nullable, trackingRef, declared));
       }

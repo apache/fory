@@ -155,6 +155,7 @@ import org.apache.fory.type.DispatchId;
 import org.apache.fory.type.Float16;
 import org.apache.fory.type.GenericType;
 import org.apache.fory.type.Generics;
+import org.apache.fory.type.ScalaTypes;
 import org.apache.fory.type.TypeAnnotationUtils;
 import org.apache.fory.type.TypeUtils;
 import org.apache.fory.type.Types;
@@ -1261,7 +1262,9 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
     if (cls != null
         && cls != Object.class
         && !cls.isInterface()
-        && (cls.isEnum() || !ReflectionUtils.isAbstract(cls))
+        && (cls.isEnum()
+            || (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(cls))
+            || !ReflectionUtils.isAbstract(cls))
         && typeResolver(r -> r.isSerializable(cls))) {
       Reference classInfoRef = addExactTypeInfoField(cls);
       if (inlineReadTypeInfo) {

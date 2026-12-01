@@ -1088,6 +1088,9 @@ func primitiveSerializerForType(t reflect.Type) (Serializer, TypeId, bool) {
 	if t == durationType {
 		return durationSerializer{}, DURATION, true
 	}
+	if isUnregisteredEnumType(t) {
+		return &enumSerializer{type_: t, typeID: uint32(ENUM)}, ENUM, true
+	}
 	switch t.Kind() {
 	case reflect.Bool:
 		return boolSerializer{}, BOOL, true

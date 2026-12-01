@@ -761,6 +761,76 @@ public abstract class XlangTestBase extends ForyTestBase {
   }
 
   @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
+  public void testUnregisteredSimpleStruct(boolean enableCodegen) throws java.io.IOException {
+    String caseName = "test_unregistered_simple_struct";
+    Fory fory =
+        Fory.builder().withXlang(true).withCompatible(true).withCodegen(enableCodegen).build();
+
+    Item item = new Item();
+    item.name = "item";
+    HashMap<Integer, Double> f1 = new HashMap<>();
+    f1.put(1, 1.0);
+    f1.put(2, 2.0);
+    SimpleStruct obj = new SimpleStruct();
+    obj.f1 = f1;
+    obj.f2 = 39;
+    obj.f3 = item;
+    obj.f4 = "f4";
+    obj.f5 = Color.White;
+    obj.f6 = Collections.singletonList("f6");
+    obj.f7 = 40;
+    obj.f8 = 41;
+    obj.last = 42;
+
+    MemoryBuffer buffer = MemoryUtils.buffer(64);
+    fory.serialize(buffer, obj);
+    byte[] bytes = buffer.getBytes(0, buffer.writerIndex());
+    Assert.assertEquals(bytes[0], (byte) 0x41);
+    Assert.assertEquals(fory.deserialize(bytes, SimpleStruct.class), obj);
+
+    ExecutionContext ctx = prepareExecution(caseName, bytes);
+    runPeer(ctx);
+    MemoryBuffer buffer2 = readBuffer(ctx.dataFile());
+    Assert.assertEquals(fory.deserialize(buffer2, SimpleStruct.class), obj);
+  }
+
+  @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
+  public void testAsymmetricSimpleStruct(boolean enableCodegen) throws java.io.IOException {
+    String caseName = "test_asymmetric_simple_struct";
+    Fory fory =
+        Fory.builder().withXlang(true).withCompatible(true).withCodegen(enableCodegen).build();
+    fory.register(Color.class, 101);
+    fory.register(Item.class, 102);
+    fory.register(SimpleStruct.class, 103);
+
+    Item item = new Item();
+    item.name = "item";
+    HashMap<Integer, Double> f1 = new HashMap<>();
+    f1.put(1, 1.0);
+    f1.put(2, 2.0);
+    SimpleStruct obj = new SimpleStruct();
+    obj.f1 = f1;
+    obj.f2 = 39;
+    obj.f3 = item;
+    obj.f4 = "f4";
+    obj.f5 = Color.White;
+    obj.f6 = Collections.singletonList("f6");
+    obj.f7 = 40;
+    obj.f8 = 41;
+    obj.last = 42;
+
+    MemoryBuffer buffer = MemoryUtils.buffer(64);
+    fory.serialize(buffer, obj);
+    byte[] bytes = buffer.getBytes(0, buffer.writerIndex());
+    Assert.assertEquals(bytes[0], (byte) 0x41);
+
+    ExecutionContext ctx = prepareExecution(caseName, bytes);
+    runPeer(ctx);
+    MemoryBuffer buffer2 = readBuffer(ctx.dataFile());
+    Assert.assertEquals(fory.deserialize(buffer2, SimpleStruct.class), obj);
+  }
+
+  @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
   public void testStructEvolvingOverride(boolean enableCodegen) throws java.io.IOException {
     String caseName = "test_struct_evolving_override";
     Fory fory =

@@ -379,6 +379,10 @@ object ScalaXlangPeer {
       case "test_simple_struct" => roundTripValues(dataFile, simpleStructFory(false))
       case "test_exact_field_tags" => roundTripValues(dataFile, exactFieldTagsFory())
       case "test_named_simple_struct" => roundTripValues(dataFile, simpleStructFory(true))
+      case "test_unregistered_simple_struct" | "test_asymmetric_simple_struct" =>
+        val fory = newFory()
+        val value = fory.deserialize(Files.readAllBytes(dataFile), classOf[SimpleStruct])
+        Files.write(dataFile, fory.serialize(value))
       case "test_struct_evolving_override" => roundTripValues(dataFile, evolvingOverrideFory())
       case "test_list" | "test_map" | "test_item" => roundTripValues(dataFile, itemFory())
       case "test_integer" => roundTripValues(dataFile, integerFory())

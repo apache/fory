@@ -480,6 +480,44 @@ fn test_simple_struct() {
     fs::write(&data_file_path, new_bytes).unwrap();
 }
 
+fn run_unregistered_simple_struct() {
+    let data_file_path = get_data_file();
+    let bytes = fs::read(&data_file_path).unwrap();
+    let fory = Fory::builder().compatible(true).xlang(true).build();
+
+    let local_obj = SimpleStruct {
+        f1: HashMap::from([(1, 1.0f64), (2, 2.0f64)]),
+        f2: 39,
+        f3: Item {
+            name: "item".to_string(),
+        },
+        f4: "f4".to_string(),
+        f5: Color::White,
+        f6: vec!["f6".to_string()],
+        f7: 40,
+        f8: 41,
+        last: 42,
+    };
+    let remote_obj: SimpleStruct = fory.deserialize(&bytes).unwrap();
+    assert_eq!(remote_obj, local_obj);
+    let new_bytes = fory.serialize(&remote_obj).unwrap();
+    let new_local_obj: SimpleStruct = fory.deserialize(&new_bytes).unwrap();
+    assert_eq!(new_local_obj, local_obj);
+    fs::write(&data_file_path, new_bytes).unwrap();
+}
+
+#[test]
+#[ignore]
+fn test_unregistered_simple_struct() {
+    run_unregistered_simple_struct();
+}
+
+#[test]
+#[ignore]
+fn test_asymmetric_simple_struct() {
+    run_unregistered_simple_struct();
+}
+
 #[test]
 #[ignore]
 fn test_exact_field_tags() {

@@ -135,6 +135,7 @@ import org.apache.fory.type.DescriptorGrouper;
 import org.apache.fory.type.Float16;
 import org.apache.fory.type.Float16Array;
 import org.apache.fory.type.GenericType;
+import org.apache.fory.type.ScalaTypes;
 import org.apache.fory.type.TypeAnnotationUtils;
 import org.apache.fory.type.TypeUtils;
 import org.apache.fory.type.Types;
@@ -689,7 +690,7 @@ public class XtypeResolver extends TypeResolver {
       return Types.SET;
     } else if (Map.class.isAssignableFrom(type)) {
       return Types.MAP;
-    } else if (type.isEnum()) {
+    } else if (type.isEnum() || (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(type))) {
       return Types.ENUM;
     } else {
       // For unregistered classes, use NAMED_STRUCT so that class name is written
@@ -746,7 +747,8 @@ public class XtypeResolver extends TypeResolver {
         if (rawType == Object.class) {
           return false;
         }
-        if (rawType.isEnum()) {
+        if (rawType.isEnum()
+            || (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(rawType))) {
           return true;
         }
         if (Union.class.isAssignableFrom(rawType)) {
@@ -777,7 +779,10 @@ public class XtypeResolver extends TypeResolver {
     if (clz == Object.class) {
       return false;
     }
-    if (TypeUtils.unwrap(clz).isPrimitive() || clz.isEnum() || clz == String.class) {
+    if (TypeUtils.unwrap(clz).isPrimitive()
+        || clz.isEnum()
+        || (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(clz))
+        || clz == String.class) {
       return true;
     }
     if (clz.isArray()) {
@@ -958,6 +963,33 @@ public class XtypeResolver extends TypeResolver {
                 Types.IDENTITY_UNBOUND);
         classInfoMap.put(cls, info);
         return info;
+      }
+      if (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(cls)) {
+        Class<?> enumClass = ScalaTypes.resolveScalaEnumClass(cls);
+        if (enumClass != cls) {
+          TypeInfo enumInfo = getTypeInfo(enumClass);
+          classInfoMap.put(cls, enumInfo);
+          return enumInfo;
+        }
+        DisallowedList.checkNotInDisallowedList(enumClass.getName());
+        if (!checkType(enumClass.getName())) {
+          throw new InsecureException(
+              String.format("Class %s is forbidden for serialization.", enumClass.getName()));
+        }
+        Serializer<?> enumSerializer = createSerializerFromFactory(enumClass);
+        if (enumSerializer != null) {
+          TypeInfo info =
+              new TypeInfo(
+                  enumClass,
+                  null,
+                  null,
+                  enumSerializer,
+                  Types.ENUM,
+                  INVALID_USER_TYPE_ID,
+                  Types.IDENTITY_UNBOUND);
+          classInfoMap.put(enumClass, info);
+          return info;
+        }
       }
       if (isEligibleUnboundXlangStruct(cls)) {
         final Class<?> structCls = cls;

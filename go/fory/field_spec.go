@@ -1172,6 +1172,9 @@ func inferScalarTypeID(goType reflect.Type) (TypeId, error) {
 	if goType == durationType {
 		return DURATION, nil
 	}
+	if isUnregisteredEnumType(goType) {
+		return ENUM, nil
+	}
 	switch goType.Kind() {
 	case reflect.Bool:
 		return BOOL, nil
@@ -1724,6 +1727,11 @@ func typeIDFromHintName(goType reflect.Type, name string, encoding *string) (Typ
 		return DURATION, nil
 	case "decimal":
 		return DECIMAL, nil
+	case "enum":
+		if isNumericKind(baseType.Kind()) {
+			return ENUM, nil
+		}
+		return UNKNOWN, fmt.Errorf("enum type hint requires integer type, got %s", goType)
 	}
 	if encoding != nil {
 		return UNKNOWN, fmt.Errorf("encoding=%s is not valid for %s", *encoding, name)
@@ -1734,7 +1742,7 @@ func typeIDFromHintName(goType reflect.Type, name string, encoding *string) (Typ
 func isPrimitiveTypeName(name string) bool {
 	switch name {
 	case "bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
-		"float16", "bfloat16", "float32", "float64", "string", "bytes", "timestamp", "date", "duration", "decimal":
+		"float16", "bfloat16", "float32", "float64", "string", "bytes", "timestamp", "date", "duration", "decimal", "enum":
 		return true
 	default:
 		return false

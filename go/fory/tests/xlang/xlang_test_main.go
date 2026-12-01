@@ -770,6 +770,22 @@ func testSimpleStruct() {
 	writeFile(dataFile, serialized)
 }
 
+func testUnregisteredSimpleStruct() {
+	dataFile := getDataFile()
+	data := readFile(dataFile)
+	f := fory.New(fory.WithXlang(true), fory.WithCompatible(true))
+
+	var obj SimpleStruct
+	if err := f.Deserialize(data, &obj); err != nil {
+		panic(fmt.Sprintf("Failed to deserialize unregistered SimpleStruct: %v", err))
+	}
+	serialized, err := f.Serialize(&obj)
+	if err != nil {
+		panic(fmt.Sprintf("Failed to serialize unregistered SimpleStruct: %v", err))
+	}
+	writeFile(dataFile, serialized)
+}
+
 func testExactFieldTags() {
 	dataFile := getDataFile()
 	f := fory.New(fory.WithXlang(true), fory.WithCompatible(false))
@@ -2932,6 +2948,8 @@ func main() {
 		testExactFieldTags()
 	case "test_named_simple_struct":
 		testNamedSimpleStruct()
+	case "test_unregistered_simple_struct", "test_asymmetric_simple_struct":
+		testUnregisteredSimpleStruct()
 	case "test_struct_evolving_override":
 		testStructEvolvingOverride()
 	case "test_list":
