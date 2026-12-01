@@ -131,14 +131,30 @@ from pyfory.meta.metastring import MetaStringEncoder, MetaStringDecoder
 from pyfory.meta.meta_compressor import DeflaterMetaCompressor
 from pyfory.context import EncodedMetaString
 from pyfory.types import (
+    IdentityKind,
     TypeId,
+    is_enum_type,
+    is_ext_type,
     is_struct_type,
+    is_typed_user_type,
+    is_unbound_user_type,
+    is_union_type,
+    is_user_type,
     needs_user_type_id,
 )
 from pyfory.type_util import (
+    _MAPPING_TYPES,
+    _SEQUENCE_TYPES,
+    _SET_TYPES,
+    _get_args,
+    _get_origin,
+    get_homogeneous_tuple_elem_type,
     load_class,
     normalize_fory_type,
     record_class_factory,
+    resolve_generic_type_hints,
+    unwrap_optional,
+    unwrap_ref,
 )
 from pyfory._fory import (
     DYNAMIC_TYPE_ID,
@@ -146,7 +162,11 @@ from pyfory._fory import (
     NO_TYPE_ID,
     NO_USER_TYPE_ID,
 )
-from pyfory.meta.typedef import TypeDef, _typedef_hash_key, is_named_typedef_kind, is_struct_typedef_kind
+from pyfory.meta.typedef import (
+    TypeDef,
+    _typedef_hash_key,
+    is_field_bearing_typedef_kind,
+)
 from pyfory.meta.typedef_decoder import decode_typedef, skip_typedef
 from pyfory.meta.typedef_encoder import encode_typedef
 
@@ -160,6 +180,7 @@ namespace_decoder = MetaStringDecoder(".", "_")
 typename_decoder = MetaStringDecoder("$", "_")
 MIN_REMOTE_TYPE_DEF_LIMIT = 8192
 _MAX_REMOTE_TYPE_DEF_KEYS = 8192
+MAX_ANONYMOUS_SCHEMA_VERSIONS = 64
 MAX_CACHED_ENCODED_META_STRINGS = 8192
 MAX_CACHED_ENCODED_META_STRING_LENGTH = 2048
 _MAX_WIRE_TYPE_INFO_ALIASES = 8192
@@ -257,6 +278,15 @@ else:
             "typename_bytes",
             "dynamic_type",
             "type_def",
+            "identity_kind",
+            "is_registered",
+            "local_header_hash",
+            "_target_key",
+            "_type_hints_override",
+            "_last_adapted_hash",
+            "_last_adapted_info",
+            "_adapted_hashes",
+            "_adapted_infos",
         )
 
         def __init__(
@@ -269,6 +299,11 @@ else:
             typename_bytes=None,
             dynamic_type: bool = False,
             type_def: TypeDef = None,
+            identity_kind: int = IdentityKind.BY_ID,
+            is_registered: bool = True,
+            local_header_hash: int = 0,
+            target_key=None,
+            type_hints_override=None,
         ):
             self.cls = cls
             self.type_id = type_id
@@ -278,6 +313,49 @@ else:
             self.typename_bytes = typename_bytes
             self.dynamic_type = dynamic_type
             self.type_def = type_def
+            self.identity_kind = identity_kind
+            self.is_registered = is_registered
+            if local_header_hash:
+                self.local_header_hash = local_header_hash
+            elif type_def is not None:
+                self.local_header_hash = type_def.header_hash
+            else:
+                self.local_header_hash = 0
+            self._target_key = cls if target_key is None else target_key
+            self._type_hints_override = type_hints_override
+            self._last_adapted_hash = 0
+            self._last_adapted_info = None
+            self._adapted_hashes = None
+            self._adapted_infos = None
+
+        def get_adapted_type_info(self, hash_key: int):
+            if hash_key != 0 and self._last_adapted_hash == hash_key:
+                return self._last_adapted_info
+            hashes = self._adapted_hashes
+            if hashes is not None:
+                for i, h in enumerate(hashes):
+                    if h == hash_key:
+                        info = self._adapted_infos[i]
+                        self._last_adapted_hash = hash_key
+                        self._last_adapted_info = info
+                        return info
+            return None
+
+        def cache_adapted_type_info(self, hash_key: int, info):
+            if hash_key == 0:
+                return
+            self._last_adapted_hash = hash_key
+            self._last_adapted_info = info
+            if self._adapted_hashes is None:
+                self._adapted_hashes = [hash_key]
+                self._adapted_infos = [info]
+                return
+            for i, h in enumerate(self._adapted_hashes):
+                if h == hash_key:
+                    self._adapted_infos[i] = info
+                    return
+            self._adapted_hashes.append(hash_key)
+            self._adapted_infos.append(info)
 
         def __repr__(self):
             return f"TypeInfo(cls={self.cls}, type_id={self.type_id}, user_type_id={self.user_type_id}, serializer={self.serializer})"
@@ -369,8 +447,12 @@ class TypeResolver:
         "_used_user_type_ids",
         "_local_type_info_by_hash",
         "_meta_shared_type_info",
+        "_checked_unbound_type_defs",
         "_remote_schema_versions_by_type",
         "_total_accepted_schema_versions",
+        "_anonymous_schema_versions",
+        "_target_type_infos",
+        "_frozen",
         "meta_share",
         "_internal_py_serializer_map",
         "_actual_type_resolver",
@@ -406,14 +488,25 @@ class TypeResolver:
         # never accepted remote metadata or remote schema-version state.
         self._local_type_info_by_hash = {}
         self._meta_shared_type_info = {}
+        self._checked_unbound_type_defs = {}
         self._remote_schema_versions_by_type = {}
         self._total_accepted_schema_versions = 0
+        self._anonymous_schema_versions = 0
+        self._target_type_infos = {}
+        self._frozen = False
         self.typename_encoder = MetaStringEncoder("$", "_")
         self.typename_decoder = MetaStringDecoder("$", "_")
         self.meta_compressor = config.meta_compressor if config.meta_compressor is not None else DeflaterMetaCompressor()
         self.meta_share = config.meta_share
         self._internal_py_serializer_map = {}
         self._actual_type_resolver = self
+
+    def freeze(self):
+        self._frozen = True
+
+    def _check_not_frozen(self):
+        if self._frozen:
+            raise RuntimeError("Cannot register types or serializers after the first serialize/deserialize operation")
 
     def _set_actual_resolver(self, type_resolver):
         # Cython mode injects the compiled companion before initialize() so all
@@ -580,6 +673,7 @@ class TypeResolver:
         name: str = None,
         serializer=None,
     ):
+        self._check_not_frozen()
         namespace, typename = _split_registration_name(name)
         return self._register_type(
             cls,
@@ -597,6 +691,7 @@ class TypeResolver:
         name: str = None,
         serializer=None,
     ):
+        self._check_not_frozen()
         namespace, typename = _split_registration_name(name)
         if serializer is None:
             raise TypeError("register_union requires a serializer")
@@ -610,12 +705,16 @@ class TypeResolver:
             raise TypeError(f"type name {typename} and id {type_id} should not be set at the same time")
         if typename is None and type_id is None:
             type_id = self._next_type_id()
-        if type_id not in {0, None}:
+        if typename is None:
+            if type_id < 0 or type_id > 0xFFFFFFFE:
+                raise ValueError(f"user_type_id must be in range [0, 0xfffffffe], got {type_id}")
             user_type_id = type_id
             type_id = TypeId.TYPED_UNION
+            identity_kind = IdentityKind.BY_ID
         else:
             user_type_id = NO_USER_TYPE_ID
             type_id = TypeId.NAMED_UNION
+            identity_kind = IdentityKind.BY_NAME
         return self.__register_type(
             cls,
             type_id=type_id,
@@ -624,6 +723,8 @@ class TypeResolver:
             typename=typename,
             serializer=serializer,
             internal=False,
+            identity_kind=identity_kind,
+            is_registered=True,
         )
 
     def _register_type(
@@ -639,11 +740,15 @@ class TypeResolver:
     ):
         """Register type with given type id or typename. If typename is not None, it will be used for
         cross-language serialization."""
+        if not internal:
+            self._check_not_frozen()
         cls = normalize_fory_type(cls)
         if internal:
             if type_id is not None and type_id >= 0 and type_id > 0xFF:
                 raise ValueError(f"Internal type id overflow: {type_id}")
         else:
+            if type_id is not None and (type_id < 0 or type_id > 0xFFFFFFFE):
+                raise ValueError(f"user_type_id must be in range [0, 0xfffffffe], got {type_id}")
             if user_type_id not in {None, NO_USER_TYPE_ID} and (user_type_id < 0 or user_type_id > 0xFFFFFFFE):
                 raise ValueError(f"user_type_id must be in range [0, 0xfffffffe], got {user_type_id}")
         if serializer is not None and not isinstance(serializer, Serializer):
@@ -652,15 +757,17 @@ class TypeResolver:
                 self._actual_type_resolver,
                 cls,
             )
+        existing = self._types_info.get(cls)
         if (
-            cls in self._types_info
+            existing is not None
+            and existing.is_registered
             and type_id is None
             and typename is None
             and namespace is None
             and serializer is None
             and user_type_id in {None, NO_USER_TYPE_ID}
         ):
-            return self._types_info[cls]
+            return existing
         if serializer is None and self.xlang:
             serializer_cls = self._subclass_serializer_type(cls)
             if serializer_cls is not None:
@@ -683,7 +790,7 @@ class TypeResolver:
             type_id = self._next_type_id()
         if n_params == 2:
             raise TypeError(f"type name {typename} and id {type_id} should not be set at the same time")
-        if cls in self._types_info:
+        if existing is not None and existing.is_registered:
             raise TypeError(f"{cls} registered already")
         return self._register_xtype(
             cls,
@@ -710,38 +817,49 @@ class TypeResolver:
         evolving = True
         if object_meta is not None:
             evolving = object_meta.evolving
-        if serializer is None:
+        identity_kind = IdentityKind.BY_ID
+        if internal:
+            identity_kind = IdentityKind.BY_ID
+        elif serializer is None:
             if issubclass(cls, enum.Enum):
                 serializer = EnumSerializer(self._actual_type_resolver, cls)
                 if type_id is None:
                     type_id = TypeId.NAMED_ENUM
                     user_type_id = NO_USER_TYPE_ID
+                    identity_kind = IdentityKind.BY_NAME
                 else:
                     user_type_id = type_id
-                    type_id = TypeId.ENUM
+                    type_id = TypeId.TYPED_ENUM
+                    identity_kind = IdentityKind.BY_ID
             else:
                 serializer = None
                 if self.meta_share and evolving:
                     if type_id is None:
-                        type_id = TypeId.NAMED_COMPATIBLE_STRUCT
+                        type_id = TypeId.COMPATIBLE_STRUCT
                         user_type_id = NO_USER_TYPE_ID
+                        identity_kind = IdentityKind.BY_NAME
                     else:
                         user_type_id = type_id
                         type_id = TypeId.COMPATIBLE_STRUCT
+                        identity_kind = IdentityKind.BY_ID
                 else:
                     if type_id is None:
                         type_id = TypeId.NAMED_STRUCT
                         user_type_id = NO_USER_TYPE_ID
+                        identity_kind = IdentityKind.BY_NAME
                     else:
                         user_type_id = type_id
-                        type_id = TypeId.STRUCT
-        elif not internal:
+                        type_id = TypeId.TYPED_STRUCT
+                        identity_kind = IdentityKind.BY_ID
+        else:
             if type_id is None:
                 type_id = TypeId.NAMED_EXT
                 user_type_id = NO_USER_TYPE_ID
+                identity_kind = IdentityKind.BY_NAME
             else:
                 user_type_id = type_id
-                type_id = TypeId.EXT
+                type_id = TypeId.TYPED_EXT
+                identity_kind = IdentityKind.BY_ID
 
         return self.__register_type(
             cls,
@@ -751,6 +869,8 @@ class TypeResolver:
             namespace=namespace,
             typename=typename,
             internal=internal,
+            identity_kind=identity_kind,
+            is_registered=True,
         )
 
     def __register_type(
@@ -763,6 +883,8 @@ class TypeResolver:
         typename: str = None,
         serializer: Serializer = None,
         internal: bool = False,
+        identity_kind: int = IdentityKind.BY_ID,
+        is_registered: bool = True,
     ):
         dynamic_type = type_id is not None and type_id < 0
         # In metashare mode, for struct types, we want to keep serializer=None
@@ -776,7 +898,17 @@ class TypeResolver:
             serializer.need_to_write_ref = False
 
         if typename is None:
-            typeinfo = TypeInfo(cls, type_id, user_type_id, serializer, None, None, dynamic_type)
+            typeinfo = TypeInfo(
+                cls,
+                type_id,
+                user_type_id,
+                serializer,
+                None,
+                None,
+                dynamic_type,
+                identity_kind=identity_kind,
+                is_registered=is_registered,
+            )
         else:
             if namespace is None:
                 splits = typename.rsplit(".", 1)
@@ -790,24 +922,34 @@ class TypeResolver:
             ns_meta_bytes = self.shared_registry.get_encoded_meta_string(ns_metastr)
             type_metastr = self.typename_encoder.encode(typename)
             type_meta_bytes = self.shared_registry.get_encoded_meta_string(type_metastr)
-            typeinfo = TypeInfo(cls, type_id, user_type_id, serializer, ns_meta_bytes, type_meta_bytes, dynamic_type)
+            typeinfo = TypeInfo(
+                cls,
+                type_id,
+                user_type_id,
+                serializer,
+                ns_meta_bytes,
+                type_meta_bytes,
+                dynamic_type,
+                identity_kind=identity_kind,
+                is_registered=is_registered,
+            )
             self._named_type_to_type_info[(namespace, typename)] = typeinfo
             self._ns_type_to_type_info[(ns_meta_bytes, type_meta_bytes)] = typeinfo
         self._types_info[cls] = typeinfo
         if type_id is not None and type_id != 0:
-            if needs_user_type_id(type_id) and user_type_id not in {None, NO_USER_TYPE_ID}:
+            if needs_user_type_id(type_id, identity_kind) and user_type_id not in {None, NO_USER_TYPE_ID}:
                 existing = self._user_type_id_to_type_info.get(user_type_id)
                 if existing is not None and existing.cls is not cls:
                     raise TypeError(f"user_type_id {user_type_id} already registered for {existing.cls}")
-            if needs_user_type_id(type_id) and user_type_id not in {None, NO_USER_TYPE_ID}:
                 if user_type_id not in self._user_type_id_to_type_info or not internal:
                     self._user_type_id_to_type_info[user_type_id] = typeinfo
                 self._used_user_type_ids.add(user_type_id)
-            elif not TypeId.is_namespaced_type(type_id):
+            elif not is_user_type(type_id):
                 if type_id not in self._type_id_to_type_info or not internal:
                     self._type_id_to_type_info[type_id] = typeinfo
         self._types_info[cls] = typeinfo
-        self._index_python_type(cls)
+        if is_registered:
+            self._index_python_type(cls)
         return typeinfo
 
     def _index_python_type(self, cls):
@@ -832,16 +974,18 @@ class TypeResolver:
         return type_id
 
     def register_serializer(self, cls, serializer):
+        self._check_not_frozen()
         cls = normalize_fory_type(cls)
         assert isinstance(cls, type) or type(cls) is int, cls
-        if cls not in self._types_info:
+        if cls not in self._types_info or not self._types_info[cls].is_registered:
             raise TypeUnregisteredError(f"{cls} not registered")
         typeinfo = self._types_info[cls]
         if typeinfo.serializer is serializer:
             return
         prev_type_id = typeinfo.type_id
         prev_user_type_id = typeinfo.user_type_id
-        if needs_user_type_id(prev_type_id) and prev_user_type_id not in {None, NO_USER_TYPE_ID}:
+        prev_identity_kind = typeinfo.identity_kind
+        if needs_user_type_id(prev_type_id, prev_identity_kind) and prev_user_type_id not in {None, NO_USER_TYPE_ID}:
             self._user_type_id_to_type_info.pop(prev_user_type_id, None)
         elif self._type_id_to_type_info.get(prev_type_id) is typeinfo:
             # Collection aliases share a built-in wire ID, whose reader must
@@ -851,15 +995,19 @@ class TypeResolver:
             if typeinfo.typename_bytes is not None:
                 typeinfo.type_id = TypeId.NAMED_EXT
                 typeinfo.user_type_id = NO_USER_TYPE_ID
+                typeinfo.identity_kind = IdentityKind.BY_NAME
             else:
-                typeinfo.type_id = TypeId.EXT
+                typeinfo.type_id = TypeId.TYPED_EXT
+                typeinfo.identity_kind = IdentityKind.BY_ID
                 if typeinfo.user_type_id in {None, NO_USER_TYPE_ID}:
                     typeinfo.user_type_id = self._next_type_id()
                     self._used_user_type_ids.add(typeinfo.user_type_id)
+            typeinfo.type_def = None
+            typeinfo.local_header_hash = 0
             typeinfo.serializer = serializer
-        if needs_user_type_id(typeinfo.type_id) and typeinfo.user_type_id not in {None, NO_USER_TYPE_ID}:
+        if needs_user_type_id(typeinfo.type_id, typeinfo.identity_kind) and typeinfo.user_type_id not in {None, NO_USER_TYPE_ID}:
             self._user_type_id_to_type_info[typeinfo.user_type_id] = typeinfo
-        else:
+        elif not is_user_type(typeinfo.type_id):
             self._type_id_to_type_info[typeinfo.type_id] = typeinfo
 
     def get_serializer(self, cls: type):
@@ -869,6 +1017,79 @@ class TypeResolver:
             Returns or create serializer for the provided type
         """
         return self.get_type_info(cls).serializer
+
+    @staticmethod
+    def _has_custom_reduce(cls) -> bool:
+        return (hasattr(cls, "__reduce__") and cls.__reduce__ is not object.__reduce__) or (
+            hasattr(cls, "__reduce_ex__") and cls.__reduce_ex__ is not object.__reduce_ex__
+        )
+
+    def _create_unbound_type_info(self, cls):
+        """Lazily create a local UNBOUND TypeInfo for an unregistered plain dataclass/enum/union.
+
+        This entry is stored ONLY in `_types_info` (never in dynamic ID/name registries) so
+        untyped dynamic sites never resolve unregistered types while declared targets do.
+        """
+        if isinstance(cls, type) and issubclass(cls, enum.Enum):
+            serializer = EnumSerializer(self._actual_type_resolver, cls)
+            typeinfo = TypeInfo(
+                cls,
+                TypeId.ENUM,
+                NO_USER_TYPE_ID,
+                serializer,
+                None,
+                None,
+                False,
+                None,
+                identity_kind=IdentityKind.UNBOUND,
+                is_registered=False,
+            )
+            self._types_info[cls] = typeinfo
+            return typeinfo
+        if isinstance(cls, type) and dataclasses.is_dataclass(cls) and not inspect.isabstract(cls):
+            if self.strict and self._has_custom_reduce(cls):
+                raise TypeUnregisteredError(f"{cls} has custom reduce hooks and must be registered explicitly")
+            object_meta = extract_object_meta(cls)
+            evolving = object_meta.evolving if object_meta is not None else True
+            type_id = TypeId.COMPATIBLE_STRUCT if (self.meta_share and evolving) else TypeId.STRUCT
+            typeinfo = TypeInfo(
+                cls,
+                type_id,
+                NO_USER_TYPE_ID,
+                None,
+                None,
+                None,
+                False,
+                None,
+                identity_kind=IdentityKind.UNBOUND,
+                is_registered=False,
+            )
+            self._types_info[cls] = typeinfo
+            self._set_type_info(typeinfo)
+            return typeinfo
+        origin = _get_origin(cls)
+        if origin is typing.Union or (hasattr(types, "UnionType") and isinstance(cls, types.UnionType)):
+            args = [arg for arg in _get_args(cls) if arg is not type(None)]
+            if len(args) == 0:
+                return self.get_type_info(type(None))
+            if len(args) == 1:
+                return self.get_type_info(args[0])
+            serializer = UnionSerializer(self._actual_type_resolver, cls, args)
+            typeinfo = TypeInfo(
+                cls,
+                TypeId.UNION,
+                NO_USER_TYPE_ID,
+                serializer,
+                None,
+                None,
+                False,
+                None,
+                identity_kind=IdentityKind.UNBOUND,
+                is_registered=False,
+            )
+            self._types_info[cls] = typeinfo
+            return typeinfo
+        return None
 
     def get_type_info(self, cls, create=True):
         cls = normalize_fory_type(cls)
@@ -887,11 +1108,17 @@ class TypeResolver:
             collection_info = self._collection_type_info(cls)
             if collection_info is not None:
                 return collection_info
-        if self.require_registration and not issubclass(cls, Enum):
+        # Fory 2.0: in xlang mode (any strict) and native strict=True mode,
+        # unregistered plain dataclasses, enums, and typing.Unions lazily use UNBOUND.
+        if self.xlang or self.require_registration:
+            unbound_info = self._create_unbound_type_info(cls)
+            if unbound_info is not None:
+                return unbound_info
             raise TypeUnregisteredError(f"{cls} not registered")
         logger.info("Type %s not registered", cls)
         serializer = self._create_serializer(cls)
         type_id = None
+        identity_kind = IdentityKind.BY_NAME
         if not self.xlang:
             if isinstance(serializer, EnumSerializer):
                 type_id = TypeId.NAMED_ENUM
@@ -899,28 +1126,265 @@ class TypeResolver:
                 type_id = TypeId.NAMED_EXT
             elif self._internal_py_serializer_map.get(type(serializer)) is not None:
                 type_id = self._internal_py_serializer_map.get(type(serializer))[1]
+                identity_kind = IdentityKind.BY_ID
             if not self.require_registration:
                 from pyfory import struct as struct_module
 
                 data_class_types = tuple(
-                    cls
-                    for cls in (
+                    c
+                    for c in (
                         getattr(struct_module, "DataClassSerializer", None),
                         getattr(struct_module, "DataClassStubSerializer", None),
                     )
-                    if cls is not None
+                    if c is not None
                 )
                 if data_class_types and isinstance(serializer, data_class_types):
-                    type_id = TypeId.NAMED_STRUCT
+                    object_meta = extract_object_meta(cls)
+                    evolving = object_meta.evolving if object_meta is not None else True
+                    if self.meta_share and evolving:
+                        type_id = TypeId.COMPATIBLE_STRUCT
+                        serializer = None
+                    else:
+                        type_id = TypeId.NAMED_STRUCT
         if type_id is None:
             raise TypeUnregisteredError(f"{cls} must be registered using `fory.register_type` API")
-        return self.__register_type(
+        typeinfo = self.__register_type(
             cls,
             type_id=type_id,
             namespace=cls.__module__,
             typename=cls.__qualname__,
             serializer=serializer,
+            identity_kind=identity_kind,
+            is_registered=True,
         )
+        if typeinfo.serializer is None:
+            self._set_type_info(typeinfo)
+        return typeinfo
+
+    def resolve_target_type_info(self, target_type):
+        """Resolve an explicit root or container target type to its TypeInfo."""
+        if target_type is None or target_type is typing.Any or target_type is object:
+            return None
+        unwrapped, _ = unwrap_optional(target_type)
+        if unwrapped is typing.Any or unwrapped is object:
+            return None
+        normalized = normalize_fory_type(unwrapped)
+        cached = self._types_info.get(normalized)
+        if cached is not None:
+            if cached.serializer is None:
+                self._set_type_info(cached)
+            return cached
+        cached = self._target_type_infos.get(normalized)
+        if cached is not None:
+            if cached.serializer is None:
+                self._set_type_info(cached)
+            return cached
+        origin = _get_origin(normalized)
+        args = _get_args(normalized)
+        if origin is not None:
+            if origin is typing.Union or (hasattr(types, "UnionType") and isinstance(normalized, types.UnionType)):
+                alt_types = [arg for arg in args if arg is not type(None)]
+                if len(alt_types) == 0:
+                    return self.get_type_info(type(None))
+                if len(alt_types) == 1:
+                    return self.resolve_target_type_info(alt_types[0])
+                serializer = UnionSerializer(self._actual_type_resolver, normalized, alt_types)
+                info = TypeInfo(
+                    normalized,
+                    TypeId.UNION,
+                    NO_USER_TYPE_ID,
+                    serializer,
+                    None,
+                    None,
+                    False,
+                    None,
+                    identity_kind=IdentityKind.UNBOUND,
+                    is_registered=False,
+                    target_key=normalized,
+                )
+                self._target_type_infos[normalized] = info
+                return info
+            if origin in _SEQUENCE_TYPES and args:
+                elem_type, elem_ref = unwrap_ref(args[0])
+                elem_type, _ = unwrap_optional(elem_type)
+                elem_info = self.resolve_field_target_type_info(elem_type)
+                elem_ser = None if elem_info is None else elem_info.serializer
+                if origin in (typing.Sequence, typing.MutableSequence) or origin.__name__ in ("Sequence", "MutableSequence"):
+                    from pyfory.collection import SequenceSerializer
+
+                    ser = SequenceSerializer(self._actual_type_resolver, list, elem_ser, elem_ref, elem_type_info=elem_info)
+                else:
+                    ser = ListSerializer(self._actual_type_resolver, list, elem_ser, elem_ref, elem_type_info=elem_info)
+                info = TypeInfo(
+                    list,
+                    TypeId.LIST,
+                    NO_USER_TYPE_ID,
+                    ser,
+                    None,
+                    None,
+                    False,
+                    None,
+                    identity_kind=IdentityKind.BY_ID,
+                    is_registered=False,
+                    target_key=normalized,
+                )
+                self._target_type_infos[normalized] = info
+                return info
+            if origin in _SET_TYPES and args:
+                elem_type, elem_ref = unwrap_ref(args[0])
+                elem_type, _ = unwrap_optional(elem_type)
+                elem_info = self.resolve_field_target_type_info(elem_type)
+                elem_ser = None if elem_info is None else elem_info.serializer
+                if origin in (typing.AbstractSet, typing.MutableSet) or origin.__name__ in ("Set", "MutableSet"):
+                    from pyfory.collection import SetCollectionSerializer
+
+                    ser = SetCollectionSerializer(self._actual_type_resolver, set, elem_ser, elem_ref, elem_type_info=elem_info)
+                else:
+                    ser = SetSerializer(self._actual_type_resolver, set, elem_ser, elem_ref, elem_type_info=elem_info)
+                info = TypeInfo(
+                    set,
+                    TypeId.SET,
+                    NO_USER_TYPE_ID,
+                    ser,
+                    None,
+                    None,
+                    False,
+                    None,
+                    identity_kind=IdentityKind.BY_ID,
+                    is_registered=False,
+                    target_key=normalized,
+                )
+                self._target_type_infos[normalized] = info
+                return info
+            if origin in (tuple, typing.Tuple) and args:
+                elem_type = get_homogeneous_tuple_elem_type(args)
+                if elem_type is not None:
+                    elem_type, elem_ref = unwrap_ref(elem_type)
+                    elem_type, _ = unwrap_optional(elem_type)
+                    elem_info = self.resolve_field_target_type_info(elem_type)
+                    elem_ser = None if elem_info is None else elem_info.serializer
+                    ser = TupleSerializer(self._actual_type_resolver, tuple, elem_ser, elem_ref, elem_type_info=elem_info)
+                    tuple_tid = TypeId.LIST if self.xlang else self.get_type_info(tuple).type_id
+                    info = TypeInfo(
+                        tuple,
+                        tuple_tid,
+                        NO_USER_TYPE_ID,
+                        ser,
+                        None,
+                        None,
+                        False,
+                        None,
+                        identity_kind=IdentityKind.BY_ID,
+                        is_registered=False,
+                        target_key=normalized,
+                    )
+                    self._target_type_infos[normalized] = info
+                    return info
+                return self.get_type_info(list if self.xlang else tuple)
+            if origin in _MAPPING_TYPES and len(args) >= 2:
+                key_type, key_ref = unwrap_ref(args[0])
+                key_type, _ = unwrap_optional(key_type)
+                val_type, val_ref = unwrap_ref(args[1])
+                val_type, _ = unwrap_optional(val_type)
+                key_info = self.resolve_field_target_type_info(key_type)
+                val_info = self.resolve_field_target_type_info(val_type)
+                key_ser = None if key_info is None else key_info.serializer
+                val_ser = None if val_info is None else val_info.serializer
+                key_write_ti = self.compatible and key_info is not None and key_info.type_id == TypeId.COMPATIBLE_STRUCT
+                val_write_ti = self.compatible and val_info is not None and val_info.type_id == TypeId.COMPATIBLE_STRUCT
+                if origin in (typing.Mapping, typing.MutableMapping) or origin.__name__ in ("Mapping", "MutableMapping"):
+                    from pyfory.collection import MappingSerializer
+
+                    map_cls = MappingSerializer
+                else:
+                    map_cls = MapSerializer
+                ser = map_cls(
+                    self._actual_type_resolver,
+                    dict,
+                    key_ser,
+                    val_ser,
+                    key_ref,
+                    val_ref,
+                    key_write_ti,
+                    val_write_ti,
+                    key_type_info=key_info,
+                    value_type_info=val_info,
+                )
+                info = TypeInfo(
+                    dict,
+                    TypeId.MAP,
+                    NO_USER_TYPE_ID,
+                    ser,
+                    None,
+                    None,
+                    False,
+                    None,
+                    identity_kind=IdentityKind.BY_ID,
+                    is_registered=False,
+                    target_key=normalized,
+                )
+                self._target_type_infos[normalized] = info
+                return info
+            if isinstance(origin, type) and dataclasses.is_dataclass(origin) and not inspect.isabstract(origin):
+                if self.strict and self._has_custom_reduce(origin):
+                    raise TypeUnregisteredError(f"{origin} has custom reduce hooks and must be registered explicitly")
+                _, hints = resolve_generic_type_hints(normalized)
+                base_info = self._types_info.get(origin)
+                if base_info is not None and base_info.is_registered:
+                    tid = base_info.type_id
+                    uid = base_info.user_type_id
+                    ikind = base_info.identity_kind
+                    ns_b = base_info.namespace_bytes
+                    tn_b = base_info.typename_bytes
+                else:
+                    object_meta = extract_object_meta(origin)
+                    evolving = object_meta.evolving if object_meta is not None else True
+                    tid = TypeId.COMPATIBLE_STRUCT if (self.meta_share and evolving) else TypeId.STRUCT
+                    uid = NO_USER_TYPE_ID
+                    ikind = IdentityKind.UNBOUND
+                    ns_b = None
+                    tn_b = None
+                info = TypeInfo(
+                    origin,
+                    tid,
+                    uid,
+                    None,
+                    ns_b,
+                    tn_b,
+                    False,
+                    None,
+                    identity_kind=ikind,
+                    is_registered=False,
+                    target_key=normalized,
+                    type_hints_override=hints,
+                )
+                self._target_type_infos[normalized] = info
+                self._set_type_info(info)
+                return info
+        if isinstance(normalized, type) and inspect.isabstract(normalized):
+            if self.xlang:
+                collection_info = self._collection_type_info(normalized)
+                if collection_info is not None:
+                    return collection_info
+            return None
+        return self.get_type_info(normalized, create=True)
+
+    def resolve_field_target_type_info(self, target_type):
+        """Resolve a field/element annotation to a target TypeInfo, or None if dynamic/abstract."""
+        if target_type is None or target_type is typing.Any or target_type is object:
+            return None
+        if isinstance(target_type, (tuple, list, typing.TypeVar)):
+            return None
+        unwrapped, _ = unwrap_optional(target_type)
+        origin = _get_origin(unwrapped)
+        if origin is typing.Union or (hasattr(types, "UnionType") and isinstance(unwrapped, types.UnionType)):
+            # typing.Union[A, B] fields are polymorphic (wire carries the active branch's TypeId,
+            # not TypeId.UNION), so leave them dynamic.
+            return None
+        try:
+            return self.resolve_target_type_info(target_type)
+        except (TypeUnregisteredError, TypeError):
+            return None
 
     def _collection_type_info(self, cls):
         if self._subclass_serializer_type(cls) is not None:
@@ -944,28 +1408,58 @@ class TypeResolver:
             # Set a stub serializer FIRST to break recursion for self-referencing types.
             # get_type_info() only calls _set_type_info when serializer is None,
             # so setting stub first prevents re-entry for circular type references.
-            typeinfo.serializer = DataClassStubSerializer(serializer_type_resolver, typeinfo.cls)
+            if typeinfo.serializer is None:
+                typeinfo.serializer = DataClassStubSerializer(serializer_type_resolver, typeinfo.cls)
 
-            if self.meta_share:
-                type_def = encode_typedef(serializer_type_resolver, typeinfo.cls)
-                if type_def is not None:
-                    typeinfo.serializer = type_def.create_serializer(serializer_type_resolver)
-                    typeinfo.type_def = type_def
-                else:
-                    typeinfo.serializer = DataClassSerializer(serializer_type_resolver, typeinfo.cls)
-            else:
-                typeinfo.serializer = DataClassSerializer(serializer_type_resolver, typeinfo.cls)
-        else:
-            typeinfo.serializer = self._create_serializer(typeinfo.cls)
-            if (
-                self.meta_share
-                and typeinfo.type_def is None
-                and (
-                    TypeId.is_namespaced_type(type_id)
-                    or (needs_user_type_id(type_id) and typeinfo.user_type_id is not None and typeinfo.user_type_id != NO_USER_TYPE_ID)
+            if self.meta_share and type_id == TypeId.COMPATIBLE_STRUCT:
+                type_def = encode_typedef(
+                    serializer_type_resolver,
+                    typeinfo.cls,
+                    include_fields=True,
+                    typeinfo=typeinfo,
+                    type_hints_override=typeinfo._type_hints_override,
                 )
-            ):
-                typeinfo.type_def = encode_typedef(serializer_type_resolver, typeinfo.cls)
+                if type_def is not None:
+                    typeinfo.type_def = type_def
+                    typeinfo.local_header_hash = type_def.header_hash
+                    typeinfo.serializer = type_def.create_serializer(
+                        serializer_type_resolver,
+                        target_cls=typeinfo.cls,
+                        type_hints_override=typeinfo._type_hints_override,
+                    )
+                else:
+                    typeinfo.serializer = DataClassSerializer(
+                        serializer_type_resolver,
+                        typeinfo.cls,
+                        type_hints_override=typeinfo._type_hints_override,
+                    )
+            else:
+                if self.meta_share and type_id == TypeId.NAMED_STRUCT and typeinfo.type_def is None:
+                    type_def = encode_typedef(
+                        serializer_type_resolver,
+                        typeinfo.cls,
+                        include_fields=False,
+                        typeinfo=typeinfo,
+                    )
+                    typeinfo.type_def = type_def
+                    typeinfo.local_header_hash = type_def.header_hash
+                typeinfo.serializer = DataClassSerializer(
+                    serializer_type_resolver,
+                    typeinfo.cls,
+                    type_hints_override=typeinfo._type_hints_override,
+                )
+        else:
+            if typeinfo.serializer is None:
+                typeinfo.serializer = self._create_serializer(typeinfo.cls)
+            if self.meta_share and typeinfo.type_def is None and typeinfo.identity_kind == IdentityKind.BY_NAME:
+                type_def = encode_typedef(
+                    serializer_type_resolver,
+                    typeinfo.cls,
+                    include_fields=False,
+                    typeinfo=typeinfo,
+                )
+                typeinfo.type_def = type_def
+                typeinfo.local_header_hash = type_def.header_hash
 
         return typeinfo
 
@@ -1050,21 +1544,21 @@ class TypeResolver:
     def is_registered_by_name(self, cls):
         cls = normalize_fory_type(cls)
         typeinfo = self._types_info.get(cls)
-        if typeinfo is None:
+        if typeinfo is None or not typeinfo.is_registered:
             return False
-        return TypeId.is_namespaced_type(typeinfo.type_id)
+        return typeinfo.identity_kind == IdentityKind.BY_NAME
 
     def is_registered_by_id(self, cls=None, type_id=None, user_type_id=NO_USER_TYPE_ID):
         if cls is not None:
             cls = normalize_fory_type(cls)
             typeinfo = self._types_info.get(cls)
-            if typeinfo is None:
+            if typeinfo is None or not typeinfo.is_registered:
                 return False
-            return not TypeId.is_namespaced_type(typeinfo.type_id)
+            return typeinfo.identity_kind == IdentityKind.BY_ID
         else:
             if type_id is None:
                 return False
-            if needs_user_type_id(type_id):
+            if is_typed_user_type(type_id) or (type_id == TypeId.COMPATIBLE_STRUCT and user_type_id not in {None, NO_USER_TYPE_ID}):
                 if user_type_id in {None, NO_USER_TYPE_ID}:
                     return False
                 return user_type_id in self._user_type_id_to_type_info
@@ -1128,13 +1622,13 @@ class TypeResolver:
             return
         type_id = typeinfo.type_id
         buffer.write_uint8(type_id)
-        if type_id in {TypeId.ENUM, TypeId.STRUCT, TypeId.EXT, TypeId.TYPED_UNION}:
+        if type_id == TypeId.COMPATIBLE_STRUCT:
+            self.write_shared_type_meta(write_context, typeinfo)
+            return
+        if is_typed_user_type(type_id):
             if typeinfo.user_type_id in {None, NO_USER_TYPE_ID}:
                 raise TypeError(f"user_type_id required for type_id {type_id}")
             buffer.write_var_uint32(typeinfo.user_type_id)
-            return
-        if type_id in {TypeId.COMPATIBLE_STRUCT, TypeId.NAMED_COMPATIBLE_STRUCT}:
-            self.write_shared_type_meta(write_context, typeinfo)
             return
         if TypeId.is_namespaced_type(type_id):
             if self.meta_share:
@@ -1143,10 +1637,131 @@ class TypeResolver:
                 write_context.meta_string_writer.write_encoded_meta_string(buffer, typeinfo.namespace_bytes)
                 write_context.meta_string_writer.write_encoded_meta_string(buffer, typeinfo.typename_bytes)
 
+    @staticmethod
+    def _is_skip_target(expected_typeinfo) -> bool:
+        if expected_typeinfo is None:
+            return False
+        from pyfory.struct import UnknownStruct
+
+        return expected_typeinfo.cls is UnknownStruct
+
+    @staticmethod
+    def _is_compatible_target_cls(actual_cls, expected_cls) -> bool:
+        if actual_cls is expected_cls:
+            return True
+        return isinstance(actual_cls, type) and isinstance(expected_cls, type) and issubclass(actual_cls, expected_cls)
+
+    def _matches_expected_non_evolving_kind(self, wire_type_id, expected_typeinfo) -> bool:
+        if is_enum_type(wire_type_id):
+            return isinstance(expected_typeinfo.cls, type) and issubclass(expected_typeinfo.cls, Enum)
+        if is_struct_type(wire_type_id):
+            return is_struct_type(expected_typeinfo.type_id)
+        if is_ext_type(wire_type_id):
+            return is_ext_type(expected_typeinfo.type_id)
+        if is_union_type(wire_type_id):
+            return is_union_type(expected_typeinfo.type_id)
+        return False
+
+    def _resolve_unbound_non_evolving_type_info(self, type_id, expected_typeinfo):
+        if expected_typeinfo is None:
+            raise TypeUnregisteredError(f"Unregistered type id {type_id} requires a declared target type")
+        if self._is_skip_target(expected_typeinfo):
+            if type_id == TypeId.ENUM:
+                return self._get_nonexist_enum_type_info()
+            raise TypeUnregisteredError(f"Cannot skip non-evolving UNBOUND type id {type_id}")
+        if self._matches_expected_non_evolving_kind(type_id, expected_typeinfo):
+            if expected_typeinfo.serializer is None:
+                self._set_type_info(expected_typeinfo)
+            return expected_typeinfo
+        raise TypeError(f"Wire type id {type_id} is incompatible with declared target {expected_typeinfo.cls}")
+
+    def _resolve_typed_user_type_info(self, type_id, user_type_id, expected_typeinfo):
+        reg = self._user_type_id_to_type_info.get(user_type_id)
+        if expected_typeinfo is None:
+            if reg is not None:
+                if reg.serializer is None:
+                    self._set_type_info(reg)
+                return reg
+            if type_id == TypeId.TYPED_ENUM:
+                return self._get_nonexist_enum_type_info()
+            raise TypeUnregisteredError(f"type id {type_id} (user {user_type_id}) not registered")
+        if self._is_skip_target(expected_typeinfo):
+            if reg is not None:
+                if reg.serializer is None:
+                    self._set_type_info(reg)
+                return reg
+            if type_id == TypeId.TYPED_ENUM:
+                return self._get_nonexist_enum_type_info()
+            raise TypeUnregisteredError(f"type id {type_id} (user {user_type_id}) not registered")
+        if reg is not None:
+            if self._is_compatible_target_cls(reg.cls, expected_typeinfo.cls):
+                if reg.serializer is None:
+                    self._set_type_info(reg)
+                return reg
+            raise TypeError(f"Registered type {reg.cls} does not match declared target {expected_typeinfo.cls}")
+        if self._matches_expected_non_evolving_kind(type_id, expected_typeinfo):
+            if expected_typeinfo.serializer is None:
+                self._set_type_info(expected_typeinfo)
+            return expected_typeinfo
+        raise TypeError(f"Wire type id {type_id} (user {user_type_id}) is incompatible with declared target {expected_typeinfo.cls}")
+
+    def _resolve_named_non_meta_share_type_info(self, type_id, ns_metabytes, type_metabytes, expected_typeinfo):
+        typeinfo = self._ns_type_to_type_info.get((ns_metabytes, type_metabytes))
+        ns = None
+        typename = None
+        if typeinfo is None:
+            ns = ns_metabytes.decode(self.namespace_decoder)
+            typename = type_metabytes.decode(self.typename_decoder)
+            typeinfo = self._named_type_to_type_info.get((ns, typename))
+            cache_alias = True
+            if typeinfo is None and not self.strict:
+                if typename:
+                    alt_typename = typename[0].upper() + typename[1:]
+                    typeinfo = self._named_type_to_type_info.get((ns, alt_typename))
+                if typeinfo is None and not ns and "." in typename:
+                    split_ns, split_typename = typename.rsplit(".", 1)
+                    typeinfo = self._named_type_to_type_info.get((split_ns, split_typename))
+                    if typeinfo is None:
+                        ns, typename = split_ns, split_typename
+                if typeinfo is None and typename:
+                    matches = [info for (reg_ns, reg_typename), info in self._named_type_to_type_info.items() if reg_typename == typename]
+                    if len(matches) == 1:
+                        typeinfo = matches[0]
+                        cache_alias = False
+            if typeinfo is not None and cache_alias:
+                self._cache_wire_type_info(ns_metabytes, type_metabytes, typeinfo)
+        if typeinfo is not None:
+            if typeinfo.serializer is None:
+                self._set_type_info(typeinfo)
+            if expected_typeinfo is None or self._is_skip_target(expected_typeinfo):
+                return typeinfo
+            if self._is_compatible_target_cls(typeinfo.cls, expected_typeinfo.cls):
+                return typeinfo
+            raise TypeError(f"Registered type {typeinfo.cls} does not match declared target {expected_typeinfo.cls}")
+        if expected_typeinfo is not None:
+            if self._is_skip_target(expected_typeinfo):
+                if type_id == TypeId.NAMED_ENUM:
+                    return self._get_nonexist_enum_type_info()
+            elif self._matches_expected_non_evolving_kind(type_id, expected_typeinfo):
+                if expected_typeinfo.serializer is None:
+                    self._set_type_info(expected_typeinfo)
+                return expected_typeinfo
+            else:
+                raise TypeError(f"Wire type id {type_id} is incompatible with declared target {expected_typeinfo.cls}")
+        if not self.strict and not self.xlang:
+            cls = load_class((ns or "") + "#" + (typename or ""), policy=self.policy)
+            typeinfo = self.get_type_info(cls)
+            self._cache_wire_type_info(ns_metabytes, type_metabytes, typeinfo)
+            return typeinfo
+        if type_id == TypeId.NAMED_ENUM:
+            return self._get_nonexist_enum_type_info()
+        name = ns + "." + typename if ns else typename
+        raise TypeUnregisteredError(f"{name} not registered")
+
     def read_type_info(self, read_context, expected_typeinfo=None):
         buffer = read_context.buffer
         type_id = buffer.read_uint8()
-        if type_id in {TypeId.COMPATIBLE_STRUCT, TypeId.NAMED_COMPATIBLE_STRUCT}:
+        if type_id == TypeId.COMPATIBLE_STRUCT:
             return self.read_shared_type_meta(
                 read_context,
                 type_id=type_id,
@@ -1161,38 +1776,17 @@ class TypeResolver:
                 )
             ns_metabytes = read_context.meta_string_reader.read_encoded_meta_string(buffer)
             type_metabytes = read_context.meta_string_reader.read_encoded_meta_string(buffer)
-            typeinfo = self._ns_type_to_type_info.get((ns_metabytes, type_metabytes))
-            if typeinfo is None:
-                ns = ns_metabytes.decode(self.namespace_decoder)
-                typename = type_metabytes.decode(self.typename_decoder)
-                typeinfo = self._named_type_to_type_info.get((ns, typename))
-                if typeinfo is None and self.strict:
-                    name = ns + "." + typename if ns else typename
-                    raise TypeUnregisteredError(f"{name} not registered")
-                if typeinfo is None and typename:
-                    alt_typename = typename[0].upper() + typename[1:]
-                    typeinfo = self._named_type_to_type_info.get((ns, alt_typename))
-                if typeinfo is not None:
-                    self._cache_wire_type_info(ns_metabytes, type_metabytes, typeinfo)
-                    return typeinfo
-                if not ns and "." in typename:
-                    split_ns, split_typename = typename.rsplit(".", 1)
-                    typeinfo = self._named_type_to_type_info.get((split_ns, split_typename))
-                    if typeinfo is not None:
-                        self._cache_wire_type_info(ns_metabytes, type_metabytes, typeinfo)
-                        return typeinfo
-                    typename = split_typename
-                    ns = split_ns
-                if typename and not self.strict:
-                    matches = [info for (reg_ns, reg_typename), info in self._named_type_to_type_info.items() if reg_typename == typename]
-                    if len(matches) == 1:
-                        return matches[0]
-                name = ns + "." + typename if ns else typename
-                raise TypeUnregisteredError(f"{name} not registered")
-            return typeinfo
-        if type_id in {TypeId.ENUM, TypeId.STRUCT, TypeId.EXT, TypeId.TYPED_UNION}:
+            return self._resolve_named_non_meta_share_type_info(type_id, ns_metabytes, type_metabytes, expected_typeinfo)
+        if is_typed_user_type(type_id):
             user_type_id = buffer.read_var_uint32()
-            return self.get_type_info_by_id(type_id, user_type_id=user_type_id)
+            return self._resolve_typed_user_type_info(type_id, user_type_id, expected_typeinfo)
+        if is_unbound_user_type(type_id):
+            return self._resolve_unbound_non_evolving_type_info(type_id, expected_typeinfo)
+        if expected_typeinfo is not None:
+            if expected_typeinfo.type_id == type_id and not expected_typeinfo.is_registered:
+                return expected_typeinfo
+            if is_user_type(expected_typeinfo.type_id) and not self._is_skip_target(expected_typeinfo):
+                raise TypeError(f"Expected target {expected_typeinfo.cls}, got wire type_id {type_id}")
         return self.get_type_info_by_id(type_id)
 
     def get_type_info_by_id(self, type_id, user_type_id=NO_USER_TYPE_ID):
@@ -1201,15 +1795,17 @@ class TypeResolver:
         For unknown ENUM types, returns NonExistEnum typeinfo.
         For other unknown types, raises TypeUnregisteredError.
         """
-        if needs_user_type_id(type_id):
+        if is_typed_user_type(type_id) or (type_id == TypeId.COMPATIBLE_STRUCT and user_type_id not in {None, NO_USER_TYPE_ID}):
             if user_type_id in {None, NO_USER_TYPE_ID}:
                 raise TypeUnregisteredError(f"type id {type_id} missing user_type_id")
             typeinfo = self._user_type_id_to_type_info.get(user_type_id)
         else:
             typeinfo = self._type_id_to_type_info.get(type_id)
         if typeinfo is not None:
+            if typeinfo.serializer is None:
+                self._set_type_info(typeinfo)
             return typeinfo
-        if type_id == TypeId.ENUM:
+        if type_id in (TypeId.ENUM, TypeId.TYPED_ENUM):
             return self._get_nonexist_enum_type_info()
         raise TypeUnregisteredError(f"type id {type_id} (user {user_type_id}) not registered")
 
@@ -1244,13 +1840,13 @@ class TypeResolver:
         buffer = write_context.buffer
         meta_context = write_context.meta_share_context
         assert meta_context is not None, "Meta share write context must be set when compatible mode is enabled"
-        type_cls = typeinfo.cls
-        index = meta_context.class_map.get(type_cls)
+        type_key = typeinfo._target_key
+        index = meta_context.class_map.get(type_key)
         if index is not None:
             buffer.write_var_uint32((index << 1) | 1)
             return
         index = len(meta_context.class_map)
-        meta_context.class_map[type_cls] = index
+        meta_context.class_map[type_key] = index
         buffer.write_var_uint32(index << 1)
         type_def = typeinfo.type_def
         if type_def is None:
@@ -1260,7 +1856,7 @@ class TypeResolver:
 
     def _write_unknown_struct_type_info(self, write_context, type_def):
         """Write value-owned Struct metadata for the fixed UnknownStruct class."""
-        if not is_struct_typedef_kind(type_def.type_id) or not TypeId.is_type_share_meta(type_def.type_id):
+        if type_def.type_id != TypeId.COMPATIBLE_STRUCT:
             raise TypeError("UnknownStruct requires a shared Struct TypeDef")
         encoded = type_def.encoded
         if type(encoded) is not bytes or len(encoded) < 8:
@@ -1290,21 +1886,45 @@ class TypeResolver:
         is_ref = (index_marker & 1) == 1
         index = index_marker >> 1
         if is_ref:
-            typeinfo = meta_context.read_type_infos[index]
-            return self._require_type_info_owner(typeinfo, expected_typeinfo)
+            slot = meta_context.read_type_infos[index]
+            if expected_typeinfo is None:
+                if slot.type_def is not None and slot.type_def.identity_kind == IdentityKind.UNBOUND:
+                    raise TypeUnregisteredError("Unregistered UNBOUND type cannot be deserialized without a target type")
+                if not slot.is_registered and slot.type_def is not None and not self._is_skip_target(slot):
+                    return self._resolve_non_unbound_typedef_for_target(slot.type_def, None)
+                return slot
+            if slot._target_key is expected_typeinfo._target_key:
+                return slot
+            return self._resolve_meta_backref_slow(slot, expected_typeinfo)
         typeinfo = self._read_and_build_type_info(buffer, expected_typeinfo)
         meta_context.read_type_infos.append(typeinfo)
         return typeinfo
 
-    def _build_type_info_from_typedef(self, type_def):
+    def _resolve_meta_backref_slow(self, slot, expected_typeinfo):
+        if expected_typeinfo.local_header_hash != 0 and slot.local_header_hash == expected_typeinfo.local_header_hash:
+            return expected_typeinfo
+        if slot.local_header_hash != 0:
+            adapted = expected_typeinfo.get_adapted_type_info(slot.local_header_hash)
+            if adapted is not None:
+                return adapted
+        if slot.type_def is not None:
+            if slot.type_def.identity_kind == IdentityKind.UNBOUND:
+                return self._resolve_unbound_typedef_for_target(slot.type_def, expected_typeinfo)
+            return self._resolve_non_unbound_typedef_for_target(slot.type_def, expected_typeinfo)
+        if self._is_skip_target(expected_typeinfo) or self._is_compatible_target_cls(slot.cls, expected_typeinfo.cls):
+            return slot
+        raise TypeError("Type metadata owner does not match the declared type")
+
+    def _build_type_info_from_typedef(self, type_def, target_cls=None, is_registered=False, target_key=None, type_hints_override=None):
         """Build TypeInfo from TypeDef using TypeDef's create_serializer method."""
-        serializer = type_def.create_serializer(self._actual_type_resolver)
+        cls = target_cls if target_cls is not None else type_def.cls
+        serializer = type_def.create_serializer(self._actual_type_resolver, target_cls=cls, type_hints_override=type_hints_override)
         ns_metastr = self.namespace_encoder.encode(type_def.namespace or "")
         ns_meta_bytes = self.shared_registry.get_encoded_meta_string(ns_metastr)
-        type_metastr = self.typename_encoder.encode(type_def.typename)
+        type_metastr = self.typename_encoder.encode(type_def.typename or "")
         type_meta_bytes = self.shared_registry.get_encoded_meta_string(type_metastr)
         return TypeInfo(
-            type_def.cls,
+            cls,
             type_def.type_id,
             type_def.user_type_id,
             serializer,
@@ -1312,28 +1932,39 @@ class TypeResolver:
             type_meta_bytes,
             False,
             type_def,
+            identity_kind=type_def.identity_kind,
+            is_registered=is_registered,
+            local_header_hash=type_def.header_hash,
+            target_key=cls if target_key is None else target_key,
+            type_hints_override=type_hints_override,
         )
 
     def _local_type_info_for_typedef(self, type_def):
-        if is_named_typedef_kind(type_def.type_id):
+        if type_def.identity_kind == IdentityKind.BY_NAME:
             type_info = self.get_type_info_by_name(type_def.namespace, type_def.typename)
             if type_info is not None and type_info.type_id != type_def.type_id:
                 raise ValueError("TypeDef kind does not match registered type metadata")
             return type_info
-        if self.is_registered_by_id(type_id=type_def.type_id, user_type_id=type_def.user_type_id):
-            return self.get_type_info_by_id(type_def.type_id, user_type_id=type_def.user_type_id)
+        if type_def.identity_kind == IdentityKind.BY_ID:
+            if type_def.user_type_id not in {None, NO_USER_TYPE_ID}:
+                type_info = self._user_type_id_to_type_info.get(type_def.user_type_id)
+                if type_info is not None and type_info.type_id != type_def.type_id:
+                    raise ValueError("TypeDef kind does not match registered type metadata")
+                return type_info
         return None
 
     def _bind_local_type_def(self, type_def, type_info):
         type_def.cls = type_info.cls
-        if not is_named_typedef_kind(type_def.type_id):
+        if type_def.identity_kind != IdentityKind.BY_NAME:
             type_def.namespace = type_info.decode_namespace()
             type_def.typename = type_info.decode_typename()
 
-    def _remote_type_def_key(self, type_id, namespace, typename, user_type_id):
-        if is_named_typedef_kind(type_id):
-            return (namespace or "", typename)
-        return user_type_id
+    def _remote_type_def_key(self, type_def):
+        if type_def.identity_kind == IdentityKind.BY_NAME:
+            return (type_def.namespace or "", type_def.typename)
+        if type_def.identity_kind == IdentityKind.BY_ID:
+            return type_def.user_type_id
+        return None
 
     def _type_def_cache_key(self, type_key):
         versions_for_type = self._remote_schema_versions_by_type.get(type_key, 0)
@@ -1356,94 +1987,235 @@ class TypeResolver:
         return type_key
 
     def _remote_type_def_cache_key(self, type_def):
-        return self._type_def_cache_key(
-            self._remote_type_def_key(
-                type_def.type_id,
-                type_def.namespace,
-                type_def.typename,
-                type_def.user_type_id,
-            )
-        )
+        key = self._remote_type_def_key(type_def)
+        if key is None:
+            return None
+        return self._type_def_cache_key(key)
 
     def _record_remote_type_def(self, type_key):
         versions_for_type = self._remote_schema_versions_by_type.get(type_key, 0)
         self._remote_schema_versions_by_type[type_key] = versions_for_type + 1
         self._total_accepted_schema_versions += 1
 
-    @staticmethod
-    def _matches_type_def_hash(typeinfo, hash_key):
-        if typeinfo is None or typeinfo.type_def is None:
-            return False
-        encoded = typeinfo.type_def.encoded
-        if not isinstance(encoded, bytes) or len(encoded) < 8:
-            return False
-        header = int.from_bytes(encoded[:8], "little", signed=True)
-        return _typedef_hash_key(header) == hash_key
+    def _adapt_typedef_to_target(self, type_def, expected_typeinfo, cache_in_l2: bool = True):
+        if self._is_skip_target(expected_typeinfo):
+            from pyfory.struct import UnknownStruct
 
-    @staticmethod
-    def _require_type_info_owner(typeinfo, expected_typeinfo):
-        if expected_typeinfo is not None and typeinfo.cls is not expected_typeinfo.cls:
-            raise TypeError("Type metadata owner does not match the declared type")
-        return typeinfo
+            if not is_field_bearing_typedef_kind(type_def.type_id):
+                if type_def.type_id == TypeId.NAMED_ENUM:
+                    return self._get_nonexist_enum_type_info()
+                raise TypeUnregisteredError(f"Cannot skip non-evolving TypeDef kind {type_def.type_id}")
+            adapted = self._build_type_info_from_typedef(type_def, target_cls=UnknownStruct, is_registered=False, target_key=UnknownStruct)
+            if cache_in_l2:
+                expected_typeinfo.cache_adapted_type_info(type_def.header_hash, adapted)
+            return adapted
+        if not is_field_bearing_typedef_kind(type_def.type_id):
+            if self._matches_expected_non_evolving_kind(type_def.type_id, expected_typeinfo):
+                if expected_typeinfo.serializer is None:
+                    self._set_type_info(expected_typeinfo)
+                if cache_in_l2:
+                    expected_typeinfo.cache_adapted_type_info(type_def.header_hash, expected_typeinfo)
+                return expected_typeinfo
+            raise TypeError(f"TypeDef kind {type_def.type_id} is incompatible with declared target {expected_typeinfo.cls}")
+        if not is_struct_type(expected_typeinfo.type_id):
+            raise TypeError(f"COMPATIBLE_STRUCT cannot be adapted to non-struct target {expected_typeinfo.cls}")
+        if expected_typeinfo.serializer is None or expected_typeinfo.type_def is None:
+            self._set_type_info(expected_typeinfo)
+        # Isomorphic Fast-Path Promotion: when field layouts match identically
+        # (e.g., asymmetric registration), reuse the target's direct serializer.
+        if expected_typeinfo.type_def is not None and type_def.is_isomorphic_to(expected_typeinfo.type_def):
+            serializer = expected_typeinfo.serializer
+        else:
+            serializer = type_def.create_serializer(
+                self._actual_type_resolver,
+                target_cls=expected_typeinfo.cls,
+                type_hints_override=expected_typeinfo._type_hints_override,
+            )
+        adapted = TypeInfo(
+            expected_typeinfo.cls,
+            type_def.type_id,
+            type_def.user_type_id,
+            serializer,
+            expected_typeinfo.namespace_bytes,
+            expected_typeinfo.typename_bytes,
+            False,
+            type_def,
+            identity_kind=type_def.identity_kind,
+            is_registered=False,
+            local_header_hash=type_def.header_hash,
+            target_key=expected_typeinfo._target_key,
+            type_hints_override=expected_typeinfo._type_hints_override,
+        )
+        if cache_in_l2:
+            expected_typeinfo.cache_adapted_type_info(type_def.header_hash, adapted)
+        return adapted
+
+    def _resolve_unbound_typedef_for_target(self, type_def, expected_typeinfo):
+        if expected_typeinfo is None:
+            raise TypeUnregisteredError("Unregistered UNBOUND type cannot be deserialized without a target type")
+        hash_key = type_def.header_hash
+        if expected_typeinfo.local_header_hash != 0 and expected_typeinfo.local_header_hash == hash_key:
+            return expected_typeinfo
+        adapted = expected_typeinfo.get_adapted_type_info(hash_key)
+        if adapted is not None:
+            return adapted
+        if self._is_skip_target(expected_typeinfo):
+            can_cache = self._anonymous_schema_versions < MAX_ANONYMOUS_SCHEMA_VERSIONS
+            if can_cache:
+                self._anonymous_schema_versions += 1
+            return self._adapt_typedef_to_target(type_def, expected_typeinfo, cache_in_l2=can_cache)
+        type_key = self._type_def_cache_key(("unbound", expected_typeinfo._target_key))
+        adapted = self._adapt_typedef_to_target(type_def, expected_typeinfo, cache_in_l2=type_key is not None)
+        if type_key is not None:
+            self._record_remote_type_def(type_key)
+        return adapted
+
+    def _resolve_existing_type_info_for_target(self, type_info, expected_typeinfo):
+        if expected_typeinfo is None:
+            return type_info
+        if self._is_skip_target(expected_typeinfo):
+            if self._is_skip_target(type_info) or type_info.is_registered:
+                return type_info
+            return self._adapt_typedef_to_target(type_info.type_def, expected_typeinfo, cache_in_l2=True)
+        if self._is_skip_target(type_info):
+            # Cached UnknownStruct entry for an unregistered BY_ID/BY_NAME wire schema;
+            # adapt to the concrete target and store in target's L2 cache.
+            return self._adapt_typedef_to_target(type_info.type_def, expected_typeinfo, cache_in_l2=True)
+        if self._is_compatible_target_cls(type_info.cls, expected_typeinfo.cls):
+            if type_info is not expected_typeinfo and type_info.local_header_hash != 0:
+                expected_typeinfo.cache_adapted_type_info(type_info.local_header_hash, type_info)
+            return type_info
+        if not expected_typeinfo.is_registered and type_info.type_def is not None and is_field_bearing_typedef_kind(type_info.type_def.type_id):
+            return self._adapt_typedef_to_target(type_info.type_def, expected_typeinfo, cache_in_l2=True)
+        raise TypeError("Type metadata owner does not match the declared type")
+
+    def _resolve_non_unbound_typedef_for_target(self, type_def, expected_typeinfo):
+        hash_key = type_def.header_hash
+        existing = self._local_type_info_by_hash.get(hash_key)
+        if existing is not None:
+            return self._resolve_existing_type_info_for_target(existing, expected_typeinfo)
+        existing = self._meta_shared_type_info.get(hash_key)
+        if existing is not None:
+            return self._resolve_existing_type_info_for_target(existing, expected_typeinfo)
+        return self._bind_and_build_non_unbound_typedef(type_def, hash_key, expected_typeinfo)
 
     def _read_and_build_type_info(self, buffer, expected_typeinfo=None):
         """Read TypeDef inline from buffer and build TypeInfo.
 
         Used for streaming meta share where TypeDef is written inline.
         """
-        # Read the header (first 8 bytes) to get the type ID
         header = buffer.read_int64()
         hash_key = _typedef_hash_key(header)
-        if self._matches_type_def_hash(expected_typeinfo, hash_key):
-            # A declared concrete owner outranks remote checked metadata. The
-            # current frame contributes only its bounded body length on this hit.
-            skip_typedef(buffer, header)
-            return expected_typeinfo
+        if expected_typeinfo is not None:
+            if expected_typeinfo.local_header_hash == hash_key and hash_key != 0:
+                # L0 local target hit: single integer compare skips body with zero lookup/parse/quota.
+                skip_typedef(buffer, header)
+                return expected_typeinfo
+            adapted = expected_typeinfo.get_adapted_type_info(hash_key)
+            if adapted is not None:
+                # L2 per-target adapted cache hit.
+                skip_typedef(buffer, header)
+                return adapted
         type_info = self._local_type_info_by_hash.get(hash_key)
         if type_info is not None:
             skip_typedef(buffer, header)
-            return self._require_type_info_owner(type_info, expected_typeinfo)
+            return self._resolve_existing_type_info_for_target(type_info, expected_typeinfo)
         type_info = self._meta_shared_type_info.get(hash_key)
         if type_info is not None:
-            # The top 52 bits are the protocol identity. On a hit the current low
-            # 12 bits only describe how much opaque frame data to bounds-check and skip.
+            # L1 checked remote cache hit for BY_ID/BY_NAME. The top 52 bits are
+            # the protocol identity; low 12 bits only size and skip the current frame.
             skip_typedef(buffer, header)
-            return self._require_type_info_owner(type_info, expected_typeinfo)
+            return self._resolve_existing_type_info_for_target(type_info, expected_typeinfo)
+        unbound_type_def = self._checked_unbound_type_defs.get(hash_key)
+        if unbound_type_def is not None:
+            # L1 checked remote cache hit for UNBOUND. Target-independent TypeDef
+            # never binds globally; resolve against the current site's target.
+            skip_typedef(buffer, header)
+            return self._resolve_unbound_typedef_for_target(unbound_type_def, expected_typeinfo)
         return self._read_uncached_type_info(buffer, header, expected_typeinfo)
 
     def _read_uncached_type_info(self, buffer, header, expected_typeinfo=None):
         hash_key = _typedef_hash_key(header)
         type_def = decode_typedef(buffer, self, header=header)
+        if type_def.identity_kind == IdentityKind.UNBOUND:
+            if expected_typeinfo is None:
+                raise TypeUnregisteredError("Unregistered UNBOUND type cannot be deserialized without a target type")
+            if self._is_skip_target(expected_typeinfo):
+                can_cache = self._anonymous_schema_versions < MAX_ANONYMOUS_SCHEMA_VERSIONS
+                if can_cache:
+                    self._anonymous_schema_versions += 1
+                    self._checked_unbound_type_defs[hash_key] = type_def
+                return self._adapt_typedef_to_target(type_def, expected_typeinfo, cache_in_l2=can_cache)
+            if expected_typeinfo.type_def is None:
+                self._set_type_info(expected_typeinfo)
+            if expected_typeinfo.local_header_hash == hash_key and hash_key != 0:
+                return expected_typeinfo
+            type_key = self._type_def_cache_key(("unbound", expected_typeinfo._target_key))
+            adapted = self._adapt_typedef_to_target(type_def, expected_typeinfo, cache_in_l2=type_key is not None)
+            if type_key is not None:
+                self._checked_unbound_type_defs[hash_key] = type_def
+                self._record_remote_type_def(type_key)
+            return adapted
+        return self._bind_and_build_non_unbound_typedef(type_def, hash_key, expected_typeinfo)
+
+    def _bind_and_build_non_unbound_typedef(self, type_def, hash_key, expected_typeinfo=None):
         local_type_info = self._local_type_info_for_typedef(type_def)
-        if expected_typeinfo is not None:
-            if local_type_info is None or local_type_info.cls is not expected_typeinfo.cls:
-                raise TypeError("Type metadata owner does not match the declared type")
         if local_type_info is not None:
             if local_type_info.type_def is None:
                 self._set_type_info(local_type_info)
-            if local_type_info.type_def is not None:
-                local_header = int.from_bytes(local_type_info.type_def.encoded[:8], "little", signed=True)
-                if _typedef_hash_key(local_header) == hash_key:
-                    # Registration owns this expected local schema. It is not a
-                    # validated remote entry and must not enter the persistent cache.
-                    self._local_type_info_by_hash[hash_key] = local_type_info
-                    return local_type_info
-        elif not is_struct_typedef_kind(type_def.type_id):
+            if expected_typeinfo is not None and not self._is_skip_target(expected_typeinfo):
+                if not self._is_compatible_target_cls(local_type_info.cls, expected_typeinfo.cls):
+                    if not expected_typeinfo.is_registered and is_field_bearing_typedef_kind(type_def.type_id):
+                        type_key = self._remote_type_def_cache_key(type_def)
+                        adapted = self._adapt_typedef_to_target(type_def, expected_typeinfo, cache_in_l2=type_key is not None)
+                        if type_key is not None:
+                            self._record_remote_type_def(type_key)
+                        return adapted
+                    raise TypeError("Type metadata owner does not match the declared type")
+            if local_type_info.local_header_hash == hash_key and hash_key != 0:
+                # Registration owns this expected local schema. It is not a
+                # validated remote entry and must not enter the persistent cache.
+                self._local_type_info_by_hash[hash_key] = local_type_info
+                if (
+                    expected_typeinfo is not None
+                    and not self._is_skip_target(expected_typeinfo)
+                    and local_type_info._target_key is not expected_typeinfo._target_key
+                ):
+                    expected_typeinfo.cache_adapted_type_info(hash_key, local_type_info)
+                return local_type_info
+            type_key = self._remote_type_def_cache_key(type_def)
+            self._bind_local_type_def(type_def, local_type_info)
+            type_info = self._build_type_info_from_typedef(type_def, target_cls=local_type_info.cls, is_registered=True)
+            if type_key is not None:
+                self._meta_shared_type_info[hash_key] = type_info
+                self._record_remote_type_def(type_key)
+                if expected_typeinfo is not None and not self._is_skip_target(expected_typeinfo) and type_info is not expected_typeinfo:
+                    expected_typeinfo.cache_adapted_type_info(hash_key, type_info)
+            return type_info
+
+        # Wire BY_ID / BY_NAME is NOT registered locally.
+        if not is_field_bearing_typedef_kind(type_def.type_id):
+            if expected_typeinfo is not None and not self._is_skip_target(expected_typeinfo):
+                type_key = self._remote_type_def_cache_key(type_def)
+                adapted = self._adapt_typedef_to_target(type_def, expected_typeinfo, cache_in_l2=type_key is not None)
+                if type_key is not None:
+                    self._record_remote_type_def(type_key)
+                return adapted
+            if type_def.type_id == TypeId.NAMED_ENUM:
+                return self._get_nonexist_enum_type_info()
             name = type_def.namespace + "." + type_def.typename if type_def.namespace else type_def.typename
             raise ValueError(f"TypeDef {name} is not registered")
-        type_key = self._remote_type_def_cache_key(type_def)
-        if local_type_info is None:
-            # Compatible metadata authorizes only this fixed framework owner;
-            # it never loads or manufactures the sender-named Python class.
-            from pyfory.struct import UnknownStruct
 
-            type_def.cls = UnknownStruct
-        else:
-            self._bind_local_type_def(type_def, local_type_info)
-        type_info = self._build_type_info_from_typedef(type_def)
-        # Full caches must not reject a valid schema. The current read's metadata
-        # references own uncached TypeInfo and its compatible serializer.
+        from pyfory.struct import UnknownStruct
+
+        type_key = self._remote_type_def_cache_key(type_def)
+        # Compatible metadata authorizes only this fixed framework owner for dynamic
+        # sites; it never loads or manufactures the sender-named Python class.
+        type_def.cls = UnknownStruct
+        unknown_info = self._build_type_info_from_typedef(type_def, target_cls=UnknownStruct, is_registered=False, target_key=UnknownStruct)
         if type_key is not None:
-            self._meta_shared_type_info[hash_key] = type_info
+            self._meta_shared_type_info[hash_key] = unknown_info
             self._record_remote_type_def(type_key)
-        return type_info
+        if expected_typeinfo is None or self._is_skip_target(expected_typeinfo):
+            return unknown_info
+        return self._adapt_typedef_to_target(type_def, expected_typeinfo, cache_in_l2=type_key is not None)

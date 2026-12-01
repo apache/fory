@@ -369,7 +369,7 @@ def test_strict_wire_alias_rejected(namespace_name, type_name):
 
 
 def test_malformed_metastring_ref_raises_value_error():
-    data = bytes([1, 255, TypeId.NAMED_STRUCT, 3])
+    data = bytes([0x41, 255, TypeId.NAMED_STRUCT, 3])
     with pytest.raises(ValueError, match="Invalid dynamic metastring id"):
         Fory(xlang=True, compatible=False, strict=False).deserialize(data)
 
