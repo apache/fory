@@ -57,7 +57,9 @@ DATA_TYPE_ORDER = [
     "mediacontentlist",
     "mediacontentlist_unregistered",
 ]
-UNREGISTERED_DATATYPES = frozenset({"mediacontent_unregistered", "mediacontentlist_unregistered"})
+UNREGISTERED_DATATYPES = frozenset(
+    {"mediacontent_unregistered", "mediacontentlist_unregistered"}
+)
 SERIALIZER_ORDER = ["fory", "protobuf", "pickle"]
 OPERATION_ORDER = ["serialize", "deserialize"]
 
@@ -318,9 +320,15 @@ def create_sample() -> Sample:
         char_value_boxed=ord("$"),
         boolean_value_boxed=False,
         int_array=int32_array([-1234, -123, -12, -1, 0, 1, 12, 123, 1234]),
-        long_array=int64_array([-123400, -12300, -1200, -100, 0, 100, 1200, 12300, 123400]),
-        float_array=float32_array([-12.34, -12.3, -12.0, -1.0, 0.0, 1.0, 12.0, 12.3, 12.34]),
-        double_array=float64_array([-1.234, -1.23, -12.0, -1.0, 0.0, 1.0, 12.0, 1.23, 1.234]),
+        long_array=int64_array(
+            [-123400, -12300, -1200, -100, 0, 100, 1200, 12300, 123400]
+        ),
+        float_array=float32_array(
+            [-12.34, -12.3, -12.0, -1.0, 0.0, 1.0, 12.0, 12.3, 12.34]
+        ),
+        double_array=float64_array(
+            [-1.234, -1.23, -12.0, -1.0, 0.0, 1.0, 12.0, 1.23, 1.234]
+        ),
         short_array=int32_array([-1234, -123, -12, -1, 0, 1, 12, 123, 1234]),
         char_array=int32_array([ord(c) for c in "asdfASDF"]),
         boolean_array=bool_array([True, False, False, True]),
@@ -370,7 +378,9 @@ def create_media_content() -> MediaContent:
 
 
 def create_numeric_struct_list() -> NumericStructList:
-    return NumericStructList(struct_list=[create_numeric_struct() for _ in range(LIST_SIZE)])
+    return NumericStructList(
+        struct_list=[create_numeric_struct() for _ in range(LIST_SIZE)]
+    )
 
 
 def create_sample_list() -> SampleList:
@@ -378,7 +388,9 @@ def create_sample_list() -> SampleList:
 
 
 def create_media_content_list() -> MediaContentList:
-    return MediaContentList(media_content_list=[create_media_content() for _ in range(LIST_SIZE)])
+    return MediaContentList(
+        media_content_list=[create_media_content() for _ in range(LIST_SIZE)]
+    )
 
 
 def create_benchmark_data() -> Dict[str, Any]:
@@ -399,7 +411,9 @@ def create_benchmark_data() -> Dict[str, Any]:
 def load_bench_pb2(proto_dir: Path):
     bench_pb2_path = proto_dir / "bench_pb2.py"
     if not bench_pb2_path.exists():
-        raise FileNotFoundError(f"{bench_pb2_path} does not exist. Run benchmarks/python/run.sh first to generate protobuf bindings.")
+        raise FileNotFoundError(
+            f"{bench_pb2_path} does not exist. Run benchmarks/python/run.sh first to generate protobuf bindings."
+        )
     proto_dir_abs = str(proto_dir.resolve())
     if proto_dir_abs not in sys.path:
         sys.path.insert(0, proto_dir_abs)
@@ -577,7 +591,9 @@ def to_pb_numeric_struct_list(bench_pb2, obj: NumericStructList):
 
 
 def from_pb_numeric_struct_list(pb_obj) -> NumericStructList:
-    return NumericStructList(struct_list=[from_pb_struct(item) for item in pb_obj.struct_list])
+    return NumericStructList(
+        struct_list=[from_pb_struct(item) for item in pb_obj.struct_list]
+    )
 
 
 def to_pb_samplelist(bench_pb2, obj: SampleList):
@@ -599,7 +615,11 @@ def to_pb_mediacontentlist(bench_pb2, obj: MediaContentList):
 
 
 def from_pb_mediacontentlist(pb_obj) -> MediaContentList:
-    return MediaContentList(media_content_list=[from_pb_mediacontent(item) for item in pb_obj.media_content_list])
+    return MediaContentList(
+        media_content_list=[
+            from_pb_mediacontent(item) for item in pb_obj.media_content_list
+        ]
+    )
 
 
 PROTO_CONVERTERS = {
@@ -674,7 +694,9 @@ def schema_mismatch_enabled() -> bool:
 
 def validate_schema_mismatch_selection(selected_serializers: List[str]) -> None:
     if schema_mismatch_enabled() and selected_serializers != ["fory"]:
-        raise ValueError(f"{SCHEMA_MISMATCH_ENV}=1 supports only Fory benchmarks; rerun with --serializer fory")
+        raise ValueError(
+            f"{SCHEMA_MISMATCH_ENV}=1 supports only Fory benchmarks; rerun with --serializer fory"
+        )
 
 
 def verify_schema_mismatch(datatype: str, decoded: Any, expected: Any) -> None:
@@ -721,10 +743,12 @@ def verify_schema_mismatch(datatype: str, decoded: Any, expected: Any) -> None:
             or not decoded.media_content_list
             or not isinstance(decoded.media_content_list[0], MediaContentV2)
             or not isinstance(decoded.media_content_list[0].media, MediaV2)
-            or decoded.media_content_list[0].media.width != expected.media_content_list[0].media.width
+            or decoded.media_content_list[0].media.width
+            != expected.media_content_list[0].media.width
             or not decoded.media_content_list[0].images
             or not isinstance(decoded.media_content_list[0].images[0], ImageV2)
-            or decoded.media_content_list[0].images[0].width != expected.media_content_list[0].images[0].width
+            or decoded.media_content_list[0].images[0].width
+            != expected.media_content_list[0].images[0].width
         ):
             raise AssertionError("MediaContentListV2 schema mismatch read failed")
         return
@@ -841,7 +865,11 @@ def build_case(
         if datatype in UNREGISTERED_DATATYPES:
             if operation == "serialize":
                 return fory_serialize, (fory_unreg_writer, obj)
-            target = UNREGISTERED_TARGETS_V2[datatype] if schema_mismatch else UNREGISTERED_TARGETS_V1[datatype]
+            target = (
+                UNREGISTERED_TARGETS_V2[datatype]
+                if schema_mismatch
+                else UNREGISTERED_TARGETS_V1[datatype]
+            )
             return fory_deserialize_target, (
                 fory_unreg_reader,
                 fory_unreg_writer.serialize(obj),
@@ -854,7 +882,9 @@ def build_case(
     if serializer == "pickle":
         if operation == "serialize":
             return pickle_serialize, (obj,)
-        return pickle_deserialize, (pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL),)
+        return pickle_deserialize, (
+            pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL),
+        )
 
     if serializer == "protobuf":
         if operation == "serialize":
@@ -877,7 +907,11 @@ def calculate_serialized_sizes(
     schema_mismatch: bool,
 ) -> Dict[str, Dict[str, int]]:
     sizes: Dict[str, Dict[str, int]] = {}
-    serializer_names = list(selected_serializers) if schema_mismatch or bench_pb2 is None else SERIALIZER_ORDER
+    serializer_names = (
+        list(selected_serializers)
+        if schema_mismatch or bench_pb2 is None
+        else SERIALIZER_ORDER
+    )
     for datatype in selected_datatypes:
         obj = benchmark_data[datatype]
         datatype_sizes: Dict[str, int] = {}
@@ -889,7 +923,9 @@ def calculate_serialized_sizes(
             sizes[datatype] = datatype_sizes
             continue
         if "pickle" in serializer_names:
-            datatype_sizes["pickle"] = len(pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL))
+            datatype_sizes["pickle"] = len(
+                pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
+            )
 
         if "protobuf" in serializer_names and bench_pb2 is not None:
             to_pb, _, _ = PROTO_CONVERTERS[datatype]
@@ -905,7 +941,9 @@ def parse_csv_list(value: str, allowed: Iterable[str], default: List[str]) -> Li
     selected = [item.strip().lower() for item in value.split(",") if item.strip()]
     invalid = [item for item in selected if item not in allowed]
     if invalid:
-        raise ValueError(f"Invalid values: {', '.join(invalid)}. Allowed: {', '.join(sorted(allowed))}")
+        raise ValueError(
+            f"Invalid values: {', '.join(invalid)}. Allowed: {', '.join(sorted(allowed))}"
+        )
     ordered = [item for item in default if item in selected]
     return ordered
 
@@ -925,7 +963,9 @@ def benchmark_number(base_number: int, datatype: str) -> int:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Comprehensive Fory/Pickle/Protobuf benchmark for Python")
+    parser = argparse.ArgumentParser(
+        description="Comprehensive Fory/Pickle/Protobuf benchmark for Python"
+    )
     parser.add_argument(
         "--operation",
         default="all",
@@ -983,11 +1023,17 @@ def main() -> int:
     args = parse_args()
 
     selected_datatypes = parse_csv_list(args.data, DATA_TYPE_ORDER, DATA_TYPE_ORDER)
-    selected_serializers = parse_csv_list(args.serializer, SERIALIZER_ORDER, SERIALIZER_ORDER)
+    selected_serializers = parse_csv_list(
+        args.serializer, SERIALIZER_ORDER, SERIALIZER_ORDER
+    )
     validate_schema_mismatch_selection(selected_serializers)
     proto_dir = Path(args.proto_dir)
-    bench_pb2 = load_bench_pb2(proto_dir) if "protobuf" in selected_serializers else None
-    selected_operations = OPERATION_ORDER if args.operation == "all" else [args.operation]
+    bench_pb2 = (
+        load_bench_pb2(proto_dir) if "protobuf" in selected_serializers else None
+    )
+    selected_operations = (
+        OPERATION_ORDER if args.operation == "all" else [args.operation]
+    )
 
     benchmark_data = create_benchmark_data()
     mismatch = schema_mismatch_enabled()
@@ -1005,8 +1051,12 @@ def main() -> int:
             unregistered_reader=fory_unreg_reader,
         )
 
-    print(f"Benchmarking {len(selected_datatypes)} data type(s), {len(selected_serializers)} serializer(s), {len(selected_operations)} operation(s)")
-    print(f"Warmup={args.warmup}, Iterations={args.iterations}, Repeat={args.repeat}, Number={args.number}")
+    print(
+        f"Benchmarking {len(selected_datatypes)} data type(s), {len(selected_serializers)} serializer(s), {len(selected_operations)} operation(s)"
+    )
+    print(
+        f"Warmup={args.warmup}, Iterations={args.iterations}, Repeat={args.repeat}, Number={args.number}"
+    )
     print("=" * 96)
 
     results = []

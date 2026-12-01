@@ -270,7 +270,7 @@ public:
   /// write type information for polymorphic types.
   /// Handles different type categories:
   /// - Internal types: just write type_id
-  /// - COMPATIBLE_STRUCT/NAMED_COMPATIBLE_STRUCT: write type_id and meta_index
+  /// - COMPATIBLE_STRUCT: write type_id and meta_index
   /// - NAMED_ENUM/NAMED_STRUCT/NAMED_EXT: write type_id, then
   /// namespace/type_name
   ///   (as raw strings if share_meta is disabled, or meta_index if enabled)
@@ -288,8 +288,8 @@ public:
   Result<void, Error> write_any_type_info(const TypeInfo *type_info);
 
   /// Fast path for writing struct type info - does a single type lookup
-  /// and handles all struct type categories (STRUCT, NAMED_STRUCT,
-  /// COMPATIBLE_STRUCT, NAMED_COMPATIBLE_STRUCT).
+  /// and handles all struct type categories (STRUCT, TYPED_STRUCT,
+  /// NAMED_STRUCT, COMPATIBLE_STRUCT).
   ///
   /// @param type_id The type_index for the struct type
   /// @return Success or error

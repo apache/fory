@@ -679,6 +679,50 @@ public abstract class TypeResolver {
   protected abstract TypeDef buildTypeDef(TypeInfo typeInfo);
 
   /**
+   * Resolves and caches the root target metadata for {@code Fory#deserialize(..., Class)} in a
+   * single-slot inline cache.
+   */
+  @Internal
+  public final RootTarget resolveRootTarget(Class<?> type) {
+    RootTarget cached = cachedRootTarget;
+    if (cached != null && cached.type == type) {
+      return cached;
+    }
+    return resolveRootTargetSlow(type);
+  }
+
+  private RootTarget resolveRootTargetSlow(Class<?> type) {
+    boolean needsGenerics =
+        type.getTypeParameters().length > 0
+            || type.isArray()
+            || isCollection(type)
+            || isMap(type)
+            || TypeUtils.isPrimitiveListClass(type)
+            || Union.class.isAssignableFrom(type)
+            || type == Date.class
+            || type == Instant.class
+            || type == LocalDateTime.class
+            || (SqlTimeSerializers.isSqlModuleAvailable()
+                && (type == TypeUtils.SQL_DATE_TYPE.getRawType()
+                    || type == TypeUtils.TIMESTAMP_TYPE.getRawType()));
+    TypeInfo expectedTypeInfo = null;
+    if (type != UnknownStruct.class
+        && !type.isInterface()
+        && (type.isEnum()
+            || (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(type))
+            || !ReflectionUtils.isAbstract(type))) {
+      expectedTypeInfo = classInfoMap.get(type);
+      if (expectedTypeInfo == null || expectedTypeInfo.serializer == null) {
+        expectedTypeInfo = getTypeInfo(type);
+      }
+    }
+    GenericType genericType = needsGenerics ? buildGenericType(type) : null;
+    RootTarget resolved = new RootTarget(type, expectedTypeInfo, genericType, needsGenerics);
+    cachedRootTarget = resolved;
+    return resolved;
+  }
+
+  /**
    * Reads class info from buffer using the unified type system (dynamic / untyped read).
    *
    * <p>Note: {@link #readTypeInfo(ReadContext, TypeInfo)} is faster and binds {@code UNBOUND}
@@ -739,48 +783,6 @@ public abstract class TypeResolver {
   }
 
   /**
-   * Resolves and caches the root target metadata for {@code Fory#deserialize(..., Class)} in a
-   * single-slot inline cache.
-   */
-  @Internal
-  public final RootTarget resolveRootTarget(Class<?> type) {
-    RootTarget cached = cachedRootTarget;
-    if (cached != null && cached.type == type) {
-      return cached;
-    }
-    return resolveRootTargetSlow(type);
-  }
-
-  private RootTarget resolveRootTargetSlow(Class<?> type) {
-    boolean needsGenerics =
-        type.getTypeParameters().length > 0
-            || type.isArray()
-            || isCollection(type)
-            || isMap(type)
-            || TypeUtils.isPrimitiveListClass(type)
-            || Union.class.isAssignableFrom(type)
-            || type == Date.class
-            || type == Instant.class
-            || type == LocalDateTime.class
-            || (SqlTimeSerializers.isSqlModuleAvailable()
-                && (type == TypeUtils.SQL_DATE_TYPE.getRawType()
-                    || type == TypeUtils.TIMESTAMP_TYPE.getRawType()));
-    TypeInfo expectedTypeInfo = null;
-    if (type != UnknownStruct.class
-        && !type.isInterface()
-        && (type.isEnum() || !ReflectionUtils.isAbstract(type))) {
-      expectedTypeInfo = classInfoMap.get(type);
-      if (expectedTypeInfo == null || expectedTypeInfo.serializer == null) {
-        expectedTypeInfo = getTypeInfo(type);
-      }
-    }
-    GenericType genericType = needsGenerics ? buildGenericType(type) : null;
-    RootTarget resolved = new RootTarget(type, expectedTypeInfo, genericType, needsGenerics);
-    cachedRootTarget = resolved;
-    return resolved;
-  }
-
-  /**
    * Read class info from buffer using a target class. Binds {@code UNBOUND} types and adapts
    * compatible/asymmetric schemas to {@code targetClass}.
    */
@@ -792,7 +794,9 @@ public abstract class TypeResolver {
       return readTypeInfoForSkip(readContext);
     }
     if (targetClass.isInterface()
-        || (!targetClass.isEnum() && ReflectionUtils.isAbstract(targetClass))) {
+        || (!targetClass.isEnum()
+            && !(ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(targetClass))
+            && ReflectionUtils.isAbstract(targetClass))) {
       return readTypeInfoForPolymorphicTarget(readContext, targetClass);
     }
     TypeInfo expectedTypeInfo = classInfoMap.get(targetClass);

@@ -270,17 +270,17 @@ public class TypeDef implements Serializable {
         return false;
       }
       if (!isXlang) {
-        Integer rLayer = remoteLayerIndices.get(rf.getDefinedClass());
-        if (rLayer == null) {
-          rLayer = remoteLayerIndices.size();
-          remoteLayerIndices.put(rf.getDefinedClass(), rLayer);
+        Integer remoteLayer = remoteLayerIndices.get(rf.getDefinedClass());
+        if (remoteLayer == null) {
+          remoteLayer = remoteLayerIndices.size();
+          remoteLayerIndices.put(rf.getDefinedClass(), remoteLayer);
         }
-        Integer lLayer = localLayerIndices.get(lf.getDefinedClass());
-        if (lLayer == null) {
-          lLayer = localLayerIndices.size();
-          localLayerIndices.put(lf.getDefinedClass(), lLayer);
+        Integer localLayer = localLayerIndices.get(lf.getDefinedClass());
+        if (localLayer == null) {
+          localLayer = localLayerIndices.size();
+          localLayerIndices.put(lf.getDefinedClass(), localLayer);
         }
-        if (rLayer.intValue() != lLayer.intValue()) {
+        if (remoteLayer.intValue() != localLayer.intValue()) {
           return false;
         }
       }
@@ -605,18 +605,19 @@ public class TypeDef implements Serializable {
         String definedClass = fieldInfo.getDefinedClass();
         if (unboundRemoteLayerIndex != null && definedClass.startsWith(UNBOUND_LAYER_PREFIX)) {
           int remoteIdx = unboundRemoteLayerIndex.get(definedClass);
-          int rCount = unboundRemoteLayerIndex.size();
-          int lCount = localLayerNames.size();
-          int localIdx = rCount == lCount ? remoteIdx : (lCount - (rCount - remoteIdx));
+          int remoteCount = unboundRemoteLayerIndex.size();
+          int localCount = localLayerNames.size();
+          int localIdx =
+              remoteCount == localCount ? remoteIdx : (localCount - (remoteCount - remoteIdx));
           descriptor = null;
-          if (localIdx >= 0 && localIdx < lCount) {
+          if (localIdx >= 0 && localIdx < localCount) {
             Descriptor candidate =
                 descriptorsMap.get(localLayerNames.get(localIdx) + "." + fieldName);
             if (candidate != null && !matchedUnboundDescriptors.containsKey(candidate)) {
               descriptor = candidate;
             }
           }
-          if (descriptor == null && rCount != lCount) {
+          if (descriptor == null && remoteCount != localCount) {
             List<Descriptor> candidates = localDescriptorsBySimpleName.get(fieldName);
             if (candidates != null) {
               for (Descriptor candidate : candidates) {
