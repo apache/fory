@@ -146,7 +146,7 @@ fn test_date_uses_var_i64_day_count() {
     fory.serialize_to(&mut buf, &day).unwrap();
 
     let mut reader = Reader::new(buf.as_slice());
-    assert_eq!(reader.read_u8().unwrap(), 1);
+    assert_eq!(reader.read_u8().unwrap(), 0x41);
     assert_eq!(reader.read_i8().unwrap(), -1);
     assert_eq!(reader.read_u8().unwrap(), TypeId::DATE as u8);
     assert_eq!(reader.read_var_i64().unwrap(), -1);
@@ -165,7 +165,7 @@ fn test_date_uses_i32_day_count_in_native_mode() {
     fory.serialize_to(&mut buf, &day).unwrap();
 
     let mut reader = Reader::new(buf.as_slice());
-    assert_eq!(reader.read_u8().unwrap(), 0);
+    assert_eq!(reader.read_u8().unwrap(), 0x40);
     assert_eq!(reader.read_i8().unwrap(), -1);
     assert_eq!(reader.read_u8().unwrap(), TypeId::DATE as u8);
     assert_eq!(reader.read_i32().unwrap(), -1);

@@ -23,14 +23,15 @@ use crate::meta::{
 };
 use crate::resolver::{TypeInfo, TypeResolver};
 use crate::type_id::{
-    TypeId, BINARY, COMPATIBLE_STRUCT, ENUM, EXT, NAMED_COMPATIBLE_STRUCT, NAMED_ENUM, NAMED_EXT,
-    NAMED_STRUCT, NAMED_UNION, STRUCT, TYPED_UNION, UINT8_ARRAY, UNION, UNKNOWN,
+    is_named_type_id, is_struct_type_id, strip_user_type_identity, TypeId, BINARY,
+    COMPATIBLE_STRUCT, ENUM, EXT, NAMED_ENUM, NAMED_EXT, NAMED_STRUCT, NAMED_UNION, STRUCT,
+    TYPED_ENUM, TYPED_EXT, TYPED_STRUCT, TYPED_UNION, UINT8_ARRAY, UNION, UNKNOWN,
 };
 use crate::util::{murmurhash3_x64_128, to_snake_case};
 
 /// Normalizes a type ID for comparison purposes in cross-language schema evolution.
-/// This treats all struct variants (STRUCT, COMPATIBLE_STRUCT, NAMED_STRUCT,
-/// NAMED_COMPATIBLE_STRUCT) and UNKNOWN as equivalent to STRUCT.
+/// This treats all struct variants (STRUCT, TYPED_STRUCT, NAMED_STRUCT, COMPATIBLE_STRUCT)
+/// and UNKNOWN as equivalent to STRUCT.
 /// UNKNOWN (0) is used for polymorphic types (interfaces) in cross-language serialization.
 /// Similarly for ENUM, EXT, and UNION variants. Dense byte arrays stay distinct here because schema
 /// equality and schema hashes must not turn compatibility-only byte-sequence assignment into
@@ -39,17 +40,17 @@ fn normalize_type_id_for_eq(type_id: u32) -> u32 {
     match type_id {
         // All struct variants and UNKNOWN normalize to STRUCT
         _ if type_id == STRUCT
-            || type_id == COMPATIBLE_STRUCT
+            || type_id == TYPED_STRUCT
             || type_id == NAMED_STRUCT
-            || type_id == NAMED_COMPATIBLE_STRUCT
+            || type_id == COMPATIBLE_STRUCT
             || type_id == UNKNOWN =>
         {
             STRUCT
         }
         // All enum variants normalize to ENUM
-        _ if type_id == ENUM || type_id == NAMED_ENUM => ENUM,
+        _ if type_id == ENUM || type_id == TYPED_ENUM || type_id == NAMED_ENUM => ENUM,
         // All ext variants normalize to EXT
-        _ if type_id == EXT || type_id == NAMED_EXT => EXT,
+        _ if type_id == EXT || type_id == TYPED_EXT || type_id == NAMED_EXT => EXT,
         // All union variants normalize to UNION
         _ if type_id == UNION || type_id == TYPED_UNION || type_id == NAMED_UNION => UNION,
         // Everything else stays the same
@@ -91,8 +92,8 @@ use std::rc::Rc;
 const SMALL_NUM_FIELDS_THRESHOLD: usize = 0b11111;
 const DEFAULT_MAX_TYPE_FIELDS: usize = 512;
 const DEFAULT_MAX_TYPE_META_BYTES: usize = 4096;
-const REGISTER_BY_NAME_FLAG: u8 = 0b0010_0000;
-const COMPATIBLE_TYPEDEF_FLAG: u8 = 0b0100_0000;
+const IDENTITY_KIND_SHIFT: u8 = 5;
+const IDENTITY_KIND_MASK: u8 = 0b11;
 const STRUCT_TYPEDEF_FLAG: u8 = 0b1000_0000;
 const FIELD_NAME_SIZE_THRESHOLD: usize = 0b1111;
 /// Marker value in encoding bits to indicate field ID mode (instead of field name)
@@ -110,6 +111,15 @@ const NUM_HASH_BITS: i8 = 52;
 const TYPE_META_HASH_SHIFT: u32 = 64 - NUM_HASH_BITS as u32;
 const NO_USER_TYPE_ID: u32 = u32::MAX;
 const MAX_HASH32: u64 = (1 << 31) - 1;
+
+/// Wire registration identity carried inside Fory 2.0 `TypeMeta`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IdentityKind {
+    Unbound = 0,
+    ById = 1,
+    ByName = 2,
+}
 
 pub static NAMESPACE_ENCODINGS: &[Encoding] = &[
     Encoding::Utf8,
@@ -130,45 +140,24 @@ static FIELD_NAME_ENCODINGS: &[Encoding] = &[
     Encoding::LowerUpperDigitSpecial,
 ];
 
-#[inline(always)]
-fn is_struct_type_def_kind(type_id: u32) -> bool {
-    type_id == STRUCT
-        || type_id == COMPATIBLE_STRUCT
-        || type_id == NAMED_STRUCT
-        || type_id == NAMED_COMPATIBLE_STRUCT
-}
-
-#[inline(always)]
-fn is_named_type_def_kind(type_id: u32) -> bool {
-    type_id == NAMED_STRUCT
-        || type_id == NAMED_COMPATIBLE_STRUCT
-        || type_id == NAMED_ENUM
-        || type_id == NAMED_EXT
-        || type_id == NAMED_UNION
-}
-
-fn non_struct_kind_code(type_id: u32) -> Result<u8, Error> {
+fn identity_only_kind_code(type_id: u32) -> Result<u8, Error> {
     match type_id {
-        x if x == ENUM => Ok(0),
-        x if x == NAMED_ENUM => Ok(1),
-        x if x == EXT => Ok(2),
-        x if x == NAMED_EXT => Ok(3),
-        x if x == TYPED_UNION => Ok(4),
-        x if x == NAMED_UNION => Ok(5),
+        x if x == NAMED_ENUM => Ok(0),
+        x if x == NAMED_STRUCT => Ok(1),
+        x if x == NAMED_EXT => Ok(2),
+        x if x == NAMED_UNION => Ok(3),
         _ => Err(Error::invalid_data(format!(
-            "unsupported TypeMeta kind {type_id}"
+            "unsupported identity-only TypeMeta kind {type_id}"
         ))),
     }
 }
 
-fn non_struct_type_id(kind_code: u8) -> Result<u32, Error> {
+fn identity_only_type_id(kind_code: u8) -> Result<u32, Error> {
     match kind_code {
-        0 => Ok(ENUM),
-        1 => Ok(NAMED_ENUM),
-        2 => Ok(EXT),
-        3 => Ok(NAMED_EXT),
-        4 => Ok(TYPED_UNION),
-        5 => Ok(NAMED_UNION),
+        0 => Ok(NAMED_ENUM),
+        1 => Ok(NAMED_STRUCT),
+        2 => Ok(NAMED_EXT),
+        3 => Ok(NAMED_UNION),
         _ => Err(Error::invalid_data(format!(
             "unsupported TypeMeta kind code {kind_code}"
         ))),
@@ -322,12 +311,7 @@ impl FieldType {
     }
 
     fn to_bytes(&self, writer: &mut Writer, write_flag: bool, nullable: bool) -> Result<(), Error> {
-        let mut header = self.type_id;
-        if header == NAMED_ENUM {
-            header = ENUM;
-        } else if header == TypeId::NAMED_UNION as u32 || header == TypeId::TYPED_UNION as u32 {
-            header = TypeId::UNION as u32;
-        }
+        let mut header = strip_user_type_identity(self.type_id);
         if write_flag {
             header <<= 2;
             if nullable {
@@ -389,11 +373,7 @@ impl FieldType {
             };
             _ref_tracking = false;
         }
-        if type_id == NAMED_ENUM {
-            type_id = ENUM;
-        } else if type_id == TypeId::NAMED_UNION as u32 || type_id == TypeId::TYPED_UNION as u32 {
-            type_id = TypeId::UNION as u32;
-        }
+        type_id = strip_user_type_identity(type_id);
         let user_type_id = NO_USER_TYPE_ID;
         Ok(match type_id {
             x if x == TypeId::LIST as u32 || x == TypeId::SET as u32 => {
@@ -631,15 +611,16 @@ fn fnv1a_hash_u64(hash: u64, value: u64) -> u64 {
 fn compatible_fingerprint_type_id(type_id: u32) -> u32 {
     match type_id {
         _ if type_id == STRUCT
-            || type_id == COMPATIBLE_STRUCT
+            || type_id == TYPED_STRUCT
             || type_id == NAMED_STRUCT
-            || type_id == NAMED_COMPATIBLE_STRUCT
+            || type_id == COMPATIBLE_STRUCT
             || type_id == UNKNOWN =>
         {
             STRUCT
         }
-        _ if type_id == ENUM || type_id == NAMED_ENUM => ENUM,
-        _ if type_id == EXT || type_id == NAMED_EXT => EXT,
+        _ if type_id == ENUM || type_id == TYPED_ENUM || type_id == NAMED_ENUM => ENUM,
+        _ if type_id == EXT || type_id == TYPED_EXT || type_id == NAMED_EXT => EXT,
+        _ if type_id == UNION || type_id == TYPED_UNION || type_id == NAMED_UNION => UNION,
         _ if type_id == BINARY || type_id == UINT8_ARRAY => BINARY,
         _ if type_id == TypeId::INT32 as u32 || type_id == TypeId::VARINT32 as u32 => {
             TypeId::VARINT32 as u32
@@ -951,16 +932,30 @@ pub fn match_remote_fields(
     Ok(())
 }
 
+#[inline(always)]
+pub(crate) fn is_isomorphic_to_local(
+    local_fields: &[FieldInfo],
+    matched_remote_fields: &[FieldInfo],
+) -> bool {
+    if local_fields.len() != matched_remote_fields.len() {
+        return false;
+    }
+    matched_remote_fields
+        .iter()
+        .enumerate()
+        .all(|(idx, field)| field.matched_field_id == (idx * 2) as i32)
+}
+
 #[derive(Debug)]
 pub struct TypeMeta {
     // assigned valid value and used, only during deserializing
     hash: i64,
     schema_hash: i64,
     type_id: u32,
+    identity_kind: IdentityKind,
     user_type_id: u32,
     namespace: Rc<MetaString>,
     type_name: Rc<MetaString>,
-    register_by_name: bool,
     field_infos: Vec<FieldInfo>,
     bytes: Vec<u8>,
 }
@@ -977,6 +972,31 @@ impl TypeMeta {
         namespace: MetaString,
         type_name: MetaString,
         register_by_name: bool,
+        field_infos: Vec<FieldInfo>,
+    ) -> Result<TypeMeta, Error> {
+        let identity_kind = if register_by_name {
+            IdentityKind::ByName
+        } else if user_type_id != NO_USER_TYPE_ID {
+            IdentityKind::ById
+        } else {
+            IdentityKind::Unbound
+        };
+        Self::new_with_identity(
+            type_id,
+            identity_kind,
+            user_type_id,
+            namespace,
+            type_name,
+            field_infos,
+        )
+    }
+
+    pub(crate) fn new_with_identity(
+        type_id: u32,
+        identity_kind: IdentityKind,
+        user_type_id: u32,
+        namespace: MetaString,
+        type_name: MetaString,
         field_infos: Vec<FieldInfo>,
     ) -> Result<TypeMeta, Error> {
         let mut field_ids = HashSet::new();
@@ -996,17 +1016,30 @@ impl TypeMeta {
             hash: 0,
             schema_hash,
             type_id,
+            identity_kind,
             user_type_id,
             namespace: Rc::from(namespace),
             type_name: Rc::from(type_name),
-            register_by_name,
             field_infos,
             bytes: vec![],
         };
-        let (bytes, meta_hash) = meta.to_bytes()?;
-        meta.bytes = bytes;
-        meta.hash = meta_hash;
+        if type_id == COMPATIBLE_STRUCT || is_named_type_id(type_id) {
+            let (bytes, meta_hash) = meta.to_bytes()?;
+            meta.bytes = bytes;
+            meta.hash = meta_hash;
+        }
         Ok(meta)
+    }
+
+    #[inline(always)]
+    pub(crate) fn identity_kind(&self) -> IdentityKind {
+        self.identity_kind
+    }
+
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn is_unbound(&self) -> bool {
+        self.identity_kind == IdentityKind::Unbound
     }
 
     #[inline(always)]
@@ -1055,10 +1088,10 @@ impl TypeMeta {
             hash: 0,
             schema_hash: 0,
             type_id: 0,
+            identity_kind: IdentityKind::Unbound,
             user_type_id: NO_USER_TYPE_ID,
             namespace: Rc::from(MetaString::get_empty().clone()),
             type_name: Rc::from(MetaString::get_empty().clone()),
-            register_by_name: false,
             field_infos: vec![],
             bytes: vec![],
         })
@@ -1071,13 +1104,37 @@ impl TypeMeta {
             hash: self.hash,
             schema_hash: self.schema_hash,
             type_id: self.type_id,
+            identity_kind: self.identity_kind,
             user_type_id: self.user_type_id,
             namespace: Rc::new((*self.namespace).clone()),
             type_name: Rc::new((*self.type_name).clone()),
-            register_by_name: self.register_by_name,
             field_infos: self.field_infos.clone(),
             bytes: self.bytes.clone(),
         }
+    }
+
+    /// Adapt this validated wire schema to a specific local target's sorted fields.
+    /// Returns the adapted TypeMeta and whether the adapted schema is isomorphic to local fields.
+    #[inline(never)]
+    pub(crate) fn adapt_for_local(
+        &self,
+        local_field_infos: &[FieldInfo],
+    ) -> Result<(TypeMeta, bool), Error> {
+        let mut remapped = self.field_infos.clone();
+        match_remote_fields(local_field_infos, &mut remapped)?;
+        let isomorphic = is_isomorphic_to_local(local_field_infos, &remapped);
+        let adapted = TypeMeta {
+            hash: self.hash,
+            schema_hash: self.schema_hash,
+            type_id: self.type_id,
+            identity_kind: self.identity_kind,
+            user_type_id: self.user_type_id,
+            namespace: self.namespace.clone(),
+            type_name: self.type_name.clone(),
+            field_infos: remapped,
+            bytes: self.bytes.clone(),
+        };
+        Ok((adapted, isomorphic))
     }
 
     pub(crate) fn from_fields(
@@ -1150,43 +1207,53 @@ impl TypeMeta {
     fn to_meta_bytes(&self) -> Result<Vec<u8>, Error> {
         let mut buffer = vec![];
         let mut writer = Writer::from_buffer(&mut buffer);
-        let num_fields = self.field_infos.len();
-        let mut meta_header: u8;
-        if is_struct_type_def_kind(self.type_id) {
-            meta_header = STRUCT_TYPEDEF_FLAG | min(num_fields, SMALL_NUM_FIELDS_THRESHOLD) as u8;
-            if self.type_id == COMPATIBLE_STRUCT || self.type_id == NAMED_COMPATIBLE_STRUCT {
-                meta_header |= COMPATIBLE_TYPEDEF_FLAG;
+        if self.type_id == COMPATIBLE_STRUCT {
+            let num_fields = self.field_infos.len();
+            let meta_header = STRUCT_TYPEDEF_FLAG
+                | ((self.identity_kind as u8) << IDENTITY_KIND_SHIFT)
+                | min(num_fields, SMALL_NUM_FIELDS_THRESHOLD) as u8;
+            writer.write_u8(meta_header);
+            if num_fields >= SMALL_NUM_FIELDS_THRESHOLD {
+                writer.write_var_u32((num_fields - SMALL_NUM_FIELDS_THRESHOLD) as u32);
             }
-            if self.register_by_name {
-                meta_header |= REGISTER_BY_NAME_FLAG;
+            match self.identity_kind {
+                IdentityKind::Unbound => {}
+                IdentityKind::ById => {
+                    if self.user_type_id == NO_USER_TYPE_ID {
+                        return Err(Error::type_error(
+                            "User type id is required for BY_ID TypeMeta",
+                        ));
+                    }
+                    writer.write_var_u32(self.user_type_id);
+                }
+                IdentityKind::ByName => {
+                    self.write_namespace(&mut writer);
+                    self.write_type_name(&mut writer);
+                }
             }
-        } else {
-            if num_fields != 0 {
+            for field in self.field_infos.iter() {
+                writer.write_bytes(field.to_bytes()?.as_slice());
+            }
+        } else if is_named_type_id(self.type_id) {
+            if self.identity_kind != IdentityKind::ByName {
+                return Err(Error::invalid_data(
+                    "identity-only TypeMeta requires BY_NAME identity",
+                ));
+            }
+            if self.type_id != NAMED_STRUCT && !self.field_infos.is_empty() {
                 return Err(Error::invalid_data(
                     "non-struct TypeMeta cannot carry field metadata",
                 ));
             }
-            meta_header = non_struct_kind_code(self.type_id)?;
-        }
-        writer.write_u8(meta_header);
-        if is_struct_type_def_kind(self.type_id) && num_fields >= SMALL_NUM_FIELDS_THRESHOLD {
-            writer.write_var_u32((num_fields - SMALL_NUM_FIELDS_THRESHOLD) as u32);
-        }
-        if self.register_by_name {
+            let meta_header = identity_only_kind_code(self.type_id)?;
+            writer.write_u8(meta_header);
             self.write_namespace(&mut writer);
             self.write_type_name(&mut writer);
         } else {
-            if self.user_type_id == NO_USER_TYPE_ID {
-                return Err(Error::type_error(
-                    "User type id is required for this type id",
-                ));
-            }
-            writer.write_var_u32(self.user_type_id);
-        }
-        if is_struct_type_def_kind(self.type_id) {
-            for field in self.field_infos.iter() {
-                writer.write_bytes(field.to_bytes()?.as_slice());
-            }
+            return Err(Error::invalid_data(format!(
+                "unsupported TypeMeta wire type id {}",
+                self.type_id
+            )));
         }
         Ok(buffer)
     }
@@ -1197,43 +1264,48 @@ impl TypeMeta {
         max_type_fields: usize,
     ) -> Result<TypeMeta, Error> {
         let meta_header = reader.read_u8()?;
-        let is_struct = (meta_header & STRUCT_TYPEDEF_FLAG) != 0;
-        let register_by_name;
+        let is_compatible_struct = (meta_header & STRUCT_TYPEDEF_FLAG) != 0;
+        let identity_kind;
         let mut num_fields = 0usize;
         let type_id;
         let mut user_type_id = NO_USER_TYPE_ID;
-        if is_struct {
-            register_by_name = (meta_header & REGISTER_BY_NAME_FLAG) != 0;
-            let compatible = (meta_header & COMPATIBLE_TYPEDEF_FLAG) != 0;
-            type_id = if register_by_name {
-                if compatible {
-                    NAMED_COMPATIBLE_STRUCT
-                } else {
-                    NAMED_STRUCT
+        if is_compatible_struct {
+            type_id = COMPATIBLE_STRUCT;
+            identity_kind = match (meta_header >> IDENTITY_KIND_SHIFT) & IDENTITY_KIND_MASK {
+                0 => IdentityKind::Unbound,
+                1 => IdentityKind::ById,
+                2 => IdentityKind::ByName,
+                _ => {
+                    return Err(Error::invalid_data(
+                        "reserved TypeMeta identity_kind 3 is not allowed",
+                    ));
                 }
-            } else if compatible {
-                COMPATIBLE_STRUCT
-            } else {
-                STRUCT
             };
             num_fields = meta_header as usize & SMALL_NUM_FIELDS_THRESHOLD;
             if num_fields == SMALL_NUM_FIELDS_THRESHOLD {
-                num_fields += reader.read_var_u32()? as usize;
+                num_fields = num_fields
+                    .checked_add(reader.read_var_u32()? as usize)
+                    .ok_or_else(|| Error::invalid_data("TypeMeta field count overflow"))?;
             }
             check_type_meta_fields(num_fields, max_type_fields)?;
         } else {
             if (meta_header & 0b0111_0000) != 0 {
                 return Err(Error::invalid_data("invalid TypeMeta kind header"));
             }
-            type_id = non_struct_type_id(meta_header & 0b1111)?;
-            register_by_name = is_named_type_def_kind(type_id);
+            type_id = identity_only_type_id(meta_header & 0b1111)?;
+            identity_kind = IdentityKind::ByName;
         }
-        let (namespace, type_name) = if register_by_name {
-            (Self::read_namespace(reader)?, Self::read_type_name(reader)?)
-        } else {
-            user_type_id = reader.read_var_u32()?;
-            let empty_name = MetaString::default();
-            (empty_name.clone(), empty_name)
+        let (namespace, type_name) = match identity_kind {
+            IdentityKind::Unbound => {
+                let empty_name = MetaString::default();
+                (empty_name.clone(), empty_name)
+            }
+            IdentityKind::ById => {
+                user_type_id = reader.read_var_u32()?;
+                let empty_name = MetaString::default();
+                (empty_name.clone(), empty_name)
+            }
+            IdentityKind::ByName => (Self::read_namespace(reader)?, Self::read_type_name(reader)?),
         };
 
         reader.check_bound(num_fields)?;
@@ -1241,45 +1313,59 @@ impl TypeMeta {
         for _ in 0..num_fields {
             field_infos.push(FieldInfo::from_bytes(reader)?);
         }
-        if !is_struct && !field_infos.is_empty() {
+        if !is_compatible_struct && !field_infos.is_empty() {
             return Err(Error::invalid_data(
-                "non-struct TypeMeta cannot carry field metadata",
+                "identity-only TypeMeta cannot carry field metadata",
             ));
         }
         // TypeMeta field order is the payload order. Preserve the peer's encoded order while only
-        // remapping matched fields to local generated field indexes.
+        // remapping matched fields for concrete registered BY_ID / BY_NAME targets. UNBOUND schemas
+        // stay target-independent in L1 and are adapted per concrete local target in L2.
         let mut sorted_field_infos = field_infos;
 
-        if register_by_name {
-            if let Some(type_info_current) =
-                type_resolver.get_type_info_by_name(&namespace.original, &type_name.original)
-            {
-                if type_info_current.get_type_id() as u32 != type_id {
-                    return Err(Error::invalid_data(
-                        "TypeMeta kind does not match registered type metadata",
-                    ));
+        match identity_kind {
+            IdentityKind::ByName => {
+                if let Some(type_info_current) =
+                    type_resolver.get_type_info_by_name(&namespace.original, &type_name.original)
+                {
+                    let local_tid = type_info_current.get_type_id() as u32;
+                    let kind_ok = if type_id == COMPATIBLE_STRUCT {
+                        is_struct_type_id(local_tid)
+                    } else {
+                        local_tid == type_id
+                    };
+                    if !kind_ok {
+                        return Err(Error::invalid_data(
+                            "TypeMeta kind does not match registered type metadata",
+                        ));
+                    }
+                    if type_id == COMPATIBLE_STRUCT {
+                        Self::match_fields(&type_info_current, &mut sorted_field_infos)?;
+                    }
                 }
-                Self::match_fields(&type_info_current, &mut sorted_field_infos)?;
             }
-        } else if user_type_id != NO_USER_TYPE_ID {
-            if let Some(type_info_current) = type_resolver.get_user_type_info_by_id(user_type_id) {
-                if type_info_current.get_type_id() as u32 != type_id {
-                    return Err(Error::invalid_data(
-                        "TypeMeta kind does not match registered type metadata",
-                    ));
+            IdentityKind::ById => {
+                if let Some(type_info_current) =
+                    type_resolver.get_user_type_info_by_id(user_type_id)
+                {
+                    let local_tid = type_info_current.get_type_id() as u32;
+                    if !is_struct_type_id(local_tid) {
+                        return Err(Error::invalid_data(
+                            "TypeMeta kind does not match registered type metadata",
+                        ));
+                    }
+                    Self::match_fields(&type_info_current, &mut sorted_field_infos)?;
                 }
-                Self::match_fields(&type_info_current, &mut sorted_field_infos)?;
             }
-        } else if let Some(type_info_current) = type_resolver.get_type_info_by_id(type_id) {
-            Self::match_fields(&type_info_current, &mut sorted_field_infos)?;
+            IdentityKind::Unbound => {}
         }
-        // if no type found, keep all fields id as -1 to be skipped.
-        TypeMeta::new(
+        // if no registered type found (or UNBOUND), keep matched_field_id = -1.
+        TypeMeta::new_with_identity(
             type_id,
+            identity_kind,
             user_type_id,
             namespace,
             type_name,
-            register_by_name,
             sorted_field_infos,
         )
     }
@@ -1618,7 +1704,7 @@ mod tests {
     #[test]
     fn rejects_body_hash_mismatch_after_successful_parse() {
         let meta = TypeMeta::new(
-            STRUCT,
+            COMPATIBLE_STRUCT,
             1,
             MetaString::get_empty().clone(),
             MetaString::get_empty().clone(),
@@ -1642,7 +1728,7 @@ mod tests {
     #[test]
     fn rejects_body_only_header_hash() {
         let meta = TypeMeta::new(
-            STRUCT,
+            COMPATIBLE_STRUCT,
             1,
             MetaString::get_empty().clone(),
             MetaString::get_empty().clone(),
@@ -1670,7 +1756,7 @@ mod tests {
     #[test]
     fn rejects_hash_consistent_trailing_body_bytes() {
         let meta = TypeMeta::new(
-            STRUCT,
+            COMPATIBLE_STRUCT,
             1,
             MetaString::get_empty().clone(),
             MetaString::get_empty().clone(),

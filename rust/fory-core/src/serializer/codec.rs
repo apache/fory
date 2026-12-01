@@ -148,8 +148,17 @@ fn provider_field_type<S: Serializer, const NULLABLE: bool, const TRACK_REF: boo
         static_type_id,
         type_id::LIST | type_id::SET | type_id::MAP | type_id::BINARY
     ) || type_id::PRIMITIVE_ARRAY_TYPES.contains(&static_type_id)
+        || (S::IS_WRAPPER && !S::IS_POLYMORPHIC)
     {
         return Err(carrier_field_alias_error());
+    }
+    if static_type_id == type_id::UNKNOWN {
+        return Ok(FieldType::new_with_ref(
+            type_id::UNKNOWN,
+            NULLABLE,
+            TRACK_REF,
+            Vec::new(),
+        ));
     }
     if type_resolver.is_xlang() && static_type_id == TypeId::UNION as u32 {
         // Static union fields own the generic UNION schema. Registered union
@@ -163,8 +172,8 @@ fn provider_field_type<S: Serializer, const NULLABLE: bool, const TRACK_REF: boo
     }
 
     // Generic UNION is a structural provider category, even though the
-    // compact-ID classifier treats it as internal. Native fields must use the
-    // provider's registered ENUM identity; only xlang fields normalize above.
+    // compact-ID classifier treats it as internal. Native fields use ENUM;
+    // only xlang fields normalize to UNION above.
     if static_type_id != TypeId::UNION as u32 && type_id::is_internal_type(static_type_id) {
         return Ok(FieldType::new_with_ref(
             static_type_id,
@@ -174,26 +183,28 @@ fn provider_field_type<S: Serializer, const NULLABLE: bool, const TRACK_REF: boo
         ));
     }
 
-    let type_info = type_resolver
-        .get_provider_type_info(&std::any::TypeId::of::<S>())
-        .map_err(Error::enhance_type_error::<S>)?;
-    let mut type_id = type_info.get_type_id() as u32;
-    let mut user_type_id = type_info.get_user_type_id();
+    // Fory 2.0 (P0-1): FieldType carries only the canonical identity-stripped wire category,
+    // independent of whether S is registered, registered by ID, or registered by name.
+    let canonical_type_id = if static_type_id == TypeId::UNION as u32 {
+        if type_resolver.is_xlang() {
+            TypeId::UNION as u32
+        } else {
+            TypeId::ENUM as u32
+        }
+    } else if type_id::is_struct_type_id(static_type_id) {
+        if type_resolver.is_compatible() && S::IS_EVOLVING {
+            TypeId::COMPATIBLE_STRUCT as u32
+        } else {
+            TypeId::STRUCT as u32
+        }
+    } else if type_id::is_ext_type_id(static_type_id) {
+        TypeId::EXT as u32
+    } else {
+        type_id::strip_user_type_identity(static_type_id)
+    };
 
-    // Registered union providers still normalize their field schema to the
-    // generic xlang UNION category.
-    if type_resolver.is_xlang()
-        && (type_id == TypeId::TYPED_UNION as u32 || type_id == TypeId::NAMED_UNION as u32)
-    {
-        type_id = TypeId::UNION as u32;
-        user_type_id = u32::MAX;
-    } else if type_id::is_internal_type(type_id) {
-        user_type_id = u32::MAX;
-    }
-
-    Ok(FieldType::new_with_user_type_id(
-        type_id,
-        user_type_id,
+    Ok(FieldType::new_with_ref(
+        canonical_type_id,
         NULLABLE,
         TRACK_REF,
         Vec::new(),
@@ -694,6 +705,13 @@ where
     }
 
     #[inline(always)]
+    fn read_group_type_info(
+        context: &mut ReadContext,
+    ) -> Result<Option<Rc<crate::TypeInfo>>, Error> {
+        S::read_group_type_info(context)
+    }
+
+    #[inline(always)]
     fn read_arc_any(context: &mut ReadContext) -> Result<Arc<dyn Any + Send + Sync>, Error> {
         S::read_arc_any(context)
     }
@@ -722,6 +740,8 @@ where
     const IS_WRAPPER: bool = S::IS_WRAPPER;
 
     const REQUIRES_SCOPED_ACCESS: bool = S::REQUIRES_SCOPED_ACCESS;
+
+    const IS_EVOLVING: bool = S::IS_EVOLVING;
 
     const READ_DATA_ALWAYS_ADVANCES: bool = S::READ_DATA_ALWAYS_ADVANCES;
 
@@ -1061,6 +1081,13 @@ where
     }
 
     #[inline(always)]
+    fn read_group_type_info(
+        context: &mut ReadContext,
+    ) -> Result<Option<Rc<crate::TypeInfo>>, Error> {
+        C::read_group_type_info(context)
+    }
+
+    #[inline(always)]
     fn static_type_id() -> TypeId {
         C::static_type_id()
     }
@@ -1079,6 +1106,8 @@ where
     const IS_WRAPPER: bool = true;
 
     const REQUIRES_SCOPED_ACCESS: bool = C::REQUIRES_SCOPED_ACCESS;
+
+    const IS_EVOLVING: bool = C::IS_EVOLVING;
 
     #[inline(always)]
     fn is_none(value: &Option<T>) -> bool {
@@ -2178,6 +2207,12 @@ mod tests {
         fn read_type_info(context: &mut ReadContext) -> Result<(), Error> {
             let _ = context.reader.read_u8()?;
             Ok(())
+        }
+
+        fn read_group_type_info(
+            context: &mut ReadContext,
+        ) -> Result<Option<Rc<crate::TypeInfo>>, Error> {
+            context.read_any_type_info().map(Some)
         }
 
         fn static_type_id() -> TypeId {

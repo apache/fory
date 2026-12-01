@@ -98,6 +98,14 @@ fn weak_untracked_value(owner: &str) -> Error {
     Error::invalid_ref(format!("{owner} cannot contain an untracked strong value"))
 }
 
+#[cold]
+#[inline(never)]
+fn missing_weak_ref(owner: &str, ref_id: u32) -> Error {
+    Error::invalid_ref(format!(
+        "{owner} reference {ref_id} not found or type mismatch"
+    ))
+}
+
 #[inline(always)]
 fn rc_weak_body<T: ?Sized + 'static>(
     value: &RcWeak<T>,
@@ -245,9 +253,11 @@ macro_rules! read_rc_weak_owner {
                 let weak = RcWeak::new();
                 let callback_weak = weak.clone();
                 $context.ref_reader.add_callback(Box::new(move |reader| {
-                    if let Some(strong) = reader.get_rc_ref::<T>(ref_id) {
-                        callback_weak.update(Rc::downgrade(&strong));
-                    }
+                    let strong = reader
+                        .get_rc_ref::<T>(ref_id)
+                        .ok_or_else(|| missing_weak_ref("RcWeak", ref_id))?;
+                    callback_weak.update(Rc::downgrade(&strong));
+                    Ok(())
                 }));
                 Ok(weak)
             }
@@ -385,6 +395,11 @@ where
     }
 
     #[inline(always)]
+    fn read_group_type_info(context: &mut ReadContext) -> Result<Option<Rc<TypeInfo>>, Error> {
+        C::read_group_type_info(context)
+    }
+
+    #[inline(always)]
     fn static_type_id() -> TypeId {
         C::static_type_id()
     }
@@ -401,6 +416,8 @@ where
     const IS_WRAPPER: bool = true;
 
     const REQUIRES_SCOPED_ACCESS: bool = true;
+
+    const IS_EVOLVING: bool = C::IS_EVOLVING;
 
     #[inline(always)]
     fn dynamic_type_id(value: &RcWeak<T>) -> Result<Option<std::any::TypeId>, Error> {
@@ -647,9 +664,11 @@ macro_rules! read_arc_weak_owner {
                 } else {
                     let callback_weak = weak.clone();
                     $context.ref_reader.add_callback(Box::new(move |reader| {
-                        if let Some(strong) = reader.get_arc_ref::<T>(ref_id) {
-                            callback_weak.update(Arc::downgrade(&strong));
-                        }
+                        let strong = reader
+                            .get_arc_ref::<T>(ref_id)
+                            .ok_or_else(|| missing_weak_ref("ArcWeak", ref_id))?;
+                        callback_weak.update(Arc::downgrade(&strong));
+                        Ok(())
                     }));
                 }
                 Ok(weak)
@@ -788,6 +807,11 @@ where
     }
 
     #[inline(always)]
+    fn read_group_type_info(context: &mut ReadContext) -> Result<Option<Rc<TypeInfo>>, Error> {
+        C::read_group_type_info(context)
+    }
+
+    #[inline(always)]
     fn static_type_id() -> TypeId {
         C::static_type_id()
     }
@@ -804,6 +828,8 @@ where
     const IS_WRAPPER: bool = true;
 
     const REQUIRES_SCOPED_ACCESS: bool = true;
+
+    const IS_EVOLVING: bool = C::IS_EVOLVING;
 
     #[inline(always)]
     fn dynamic_type_id(value: &ArcWeak<T>) -> Result<Option<std::any::TypeId>, Error> {
