@@ -108,6 +108,7 @@ public final class Fory implements BaseFory {
   private final IdentityHashMap<ForyModule, Boolean> installedModules = new IdentityHashMap<>();
   private final byte headerBitmap;
   private final boolean trackingRef;
+  private boolean registrationFinished;
   private MemoryBuffer buffer;
 
   private static String[] splitRegistrationName(String name) {
@@ -315,9 +316,14 @@ public final class Fory implements BaseFory {
   }
 
   private void ensureRegistrationFinished() {
-    if (!typeResolver.isRegistrationFinished()) {
-      typeResolver.finishRegistration();
+    if (!registrationFinished) {
+      finishRegistration();
     }
+  }
+
+  private void finishRegistration() {
+    registrationFinished = true;
+    typeResolver.finishRegistration();
   }
 
   @Override
@@ -608,6 +614,24 @@ public final class Fory implements BaseFory {
       return (T) readContext.readRootRef();
     }
     TypeResolver.RootTarget rootTarget = typeResolver.resolveRootTarget(type);
+    TypeInfo expected = rootTarget.expectedTypeInfo;
+    if (!trackingRef && !rootTarget.needsGenerics && expected != null) {
+      if (buffer.readByte() == NULL_FLAG) {
+        return null;
+      }
+      TypeInfo typeInfo = typeResolver.readTypeInfo(readContext, expected);
+      Object value = readContext.readNonRef(typeInfo);
+      if (value != null && !type.isInstance(value)) {
+        checkRootTargetTypeMismatch(type, value);
+      }
+      return (T) value;
+    }
+    return deserializeByTypeSlow(buffer, type, rootTarget);
+  }
+
+  @SuppressWarnings("unchecked")
+  private <T> T deserializeByTypeSlow(
+      MemoryBuffer buffer, Class<T> type, TypeResolver.RootTarget rootTarget) {
     if (rootTarget.needsGenerics) {
       // The outer root operation resets generic state after failure; balance this push here only
       // after a successful read.

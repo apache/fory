@@ -114,12 +114,19 @@ public class TypeDef implements Serializable {
     // otherwise materialize that body.
     int size = (int) (header & META_SIZE_MASKS);
     if (size == META_SIZE_MASKS) {
-      int extendedSize = buffer.readVarUInt32Small14();
-      if (extendedSize < 0 || extendedSize > Integer.MAX_VALUE - size) {
-        throw new DeserializationException("Invalid TypeDef metadata size " + extendedSize);
-      }
-      size += extendedSize;
+      skipExtendedTypeDef(buffer, size);
+      return;
     }
+    buffer.checkReadableBytes(size);
+    buffer.increaseReaderIndex(size);
+  }
+
+  private static void skipExtendedTypeDef(MemoryBuffer buffer, int baseSize) {
+    int extendedSize = buffer.readVarUInt32Small14();
+    if (extendedSize < 0 || extendedSize > Integer.MAX_VALUE - baseSize) {
+      throw new DeserializationException("Invalid TypeDef metadata size " + extendedSize);
+    }
+    int size = baseSize + extendedSize;
     buffer.checkReadableBytes(size);
     buffer.increaseReaderIndex(size);
   }

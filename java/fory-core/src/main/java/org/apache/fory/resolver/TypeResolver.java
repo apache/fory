@@ -169,6 +169,7 @@ public abstract class TypeResolver {
 
   final Config config;
   final boolean metaContextShareEnabled;
+  final boolean scopedMetaShareEnabled;
   final SharedRegistry sharedRegistry;
   final JITContext jitContext;
   // IdentityMap has better lookup performance, when loadFactor is 0.05f, performance is better
@@ -193,6 +194,7 @@ public abstract class TypeResolver {
     this.sharedRegistry = sharedRegistry;
     this.jitContext = jitContext;
     metaContextShareEnabled = config.isMetaShareEnabled();
+    scopedMetaShareEnabled = config.isScopedMetaShareEnabled();
     extRegistry = new ExtRegistry(classLoader, sharedRegistry);
     typeDefMap = sharedRegistry.typeDefMap;
     int length = isCrossLanguage() ? Types.BOUND : INTERNAL_NATIVE_ID_LIMIT;
@@ -1313,52 +1315,67 @@ public abstract class TypeResolver {
     MetaReadContext metaReadContext = readContext.getMetaReadContext();
     assert metaReadContext != null : SET_META_READ_CONTEXT_MSG;
     int indexMarker = buffer.readVarUInt32Small14();
-    boolean isRef = (indexMarker & 1) == 1;
-    int index = indexMarker >>> 1;
-    TypeInfo typeInfo;
-    if (isRef) {
-      typeInfo = getMetaReadTypeInfo(metaReadContext, index);
-      if (typeInfo.isUnbound()) {
-        return handleDynamicUnboundSlot(typeInfo);
-      }
-      if (typeInfo.type == UnknownStruct.class && !config.deserializeUnknownClass()) {
-        throwUnregisteredDynamicWireType(typeInfo);
+    if ((indexMarker & 1) == 1) {
+      TypeInfo typeInfo = getMetaReadTypeInfo(metaReadContext, indexMarker >>> 1);
+      if (typeInfo.identityKind == Types.IDENTITY_UNBOUND || typeInfo.type == UnknownStruct.class) {
+        return checkDynamicSlotSlow(typeInfo);
       }
       return typeInfo;
     }
     long header = buffer.readInt64();
     long headerHash = TypeDef.headerHash(header);
-    typeInfo = null;
-    if (cachedTypeInfo != null && !cachedTypeInfo.isUnbound()) {
-      if (cachedTypeInfo.localHeaderHash == headerHash) {
-        typeInfo = cachedTypeInfo;
-      }
+    // Keep the L0 inline hit path compact so HotSpot C2 inlines it into readTypeInfo/readRootRef.
+    // Entries stored in typeInfoCache/classInfoHolder are already validated as dynamic-safe.
+    if (cachedTypeInfo != null && cachedTypeInfo.localHeaderHash == headerHash) {
+      TypeDef.skipTypeDef(buffer, header);
+      addMetaReadTypeInfo(metaReadContext, cachedTypeInfo);
+      return cachedTypeInfo;
     }
-    if (typeInfo == null) {
-      typeInfo = extRegistry.typeInfoByHeaderHash.get(headerHash);
+    return readSharedClassTypeInfoDynamicSlow(
+        readContext,
+        buffer,
+        metaReadContext,
+        header,
+        headerHash,
+        cachedTypeInfo,
+        classInfoHolder,
+        polymorphicTarget);
+  }
+
+  private TypeInfo checkDynamicSlotSlow(TypeInfo typeInfo) {
+    if (typeInfo.isUnbound()) {
+      return handleDynamicUnboundSlot(typeInfo);
     }
+    if (typeInfo.type == UnknownStruct.class && !config.deserializeUnknownClass()) {
+      throwUnregisteredDynamicWireType(typeInfo);
+    }
+    return typeInfo;
+  }
+
+  private TypeInfo readSharedClassTypeInfoDynamicSlow(
+      ReadContext readContext,
+      MemoryBuffer buffer,
+      MetaReadContext metaReadContext,
+      long header,
+      long headerHash,
+      TypeInfo cachedTypeInfo,
+      TypeInfoHolder classInfoHolder,
+      Class<?> polymorphicTarget) {
+    TypeInfo typeInfo = extRegistry.typeInfoByHeaderHash.get(headerHash);
     boolean cacheTypeInfo = true;
     if (typeInfo != null) {
       TypeDef.skipTypeDef(buffer, header);
-      if (typeInfo.isUnbound()) {
-        addMetaReadTypeInfo(metaReadContext, typeInfo);
-        return handleDynamicUnboundSlot(typeInfo);
-      }
-      if (typeInfo.type == UnknownStruct.class && !config.deserializeUnknownClass()) {
-        addMetaReadTypeInfo(metaReadContext, typeInfo);
-        throwUnregisteredDynamicWireType(typeInfo);
-      }
     } else {
       typeInfo = readSharedTypeDefInfoDynamic(buffer, header, headerHash, polymorphicTarget);
-      if (typeInfo.isUnbound()) {
-        addMetaReadTypeInfo(metaReadContext, typeInfo);
-        return handleDynamicUnboundSlot(typeInfo);
-      }
-      if (typeInfo.type == UnknownStruct.class && !config.deserializeUnknownClass()) {
-        addMetaReadTypeInfo(metaReadContext, typeInfo);
-        throwUnregisteredDynamicWireType(typeInfo);
-      }
       cacheTypeInfo = extRegistry.typeInfoByHeaderHash.get(headerHash) == typeInfo;
+    }
+    if (typeInfo.isUnbound()) {
+      addMetaReadTypeInfo(metaReadContext, typeInfo);
+      return handleDynamicUnboundSlot(typeInfo);
+    }
+    if (typeInfo.type == UnknownStruct.class && !config.deserializeUnknownClass()) {
+      addMetaReadTypeInfo(metaReadContext, typeInfo);
+      throwUnregisteredDynamicWireType(typeInfo);
     }
     if (cacheTypeInfo && typeInfo != cachedTypeInfo) {
       if (classInfoHolder == null) {
@@ -1451,9 +1468,9 @@ public abstract class TypeResolver {
       // hash sharing cleanly by returning expectedTypeInfo instead of slot).
       if (slot == expectedTypeInfo
           || (expectedHash != -1L && slot.localHeaderHash == expectedHash)) {
-        return expectedTypeInfo.serializer == null
-            ? ensureSerializerForTypeInfo(expectedTypeInfo)
-            : expectedTypeInfo;
+        return expectedTypeInfo.serializer != null
+            ? expectedTypeInfo
+            : ensureSerializerForTypeInfo(expectedTypeInfo);
       }
       return resolveTargetFromSlot(slot, expectedTypeInfo);
     }
@@ -1463,22 +1480,9 @@ public abstract class TypeResolver {
     if (headerHash == expectedTypeInfo.localHeaderHash) {
       TypeDef.skipTypeDef(buffer, header);
       addMetaReadTypeInfo(metaReadContext, expectedTypeInfo);
-      return expectedTypeInfo.serializer == null
-          ? ensureSerializerForTypeInfo(expectedTypeInfo)
-          : expectedTypeInfo;
-    }
-    // L2 per-target adapted hit: tiny primitive-long linear array on expectedTypeInfo (0 alloc).
-    TypeInfo.AdaptedTypeInfo[] adapted = expectedTypeInfo.adaptedByHash;
-    if (adapted != null) {
-      for (int i = 0; i < adapted.length; i++) {
-        TypeInfo.AdaptedTypeInfo entry = adapted[i];
-        if (entry.headerHash == headerHash) {
-          TypeDef.skipTypeDef(buffer, header);
-          addMetaReadTypeInfo(metaReadContext, entry.wireTypeInfo);
-          TypeInfo result = entry.adaptedTypeInfo;
-          return result.serializer == null ? ensureSerializerForTypeInfo(result) : result;
-        }
-      }
+      return expectedTypeInfo.serializer != null
+          ? expectedTypeInfo
+          : ensureSerializerForTypeInfo(expectedTypeInfo);
     }
     return readSharedClassTypeInfoForTargetSlow(
         readContext, buffer, metaReadContext, header, headerHash, expectedTypeInfo);
@@ -1491,6 +1495,19 @@ public abstract class TypeResolver {
       long header,
       long headerHash,
       TypeInfo expectedTypeInfo) {
+    // L2 per-target adapted hit: tiny primitive-long linear array on expectedTypeInfo (0 alloc).
+    TypeInfo.AdaptedTypeInfo[] adapted = expectedTypeInfo.adaptedByHash;
+    if (adapted != null) {
+      for (int i = 0; i < adapted.length; i++) {
+        TypeInfo.AdaptedTypeInfo entry = adapted[i];
+        if (entry.headerHash == headerHash) {
+          TypeDef.skipTypeDef(buffer, header);
+          addMetaReadTypeInfo(metaReadContext, entry.wireTypeInfo);
+          TypeInfo result = entry.adaptedTypeInfo;
+          return result.serializer != null ? result : ensureSerializerForTypeInfo(result);
+        }
+      }
+    }
     Class<?> targetClass = expectedTypeInfo.type;
     // Lazily populate localHeaderHash once on first read for this target so all later reads hit L0.
     if (expectedTypeInfo.localHeaderHash == -1L
@@ -1841,7 +1858,7 @@ public abstract class TypeResolver {
   }
 
   private void addMetaReadTypeInfo(MetaReadContext metaReadContext, TypeInfo typeInfo) {
-    if (!config.isScopedMetaShareEnabled()
+    if (!scopedMetaShareEnabled
         && metaReadContext.readTypeInfos.size >= MAX_UNSCOPED_META_READ_SLOTS) {
       throwMetaReadSlotLimitExceeded();
     }
