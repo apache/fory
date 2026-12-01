@@ -25,6 +25,7 @@ import { TypeId, RefFlags, Serializer } from "../type";
 import { Scope } from "./scope";
 import { AnyHelper } from "./any";
 import { ReadContext, WriteContext } from "../context";
+import { shouldSkipCompatibleRead } from "../compatible/field";
 
 const REFERENCE_BYTES = 4;
 // Conservative lower bound for the retained JavaScript Map owner itself. Key/value slots are
@@ -169,7 +170,23 @@ export class MapAnySerializer {
     private readContext: ReadContext,
     private keySerializer: Serializer | null,
     private valueSerializer: Serializer | null,
+    private allowSkipUnbound = false,
   ) {}
+
+  getKeySerializer(): Serializer | null {
+    return this.keySerializer;
+  }
+
+  getValueSerializer(): Serializer | null {
+    return this.valueSerializer;
+  }
+
+  private readDeclaredOrDetectSerializer(expected: Serializer | null): Serializer {
+    if (expected !== null) {
+      return expected.readTypeInfo() || expected;
+    }
+    return AnyHelper.detectSerializer(this.readContext, this.allowSkipUnbound);
+  }
 
   private readSerializerWithDepth(serializer: Serializer, fromRef: boolean) {
     this.readContext.incReadDepth();
@@ -267,7 +284,11 @@ export class MapAnySerializer {
     mapChunkWriter.endChunk();
   }
 
-  private readElement(header: number, serializer: Serializer | null) {
+  private readElement(
+    header: number,
+    serializer: Serializer | null,
+    expectedSerializer: Serializer | null,
+  ) {
     const includeNone = header & MapFlags.HAS_NULL;
     // IMPORTANT: map readers must obey the sender-written key/value ref bit in
     // the wire header. Local TypeScript metadata must not override that
@@ -280,21 +301,24 @@ export class MapAnySerializer {
       return null;
     }
     if (!trackingRef) {
-      serializer = serializer == null ? AnyHelper.detectSerializer(this.readContext) : serializer;
+      serializer =
+        serializer == null ? this.readDeclaredOrDetectSerializer(expectedSerializer) : serializer;
       return this.readSerializerWithDepth(serializer!, false);
     }
 
     const flag = this.readContext.reader.readInt8();
     switch (flag) {
       case RefFlags.RefValueFlag:
-        serializer = serializer == null ? AnyHelper.detectSerializer(this.readContext) : serializer;
+        serializer =
+          serializer == null ? this.readDeclaredOrDetectSerializer(expectedSerializer) : serializer;
         return this.readSerializerWithDepth(serializer!, true);
       case RefFlags.RefFlag:
         return this.readContext.getReadRef(this.readContext.reader.readVarUInt32());
       case RefFlags.NullFlag:
         return null;
       case RefFlags.NotNullValueFlag:
-        serializer = serializer == null ? AnyHelper.detectSerializer(this.readContext) : serializer;
+        serializer =
+          serializer == null ? this.readDeclaredOrDetectSerializer(expectedSerializer) : serializer;
         return this.readSerializerWithDepth(serializer!, false);
     }
   }
@@ -325,11 +349,11 @@ export class MapAnySerializer {
 
       if (!(keyHeader & MapFlags.HAS_NULL) && !(valueHeader & MapFlags.HAS_NULL)) {
         if (!(keyHeader & MapFlags.DECL_ELEMENT_TYPE)) {
-          keySerializer = AnyHelper.detectSerializer(this.readContext);
+          keySerializer = this.readDeclaredOrDetectSerializer(this.keySerializer);
         }
 
         if (!(valueHeader & MapFlags.DECL_ELEMENT_TYPE)) {
-          valueSerializer = AnyHelper.detectSerializer(this.readContext);
+          valueSerializer = this.readDeclaredOrDetectSerializer(this.valueSerializer);
         }
       } else {
         // A non-declared side beside null carries its TypeInfo inline with that element.
@@ -352,8 +376,8 @@ export class MapAnySerializer {
       const checkpoint = entryReadAlwaysAdvances ? 0 : this.readContext.reader.readGetCursor();
 
       for (let index = 0; index < chunkSize; index++) {
-        const key = this.readElement(keyHeader, keySerializer);
-        const value = this.readElement(valueHeader, valueSerializer);
+        const key = this.readElement(keyHeader, keySerializer, this.keySerializer);
+        const value = this.readElement(valueHeader, valueSerializer, this.valueSerializer);
         result.set(key, value);
         count--;
       }
@@ -510,12 +534,7 @@ export class MapSerializerGenerator extends BaseSerializerGenerator {
     const innerSerializer = (innerTypeInfo: TypeInfo) => {
       return this.scope.declare(
         "map_inner_ser",
-        TypeId.isNamedType(innerTypeInfo.typeId)
-          ? this.builder.typeResolver.getSerializerByName(innerTypeInfo.named!)
-          : this.builder.typeResolver.getSerializerById(
-              innerTypeInfo.typeId,
-              innerTypeInfo.userTypeId,
-            ),
+        this.builder.typeResolver.serializerExpr(innerTypeInfo, this.builder.resolver),
       );
     };
     return `new (${anySerializer})(${this.builder.getWriteContextName()}, ${this.builder.getReadContextName()}, ${
@@ -735,14 +754,10 @@ export class MapSerializerGenerator extends BaseSerializerGenerator {
     const innerSerializer = (innerTypeInfo: TypeInfo) => {
       return this.scope.declare(
         "map_inner_ser",
-        TypeId.isNamedType(innerTypeInfo.typeId)
-          ? this.builder.typeResolver.getSerializerByName(innerTypeInfo.named!)
-          : this.builder.typeResolver.getSerializerById(
-              innerTypeInfo.typeId,
-              innerTypeInfo.userTypeId,
-            ),
+        this.builder.typeResolver.serializerExpr(innerTypeInfo, this.builder.resolver),
       );
     };
+    const allowSkip = shouldSkipCompatibleRead(this.typeInfo);
     return accessor(
       `new (${anySerializer})(${this.builder.getWriteContextName()}, ${this.builder.getReadContextName()}, ${
         this.typeInfo.options!.key!.typeId! !== TypeId.UNKNOWN
@@ -752,7 +767,7 @@ export class MapSerializerGenerator extends BaseSerializerGenerator {
         this.typeInfo.options!.value!.typeId !== TypeId.UNKNOWN
           ? innerSerializer(this.typeInfo.options!.value!)
           : null
-      }).read(${refState})`,
+      }, ${allowSkip}).read(${refState})`,
     );
   }
 
