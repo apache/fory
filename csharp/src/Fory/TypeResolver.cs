@@ -107,9 +107,59 @@ public sealed class TypeResolver
 
     private readonly Dictionary<uint, TypeInfo> _byUserTypeId = [];
     private readonly Dictionary<(string NamespaceName, string TypeName), TypeInfo> _byTypeName = [];
+    private readonly HashSet<Type> _explicitSerializerTypes = [];
     private readonly UInt64Map<TypeInfo> _typeInfos = new();
     private ulong _versionHash;
     private bool _finalized;
+    private bool _frozen;
+
+    private sealed class SkippedUnknownStruct
+    {
+    }
+
+    private sealed class SkippedUnknownEnum
+    {
+    }
+
+    private sealed class SkippedUnknownStructSerializer : Serializer<SkippedUnknownStruct>
+    {
+        public static readonly SkippedUnknownStructSerializer Instance = new();
+
+        public override SkippedUnknownStruct DefaultValue => null!;
+
+        public override void WriteData(WriteContext context, in SkippedUnknownStruct value, bool hasGenerics)
+        {
+            throw new InvalidOperationException("SkippedUnknownStruct cannot be serialized");
+        }
+
+        public override SkippedUnknownStruct ReadData(ReadContext context)
+        {
+            throw new InvalidOperationException("SkippedUnknownStruct must be skipped via ReadAnyValue/SkipAnyValue");
+        }
+    }
+
+    private sealed class SkippedUnknownEnumSerializer : Serializer<SkippedUnknownEnum>
+    {
+        public static readonly SkippedUnknownEnumSerializer Instance = new();
+
+        public override SkippedUnknownEnum DefaultValue => null!;
+
+        public override void WriteData(WriteContext context, in SkippedUnknownEnum value, bool hasGenerics)
+        {
+            throw new InvalidOperationException("SkippedUnknownEnum cannot be serialized");
+        }
+
+        public override SkippedUnknownEnum ReadData(ReadContext context)
+        {
+            _ = context.Reader.ReadVarUInt32();
+            return new SkippedUnknownEnum();
+        }
+    }
+
+    private static readonly TypeInfo SkipStructBaseTypeInfo =
+        TypeInfo.Create(typeof(SkippedUnknownStruct), SkippedUnknownStructSerializer.Instance);
+    private static readonly TypeInfo SkipEnumBaseTypeInfo =
+        TypeInfo.Create(typeof(SkippedUnknownEnum), SkippedUnknownEnumSerializer.Instance, evolving: false, readDataAlwaysAdvances: true);
 
     /// <summary>
     /// Registers a generated enum or union serializer factory for a runtime target type.
@@ -242,10 +292,11 @@ public sealed class TypeResolver
     {
         return typeId is
             TypeId.Struct or
-            TypeId.CompatibleStruct or
+            TypeId.TypedStruct or
             TypeId.NamedStruct or
-            TypeId.NamedCompatibleStruct or
+            TypeId.CompatibleStruct or
             TypeId.Ext or
+            TypeId.TypedExt or
             TypeId.NamedExt;
     }
 
@@ -453,6 +504,38 @@ public sealed class TypeResolver
         return typeInfo.TypeMetaFields(trackRef);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void Freeze()
+    {
+        if (!_frozen)
+        {
+            FreezeSlow();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void FreezeSlow()
+    {
+        EnsureFinalizedVersion();
+        _frozen = true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ThrowIfFrozen()
+    {
+        if (_frozen)
+        {
+            ThrowRegistryFrozen();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowRegistryFrozen()
+    {
+        throw new InvalidOperationException(
+            "Cannot register types or serializers after Fory has been used for serialization or deserialization.");
+    }
+
     private TypeInfo GetOrCreateTypeInfo(Type type, TypeInfo? explicitTypeInfo)
     {
         ulong typeKey = TypeMapKey.Get(type);
@@ -481,13 +564,19 @@ public sealed class TypeResolver
         }
 
         _typeInfos.Set(typeKey, typeInfo);
-        InvalidateFinalizedVersion();
+        if (explicitTypeInfo is not null)
+        {
+            _explicitSerializerTypes.Add(type);
+            ResetPreFreezeVersion();
+        }
+
         return typeInfo;
     }
 
     internal TypeInfo RegisterSerializer<T, TSerializer>()
         where TSerializer : Serializer<T>, new()
     {
+        ThrowIfFrozen();
         TypeInfo typeInfo = TypeInfo.Create(typeof(T), new TSerializer());
         RegisterSerializer(typeof(T), typeInfo);
         return typeInfo;
@@ -495,15 +584,17 @@ public sealed class TypeResolver
 
     internal void RegisterSerializer(Type type, TypeInfo typeInfo)
     {
+        ThrowIfFrozen();
         GetOrCreateTypeInfo(type, typeInfo);
     }
 
     internal void Register(Type type, uint id, TypeInfo? explicitTypeInfo = null)
     {
+        ThrowIfFrozen();
         TypeInfo typeInfo = GetOrCreateTypeInfo(type, explicitTypeInfo).WithTypeIdRegistration(id);
         _typeInfos.Set(TypeMapKey.Get(type), typeInfo);
         _byUserTypeId[id] = typeInfo;
-        InvalidateFinalizedVersion();
+        ResetPreFreezeVersion();
     }
 
     internal static (string NamespaceName, string TypeName) SplitTypeName(string name)
@@ -542,6 +633,7 @@ public sealed class TypeResolver
 
     internal void Register(Type type, string namespaceName, string typeName, TypeInfo? explicitTypeInfo = null)
     {
+        ThrowIfFrozen();
         ValidateSplitTypeName(namespaceName, typeName);
         TypeInfo typeInfo = GetOrCreateTypeInfo(type, explicitTypeInfo);
         MetaString namespaceMeta = MetaStringEncoder.Namespace.Encode(namespaceName, TypeMetaEncodings.NamespaceMetaStringEncodings);
@@ -549,12 +641,13 @@ public sealed class TypeResolver
         typeInfo = typeInfo.WithTypeNameRegistration(namespaceMeta, typeNameMeta);
         _typeInfos.Set(TypeMapKey.Get(type), typeInfo);
         _byTypeName[(namespaceName, typeName)] = typeInfo;
-        InvalidateFinalizedVersion();
+        ResetPreFreezeVersion();
     }
 
     /// <summary>
     /// Returns a finalized semantic resolver version used by generated/static caches.
-    /// The version is computed lazily and changes whenever bindings/registrations change.
+    /// The version depends solely on pre-freeze registrations and explicit serializers,
+    /// so lazy UNBOUND type discovery never invalidates it.
     /// </summary>
     /// <returns>Resolver version token.</returns>
     public ulong VersionHash()
@@ -563,7 +656,7 @@ public sealed class TypeResolver
         return _versionHash;
     }
 
-    private void InvalidateFinalizedVersion()
+    private void ResetPreFreezeVersion()
     {
         _finalized = false;
         _versionHash = 0;
@@ -653,8 +746,28 @@ public sealed class TypeResolver
         ulong hash = offsetBasis;
         hash = MixBool(hash, true);
 
-        List<TypeInfo> typeInfos = new(_typeInfos.Count);
-        _typeInfos.AddValuesTo(typeInfos);
+        // Hash only explicit registrations and custom serializers so lazy UNBOUND type
+        // materialization after registration freeze never mutates the semantic version.
+        Dictionary<Type, TypeInfo> configured = [];
+        foreach (TypeInfo info in _byUserTypeId.Values)
+        {
+            configured[info.Type] = info;
+        }
+
+        foreach (TypeInfo info in _byTypeName.Values)
+        {
+            configured[info.Type] = info;
+        }
+
+        foreach (Type explicitType in _explicitSerializerTypes)
+        {
+            if (_typeInfos.TryGetValue(TypeMapKey.Get(explicitType), out TypeInfo? info))
+            {
+                configured[info.Type] = info;
+            }
+        }
+
+        List<TypeInfo> typeInfos = new(configured.Values);
         typeInfos.Sort(static (left, right) =>
             StringComparer.Ordinal.Compare(
                 left.Type.AssemblyQualifiedName ?? left.Type.FullName ?? left.Type.Name,
@@ -704,12 +817,16 @@ public sealed class TypeResolver
                 {
                     TypeId wireTypeId = ResolveWireTypeId(
                         info.UserTypeKind.Value,
+                        info.IsRegistered,
                         info.RegisterByName,
                         compatible: true,
                         info.Evolving);
                     hash = MixUInt32(hash, (uint)wireTypeId);
-                    hash = MixUInt64(hash, info.GetTypeMetaHeaderHash(trackRef: false));
-                    hash = MixUInt64(hash, info.GetTypeMetaHeaderHash(trackRef: true));
+                    if (info.HasWireTypeMeta)
+                    {
+                        hash = MixUInt64(hash, info.GetTypeMetaHeaderHash(trackRef: false));
+                        hash = MixUInt64(hash, info.GetTypeMetaHeaderHash(trackRef: true));
+                    }
                 }
             }
         }
@@ -776,18 +893,9 @@ public sealed class TypeResolver
         }
 
         TypeInfo info = typeInfo;
-        if (!info.IsRegistered)
-        {
-            throw new TypeNotRegisteredException($"{type} is not registered");
-        }
-
-        if (!info.UserTypeKind.HasValue)
-        {
-            throw new InvalidDataException($"registered type {type} is not a user type");
-        }
-
         TypeId wireTypeId = ResolveWireTypeId(
             info.UserTypeKind.Value,
+            info.IsRegistered,
             info.RegisterByName,
             context.Compatible,
             info.Evolving);
@@ -795,7 +903,6 @@ public sealed class TypeResolver
         switch (wireTypeId)
         {
             case TypeId.CompatibleStruct:
-            case TypeId.NamedCompatibleStruct:
                 {
                     TypeInfo.TypeMetaCacheEntry typeMeta = info.GetTypeMetaCacheEntry(context.TrackRef);
                     context.WriteTypeMeta(type, typeMeta.EncodedBytes);
@@ -807,17 +914,18 @@ public sealed class TypeResolver
             case TypeId.NamedUnion:
                 WriteNamedTypeInfo(type, info, context);
                 return;
-            default:
-                if (!info.RegisterByName && WireTypeNeedsUserTypeId(wireTypeId))
+            case TypeId.TypedEnum:
+            case TypeId.TypedStruct:
+            case TypeId.TypedExt:
+            case TypeId.TypedUnion:
+                if (!info.UserTypeId.HasValue)
                 {
-                    if (!info.UserTypeId.HasValue)
-                    {
-                        throw new InvalidDataException("missing user type id for id-registered type");
-                    }
-
-                    context.Writer.WriteVarUInt32(info.UserTypeId.Value);
+                    throw new InvalidDataException("missing user type id for id-registered type");
                 }
 
+                context.Writer.WriteVarUInt32(info.UserTypeId.Value);
+                return;
+            default:
                 return;
         }
     }
@@ -899,124 +1007,253 @@ public sealed class TypeResolver
         }
 
         TypeInfo info = typeInfo;
-        if (!info.IsRegistered)
-        {
-            throw new TypeNotRegisteredException($"{type} is not registered");
-        }
-
-        if (!info.UserTypeKind.HasValue)
-        {
-            throw new InvalidDataException($"registered type {type} is not a user type");
-        }
-
+        UserTypeKind declaredKind = info.UserTypeKind.Value;
         if (context.Compatible &&
-            info.UserTypeKind.Value == UserTypeKind.Struct &&
-            !info.RegisterByName &&
+            declaredKind == UserTypeKind.Struct &&
             typeId == TypeId.CompatibleStruct)
         {
-            CheckedTypeMeta checkedTypeMeta;
-            // Operation-local refs carry the concrete owner bound on their first occurrence.
-            // Reusing that owner must not reopen metadata validation or policy resolution.
-            if (context.TryReadTypeMetaRef(out int index, out checkedTypeMeta))
-            {
-                RequireKnownMetaOwner(checkedTypeMeta, info, typeId);
-            }
-            else
-            {
-                ulong header = context.Reader.ReadUInt64();
-                ulong headerHash = header >> TypeMetaConstants.TypeMetaHashShift;
-                if (TryGetKnownTypeMeta(info, typeId, context, headerHash, out checkedTypeMeta))
-                {
-                    TypeMeta.SkipBody(context.Reader, header);
-                    context.StoreTypeMetaRef(checkedTypeMeta, index);
-                }
-                else
-                {
-                    checkedTypeMeta = ReadRemoteTypeMeta(
-                        info,
-                        typeId,
-                        assignFieldIds: true,
-                        context,
-                        index);
-                }
-            }
-
-            context.StoreTypeMeta(type, checkedTypeMeta.TypeMeta);
+            ReadTargetCompatibleStructTypeMeta(type, info, context);
             return;
         }
 
-        UserTypeKind declaredKind = info.UserTypeKind.Value;
-        bool registerByName = info.RegisterByName;
         bool compatible = context.Compatible;
-        if (!IsAllowedWireType(typeId, declaredKind, registerByName, compatible, info.Evolving))
+        if (!IsAllowedWireType(typeId, declaredKind, compatible))
         {
-            TypeId expected = ResolveWireTypeId(declaredKind, registerByName, compatible, info.Evolving);
+            TypeId expected = ResolveWireTypeId(
+                declaredKind,
+                info.IsRegistered,
+                info.RegisterByName,
+                compatible,
+                info.Evolving);
             throw new TypeMismatchException((uint)expected, rawTypeId);
         }
 
         switch (typeId)
         {
-            case TypeId.CompatibleStruct:
-            case TypeId.NamedCompatibleStruct:
-                {
-                    CheckedTypeMeta checkedTypeMeta;
-                    if (context.TryReadTypeMetaRef(out int index, out checkedTypeMeta))
-                    {
-                        RequireKnownMetaOwner(checkedTypeMeta, info, typeId);
-                    }
-                    else
-                    {
-                        ulong header = context.Reader.ReadUInt64();
-                        ulong headerHash = header >> TypeMetaConstants.TypeMetaHashShift;
-                        if (TryGetKnownTypeMeta(info, typeId, context, headerHash, out checkedTypeMeta))
-                        {
-                            TypeMeta.SkipBody(context.Reader, header);
-                            context.StoreTypeMetaRef(checkedTypeMeta, index);
-                        }
-                        else
-                        {
-                            checkedTypeMeta = ReadRemoteTypeMeta(
-                                info,
-                                typeId,
-                                assignFieldIds: true,
-                                context,
-                                index);
-                        }
-                    }
-
-                    context.StoreTypeMeta(type, checkedTypeMeta.TypeMeta);
-                    return;
-                }
             case TypeId.NamedEnum:
             case TypeId.NamedStruct:
             case TypeId.NamedExt:
             case TypeId.NamedUnion:
-                ReadNamedTypeInfo(info, typeId, declaredKind, registerByName, compatible, context);
+                ReadNamedTypeInfo(info, typeId, declaredKind, compatible, context);
                 return;
-            default:
-                if (!info.RegisterByName && WireTypeNeedsUserTypeId(typeId))
+            case TypeId.TypedEnum:
+            case TypeId.TypedStruct:
+            case TypeId.TypedExt:
+            case TypeId.TypedUnion:
                 {
-                    if (!info.UserTypeId.HasValue)
-                    {
-                        throw new InvalidDataException("missing user type id for id-registered local type");
-                    }
-
                     uint remoteUserTypeId = context.Reader.ReadVarUInt32();
-                    if (remoteUserTypeId != info.UserTypeId.Value)
+                    if (info.IsRegistered)
                     {
-                        throw new TypeMismatchException(info.UserTypeId.Value, remoteUserTypeId);
-                    }
-                }
+                        if (info.RegisterByName)
+                        {
+                            throw new InvalidDataException(
+                                "received id-registered type info for name-registered local type");
+                        }
 
+                        if (!info.UserTypeId.HasValue)
+                        {
+                            throw new InvalidDataException("missing user type id for id-registered local type");
+                        }
+
+                        if (remoteUserTypeId != info.UserTypeId.Value)
+                        {
+                            throw new TypeMismatchException(info.UserTypeId.Value, remoteUserTypeId);
+                        }
+                    }
+
+                    return;
+                }
+            default:
+                // UNBOUND non-evolving wire types (Enum, Struct, Ext, Union) carry no identity bytes.
                 return;
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ReadTargetCompatibleStructTypeMeta(Type type, TypeInfo info, ReadContext context)
+    {
+        // Operation-local refs carry the checked metadata bound on their first occurrence.
+        if (context.TryReadTypeMetaRef(out int index, out CheckedTypeMeta checkedTypeMeta))
+        {
+            if (checkedTypeMeta.TryGetAdapted(type, out TypeMeta backrefAdapted))
+            {
+                context.StoreTypeMeta(type, backrefAdapted);
+                return;
+            }
+
+            TypeMeta resolved = ResolveBackrefCompatibleTypeMeta(checkedTypeMeta, info, context);
+            context.StoreTypeMeta(type, resolved);
+            return;
+        }
+
+        ulong header = context.Reader.ReadUInt64();
+        ulong headerHash = header >> TypeMetaConstants.TypeMetaHashShift;
+        TypeMeta? localTypeMeta = null;
+        if (info.HasWireTypeMeta)
+        {
+            TypeInfo.TypeMetaCacheEntry local = info.GetTypeMetaCacheEntry(context.TrackRef);
+            localTypeMeta = local.TypeMeta;
+            // L0 local target hit: single 52-bit hash compare skips body with zero cache lookup/parse.
+            if (local.HeaderHash == headerHash)
+            {
+                TypeMeta.SkipBody(context.Reader, header);
+                context.StoreTypeMetaRef(local.CheckedTypeMeta, index);
+                context.StoreTypeMeta(type, local.TypeMeta);
+                return;
+            }
+        }
+
+        if (context.TryGetTypeMetaByHash(headerHash, out checkedTypeMeta))
+        {
+            TypeMeta.SkipBody(context.Reader, header);
+            if (checkedTypeMeta.TryGetAdapted(type, out TypeMeta cachedAdapted))
+            {
+                context.StoreTypeMetaRef(checkedTypeMeta, index);
+                context.StoreTypeMeta(type, cachedAdapted);
+                return;
+            }
+
+            TypeMeta adapted = AdaptCheckedCompatibleTypeMeta(checkedTypeMeta, info, localTypeMeta, context);
+            context.StoreTypeMetaRef(checkedTypeMeta, index);
+            context.StoreTypeMeta(type, adapted);
+            return;
+        }
+
+        ReadRemoteCompatibleTypeMeta(type, info, localTypeMeta, context, index);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private TypeMeta ResolveBackrefCompatibleTypeMeta(
+        CheckedTypeMeta checkedTypeMeta,
+        TypeInfo info,
+        ReadContext context)
+    {
+        if (info.IsRegistered &&
+            checkedTypeMeta.Owner is not null &&
+            !ReferenceEquals(checkedTypeMeta.Owner.Type, info.Type))
+        {
+            ThrowTypeMetaOwnerMismatch(info.Type);
+        }
+
+        TypeMeta wireMeta = checkedTypeMeta.TypeMeta;
+        ValidateRemoteTypeMetaForTarget(wireMeta, info, TypeId.CompatibleStruct);
+        TypeMeta? localTypeMeta = null;
+        if (info.HasWireTypeMeta)
+        {
+            TypeInfo.TypeMetaCacheEntry local = info.GetTypeMetaCacheEntry(context.TrackRef);
+            if (local.HeaderHash == wireMeta.HeaderHash)
+            {
+                return local.TypeMeta;
+            }
+
+            localTypeMeta = local.TypeMeta;
+        }
+
+        // If the backref points at a shared immutable local CheckedTypeMeta from another type
+        // (e.g. UNBOUND Point2D followed by Vector2D), check/cache on the per-ReadContext entry.
+        if (checkedTypeMeta.IsSharedLocal)
+        {
+            if (context.TryGetTypeMetaByHash(wireMeta.HeaderHash, out CheckedTypeMeta perContext))
+            {
+                if (perContext.TryGetAdapted(info.Type, out TypeMeta existing))
+                {
+                    return existing;
+                }
+
+                TypeMeta adaptedExisting = wireMeta.AdaptToLocal(TypeMetaFields(info, context.TrackRef), localTypeMeta);
+                context.TryCacheTargetAdaptation(perContext, info.Type, adaptedExisting);
+                return adaptedExisting;
+            }
+
+            TypeMeta adapted = wireMeta.AdaptToLocal(TypeMetaFields(info, context.TrackRef), localTypeMeta);
+            _ = context.StoreRemoteTypeMeta(wireMeta.HeaderHash, wireMeta, owner: null, info.Type, adapted);
+            return adapted;
+        }
+
+        TypeMeta adaptedBackref = wireMeta.AdaptToLocal(TypeMetaFields(info, context.TrackRef), localTypeMeta);
+        context.TryCacheTargetAdaptation(checkedTypeMeta, info.Type, adaptedBackref);
+        return adaptedBackref;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private TypeMeta AdaptCheckedCompatibleTypeMeta(
+        CheckedTypeMeta checkedTypeMeta,
+        TypeInfo info,
+        TypeMeta? localTypeMeta,
+        ReadContext context)
+    {
+        if (info.IsRegistered &&
+            checkedTypeMeta.Owner is not null &&
+            !ReferenceEquals(checkedTypeMeta.Owner.Type, info.Type))
+        {
+            ThrowTypeMetaOwnerMismatch(info.Type);
+        }
+
+        TypeMeta wireMeta = checkedTypeMeta.TypeMeta;
+        ValidateRemoteTypeMetaForTarget(wireMeta, info, TypeId.CompatibleStruct);
+        TypeMeta adapted = wireMeta.AdaptToLocal(TypeMetaFields(info, context.TrackRef), localTypeMeta);
+        context.TryCacheTargetAdaptation(checkedTypeMeta, info.Type, adapted);
+        return adapted;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ReadRemoteCompatibleTypeMeta(
+        Type type,
+        TypeInfo info,
+        TypeMeta? localTypeMeta,
+        ReadContext context,
+        int index)
+    {
+        context.Reader.MoveBack(sizeof(ulong));
+        TypeMeta remoteTypeMeta = context.DecodeTypeMeta();
+        ValidateRemoteTypeMetaForTarget(remoteTypeMeta, info, TypeId.CompatibleStruct);
+        TypeMeta adapted = remoteTypeMeta.AdaptToLocal(TypeMetaFields(info, context.TrackRef), localTypeMeta);
+        TypeInfo? owner = ResolveOwnerForRemoteCompatibleTypeMeta(remoteTypeMeta, info, adapted, context);
+        CheckedTypeMeta checkedTypeMeta = context.StoreRemoteTypeMeta(
+            remoteTypeMeta.HeaderHash,
+            remoteTypeMeta,
+            owner,
+            type,
+            adapted);
+        context.StoreTypeMetaRef(checkedTypeMeta, index);
+        context.StoreTypeMeta(type, adapted);
+    }
+
+    private TypeInfo? ResolveOwnerForRemoteCompatibleTypeMeta(
+        TypeMeta remoteTypeMeta,
+        TypeInfo targetInfo,
+        TypeMeta targetAdapted,
+        ReadContext context)
+    {
+        if (remoteTypeMeta.IdentityKind == IdentityKind.Unbound)
+        {
+            return null;
+        }
+
+        if (targetInfo.IsRegistered)
+        {
+            return targetInfo.WithWireTypeInfo(TypeId.CompatibleStruct, targetAdapted);
+        }
+
+        if (TryGetLocalTypeInfo(remoteTypeMeta, out TypeInfo registeredLocal) &&
+            registeredLocal.UserTypeKind == UserTypeKind.Struct)
+        {
+            TypeMeta? regLocalMeta = registeredLocal.HasWireTypeMeta
+                ? registeredLocal.GetTypeMetaCacheEntry(context.TrackRef).TypeMeta
+                : null;
+            TypeMeta regAdapted = remoteTypeMeta.AdaptToLocal(
+                TypeMetaFields(registeredLocal, context.TrackRef),
+                regLocalMeta);
+            return registeredLocal.WithWireTypeInfo(TypeId.CompatibleStruct, regAdapted);
+        }
+
+        return null;
     }
 
     private void ReadNamedTypeInfo(
         TypeInfo typeInfo,
         TypeId wireTypeId,
         UserTypeKind declaredKind,
-        bool registerByName,
         bool compatible,
         ReadContext context)
     {
@@ -1024,28 +1261,50 @@ public sealed class TypeResolver
         {
             if (context.TryReadTypeMetaRef(out int index, out CheckedTypeMeta checkedTypeMeta))
             {
-                RequireKnownMetaOwner(checkedTypeMeta, typeInfo, wireTypeId);
+                ValidateCachedNamedMetaForTarget(checkedTypeMeta, typeInfo, wireTypeId);
+                return;
             }
-            else
+
+            ulong header = context.Reader.ReadUInt64();
+            ulong headerHash = header >> TypeMetaConstants.TypeMetaHashShift;
+            if (typeInfo.IsRegistered && typeInfo.RegisterByName)
             {
-                ulong header = context.Reader.ReadUInt64();
-                ulong headerHash = header >> TypeMetaConstants.TypeMetaHashShift;
-                if (TryGetKnownTypeMeta(typeInfo, wireTypeId, context, headerHash, out checkedTypeMeta))
+                TypeInfo.TypeMetaCacheEntry local = typeInfo.GetTypeMetaCacheEntry(context.TrackRef);
+                if (local.HeaderHash == headerHash)
                 {
                     TypeMeta.SkipBody(context.Reader, header);
-                    context.StoreTypeMetaRef(checkedTypeMeta, index);
-                }
-                else
-                {
-                    _ = ReadRemoteTypeMeta(
-                        typeInfo,
-                        wireTypeId,
-                        assignFieldIds: false,
-                        context,
-                        index);
+                    context.StoreTypeMetaRef(local.CheckedTypeMeta, index);
+                    return;
                 }
             }
 
+            if (context.TryGetTypeMetaByHash(headerHash, out checkedTypeMeta))
+            {
+                ValidateCachedNamedMetaForTarget(checkedTypeMeta, typeInfo, wireTypeId);
+                TypeMeta.SkipBody(context.Reader, header);
+                context.StoreTypeMetaRef(checkedTypeMeta, index);
+                return;
+            }
+
+            context.Reader.MoveBack(sizeof(ulong));
+            TypeMeta remoteTypeMeta = context.DecodeTypeMeta();
+            ValidateRemoteTypeMetaForTarget(remoteTypeMeta, typeInfo, wireTypeId);
+            TypeInfo? owner = null;
+            if (typeInfo.IsRegistered)
+            {
+                owner = typeInfo.WithWireTypeInfo(wireTypeId, remoteTypeMeta);
+            }
+            else if (TryGetLocalTypeInfo(remoteTypeMeta, out TypeInfo regLocal) &&
+                     regLocal.UserTypeKind == declaredKind)
+            {
+                owner = regLocal.WithWireTypeInfo(wireTypeId, remoteTypeMeta);
+            }
+
+            checkedTypeMeta = context.StoreRemoteTypeMeta(
+                remoteTypeMeta.HeaderHash,
+                remoteTypeMeta,
+                owner);
+            context.StoreTypeMetaRef(checkedTypeMeta, index);
             return;
         }
 
@@ -1057,6 +1316,12 @@ public sealed class TypeResolver
             context,
             MetaStringDecoder.TypeName,
             TypeMetaEncodings.TypeNameMetaStringEncodings);
+        if (!typeInfo.IsRegistered)
+        {
+            // Asymmetric registration: unregistered target accepts named wire identity.
+            return;
+        }
+
         if (!typeInfo.RegisterByName || !typeInfo.NamespaceName.HasValue || !typeInfo.TypeName.HasValue)
         {
             throw new InvalidDataException("received name-registered type info for id-registered local type");
@@ -1070,114 +1335,64 @@ public sealed class TypeResolver
         }
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-    private static bool TryGetKnownTypeMeta(
-        TypeInfo typeInfo,
-        TypeId wireTypeId,
-        ReadContext context,
-        ulong headerHash,
-        out CheckedTypeMeta checkedTypeMeta)
-    {
-        TypeInfo.TypeMetaCacheEntry local = typeInfo.GetTypeMetaCacheEntry(context.TrackRef);
-        // The protocol's 52-bit hash is the schema identity. A known local owner must win before
-        // the persistent remote cache and must skip the current body without revalidation.
-        if (local.HeaderHash == headerHash)
-        {
-            checkedTypeMeta = local.CheckedTypeMeta;
-            return true;
-        }
-
-        if (context.TryGetTypeMetaByHash(headerHash, out checkedTypeMeta))
-        {
-            RequireKnownMetaOwner(checkedTypeMeta, typeInfo, wireTypeId);
-            return true;
-        }
-
-        checkedTypeMeta = null!;
-        return false;
-    }
-
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-    private static void RequireKnownMetaOwner(
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ValidateCachedNamedMetaForTarget(
         CheckedTypeMeta checkedTypeMeta,
         TypeInfo expected,
         TypeId wireTypeId)
     {
-        TypeInfo? owner = checkedTypeMeta.Owner;
-        if (owner is not null &&
-            ReferenceEquals(owner.Type, expected.Type) &&
-            owner.WireTypeId == wireTypeId)
+        if (expected.IsRegistered)
         {
+            TypeInfo? owner = checkedTypeMeta.Owner;
+            if (owner is not null &&
+                ReferenceEquals(owner.Type, expected.Type) &&
+                owner.WireTypeId == wireTypeId)
+            {
+                return;
+            }
+
+            ThrowTypeMetaOwnerMismatch(expected.Type);
             return;
         }
 
-        ThrowTypeMetaOwnerMismatch(expected.Type);
+        if (!checkedTypeMeta.TypeMeta.TypeId.HasValue ||
+            (TypeId)checkedTypeMeta.TypeMeta.TypeId.Value != wireTypeId)
+        {
+            ThrowTypeMetaOwnerMismatch(expected.Type);
+        }
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void ThrowTypeMetaOwnerMismatch(Type expectedType)
     {
         throw new InvalidDataException(
             $"cached TypeMeta owner does not match expected type {expectedType}");
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private CheckedTypeMeta ReadRemoteTypeMeta(
-        TypeInfo typeInfo,
-        TypeId wireTypeId,
-        bool assignFieldIds,
-        ReadContext context,
-        int index)
-    {
-        context.Reader.MoveBack(sizeof(ulong));
-        TypeMeta remoteTypeMeta = context.DecodeTypeMeta();
-        ValidateRemoteTypeMeta(
-            remoteTypeMeta,
-            typeInfo,
-            wireTypeId,
-            assignFieldIds,
-            context);
-        TypeInfo owner = typeInfo.WithWireTypeInfo(wireTypeId, remoteTypeMeta);
-        CheckedTypeMeta checkedTypeMeta = context.StoreRemoteTypeMeta(
-            remoteTypeMeta.HeaderHash,
-            remoteTypeMeta,
-            owner);
-        context.StoreTypeMetaRef(checkedTypeMeta, index);
-        return checkedTypeMeta;
-    }
-
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private void ValidateRemoteTypeMeta(
-        TypeMeta remoteTypeMeta,
-        TypeInfo typeInfo,
-        TypeId wireTypeId,
-        bool assignFieldIds,
-        ReadContext context)
-    {
-        ValidateTypeMeta(
-            remoteTypeMeta,
-            typeInfo,
-            typeInfo.UserTypeKind!.Value,
-            typeInfo.RegisterByName,
-            context.Compatible,
-            wireTypeId);
-        if (assignFieldIds)
-        {
-            remoteTypeMeta.EnsureAssignedFieldIds(TypeMetaFields(typeInfo, context.TrackRef));
-        }
-    }
-
     internal static TypeId ResolveWireTypeId(
         UserTypeKind declaredKind,
+        bool isRegistered,
         bool registerByName,
         bool compatible,
         bool evolving = true)
     {
+        if (!isRegistered)
+        {
+            return declaredKind switch
+            {
+                UserTypeKind.Struct => compatible && evolving ? TypeId.CompatibleStruct : TypeId.Struct,
+                UserTypeKind.Enum => TypeId.Enum,
+                UserTypeKind.Ext => TypeId.Ext,
+                UserTypeKind.TypedUnion => TypeId.Union,
+                _ => throw new InvalidDataException($"unknown user type kind {declaredKind}"),
+            };
+        }
+
         if (registerByName)
         {
             return declaredKind switch
             {
-                UserTypeKind.Struct => compatible && evolving ? TypeId.NamedCompatibleStruct : TypeId.NamedStruct,
+                UserTypeKind.Struct => compatible && evolving ? TypeId.CompatibleStruct : TypeId.NamedStruct,
                 UserTypeKind.Enum => TypeId.NamedEnum,
                 UserTypeKind.Ext => TypeId.NamedExt,
                 UserTypeKind.TypedUnion => TypeId.NamedUnion,
@@ -1187,9 +1402,9 @@ public sealed class TypeResolver
 
         return declaredKind switch
         {
-            UserTypeKind.Struct => compatible && evolving ? TypeId.CompatibleStruct : TypeId.Struct,
-            UserTypeKind.Enum => TypeId.Enum,
-            UserTypeKind.Ext => TypeId.Ext,
+            UserTypeKind.Struct => compatible && evolving ? TypeId.CompatibleStruct : TypeId.TypedStruct,
+            UserTypeKind.Enum => TypeId.TypedEnum,
+            UserTypeKind.Ext => TypeId.TypedExt,
             UserTypeKind.TypedUnion => TypeId.TypedUnion,
             _ => throw new InvalidDataException($"unknown user type kind {declaredKind}"),
         };
@@ -1203,21 +1418,18 @@ public sealed class TypeResolver
     private static bool IsAllowedWireType(
         TypeId actualWireType,
         UserTypeKind declaredKind,
-        bool registerByName,
-        bool compatible,
-        bool evolving = true)
+        bool compatible)
     {
-        if (declaredKind == UserTypeKind.Struct && compatible)
+        return declaredKind switch
         {
-            return actualWireType is
-                TypeId.Struct or
-                TypeId.NamedStruct or
-                TypeId.CompatibleStruct or
-                TypeId.NamedCompatibleStruct;
-        }
-
-        TypeId expected = ResolveWireTypeId(declaredKind, registerByName, compatible, evolving);
-        return actualWireType == expected;
+            UserTypeKind.Struct => compatible
+                ? actualWireType is TypeId.Struct or TypeId.TypedStruct or TypeId.NamedStruct or TypeId.CompatibleStruct
+                : actualWireType is TypeId.Struct or TypeId.TypedStruct or TypeId.NamedStruct,
+            UserTypeKind.Enum => actualWireType is TypeId.Enum or TypeId.TypedEnum or TypeId.NamedEnum,
+            UserTypeKind.Ext => actualWireType is TypeId.Ext or TypeId.TypedExt or TypeId.NamedExt,
+            UserTypeKind.TypedUnion => actualWireType is TypeId.Union or TypeId.TypedUnion or TypeId.NamedUnion,
+            _ => false,
+        };
     }
 
     private object? ReadRegisteredValue(TypeInfo typeInfo, ReadContext context, TypeMeta? typeMeta)
@@ -1234,7 +1446,6 @@ public sealed class TypeResolver
     {
         if (typeMeta is not null)
         {
-            typeMeta.EnsureAssignedFieldIds(TypeMetaFields(typeInfo, context.TrackRef));
             context.StoreTypeMeta(typeInfo.Type, typeMeta);
         }
 
@@ -1242,6 +1453,16 @@ public sealed class TypeResolver
     }
 
     internal TypeInfo ReadAnyTypeInfo(ReadContext context)
+    {
+        return ReadDynamicTypeInfo(context, allowUnknownSkip: false);
+    }
+
+    internal TypeInfo ReadSkipTypeInfo(ReadContext context)
+    {
+        return ReadDynamicTypeInfo(context, allowUnknownSkip: true);
+    }
+
+    private TypeInfo ReadDynamicTypeInfo(ReadContext context, bool allowUnknownSkip)
     {
         uint rawTypeId = context.Reader.ReadUInt8();
         if (!IsKnownTypeId(rawTypeId))
@@ -1253,28 +1474,37 @@ public sealed class TypeResolver
         switch (wireTypeId)
         {
             case TypeId.CompatibleStruct:
-            case TypeId.NamedCompatibleStruct:
-                return ReadAnyTypeInfo(wireTypeId, context.Compatible, context);
+                return ReadAnyTypeMetaInfo(wireTypeId, context.Compatible, context, allowUnknownSkip);
             case TypeId.NamedEnum:
             case TypeId.NamedStruct:
             case TypeId.NamedExt:
             case TypeId.NamedUnion:
-                return ReadNamedAnyTypeInfo(wireTypeId, context);
-            case TypeId.Struct:
-            case TypeId.Enum:
-            case TypeId.Ext:
+                return ReadNamedAnyTypeInfo(wireTypeId, context, allowUnknownSkip);
+            case TypeId.TypedStruct:
+            case TypeId.TypedEnum:
+            case TypeId.TypedExt:
             case TypeId.TypedUnion:
-                return ResolveAnyUserTypeInfo(wireTypeId, context.Reader.ReadVarUInt32(), context.Compatible);
+                return ResolveAnyUserTypeInfo(wireTypeId, context.Reader.ReadVarUInt32(), context.Compatible, allowUnknownSkip);
+            case TypeId.Enum:
+                if (allowUnknownSkip)
+                {
+                    return SkipEnumBaseTypeInfo.WithWireTypeInfo(TypeId.Enum);
+                }
+
+                throw new TypeNotRegisteredException($"unregistered wire type {wireTypeId} requires a declared target type");
+            case TypeId.Struct:
+            case TypeId.Ext:
+                throw new TypeNotRegisteredException($"unregistered wire type {wireTypeId} requires a declared target type");
             default:
                 return ResolveAnyBuiltInTypeInfo(wireTypeId);
         }
     }
 
-    private TypeInfo ReadNamedAnyTypeInfo(TypeId wireTypeId, ReadContext context)
+    private TypeInfo ReadNamedAnyTypeInfo(TypeId wireTypeId, ReadContext context, bool allowUnknownSkip)
     {
         if (context.Compatible)
         {
-            return ReadAnyTypeInfo(wireTypeId, compatible: true, context);
+            return ReadAnyTypeMetaInfo(wireTypeId, compatible: true, context, allowUnknownSkip);
         }
 
         MetaString namespaceName = ReadMetaString(
@@ -1285,16 +1515,14 @@ public sealed class TypeResolver
             context,
             MetaStringDecoder.TypeName,
             TypeMetaEncodings.TypeNameMetaStringEncodings);
-        return ResolveAnyUserTypeInfo(wireTypeId, namespaceName.Value, typeName.Value, compatible: false);
+        return ResolveAnyUserTypeInfo(wireTypeId, namespaceName.Value, typeName.Value, compatible: false, allowUnknownSkip);
     }
 
-    private TypeInfo ReadAnyTypeInfo(TypeId wireTypeId, bool compatible, ReadContext context)
+    private TypeInfo ReadAnyTypeMetaInfo(TypeId wireTypeId, bool compatible, ReadContext context, bool allowUnknownSkip)
     {
         if (context.TryReadTypeMetaRef(out int index, out CheckedTypeMeta checkedTypeMeta))
         {
-            TypeInfo typeInfo = RequireAnyMetaOwner(checkedTypeMeta, wireTypeId);
-            context.StoreTypeMeta(typeInfo.Type, checkedTypeMeta.TypeMeta);
-            return typeInfo;
+            return ResolveDynamicCheckedTypeMeta(checkedTypeMeta, wireTypeId, context, allowUnknownSkip);
         }
 
         ulong header = context.Reader.ReadUInt64();
@@ -1302,45 +1530,150 @@ public sealed class TypeResolver
         if (context.TryGetTypeMetaByHash(headerHash, out checkedTypeMeta))
         {
             // Header-cache hits intentionally skip without rehashing. Entries reach this cache only
-            // after successful TypeMeta body validation and owner binding. Do not add body/hash,
-            // schema-limit, exact-local, registration, or policy work here.
-            TypeInfo typeInfo = RequireAnyMetaOwner(checkedTypeMeta, wireTypeId);
+            // after successful TypeMeta body validation. Do not add body/hash/schema-limit work here.
             TypeMeta.SkipBody(context.Reader, header);
             context.StoreTypeMetaRef(checkedTypeMeta, index);
-            context.StoreTypeMeta(typeInfo.Type, checkedTypeMeta.TypeMeta);
-            return typeInfo;
+            return ResolveDynamicCheckedTypeMeta(checkedTypeMeta, wireTypeId, context, allowUnknownSkip);
         }
 
         context.Reader.MoveBack(sizeof(ulong));
         TypeMeta typeMeta = context.DecodeTypeMeta();
-        TypeInfo resolvedInfo = ResolveAnyTypeInfoFromMeta(wireTypeId, typeMeta, compatible);
-        TypeInfo localInfo = GetTypeInfo(resolvedInfo.Type);
-        TypeInfo.TypeMetaCacheEntry local = localInfo.GetTypeMetaCacheEntry(context.TrackRef);
-        // This first miss is already decoded and policy-resolved. The 52-bit hash alone selects
-        // the local schema owner; local hits are not remote-cache entries or schema versions.
-        if (local.HeaderHash == typeMeta.HeaderHash)
+        ValidateTypeMetaWireType(typeMeta, wireTypeId);
+        if (typeMeta.IdentityKind == IdentityKind.Unbound)
         {
-            checkedTypeMeta = local.CheckedTypeMeta;
-            typeMeta = checkedTypeMeta.TypeMeta;
-            resolvedInfo = RequireAnyMetaOwner(checkedTypeMeta, wireTypeId);
-        }
-        else
-        {
-            resolvedInfo = resolvedInfo.WithWireTypeInfo(wireTypeId, typeMeta);
-            typeMeta.EnsureAssignedFieldIds(TypeMetaFields(resolvedInfo, context.TrackRef));
+            if (!allowUnknownSkip || wireTypeId != TypeId.CompatibleStruct)
+            {
+                throw new TypeNotRegisteredException(
+                    "unregistered UNBOUND type cannot be deserialized without a declared target type");
+            }
+
             checkedTypeMeta = context.StoreRemoteTypeMeta(
                 typeMeta.HeaderHash,
                 typeMeta,
-                resolvedInfo);
-            resolvedInfo = RequireAnyMetaOwner(checkedTypeMeta, wireTypeId);
-            typeMeta = checkedTypeMeta.TypeMeta;
+                owner: null,
+                isAnonymousSkip: true);
+            context.StoreTypeMetaRef(checkedTypeMeta, index);
+            return SkipStructBaseTypeInfo.WithWireTypeInfo(TypeId.CompatibleStruct, typeMeta);
         }
+
+        if (!TryGetLocalTypeInfo(typeMeta, out TypeInfo resolvedInfo))
+        {
+            if (allowUnknownSkip)
+            {
+                if (wireTypeId == TypeId.CompatibleStruct)
+                {
+                    checkedTypeMeta = context.StoreRemoteTypeMeta(typeMeta.HeaderHash, typeMeta, owner: null);
+                    context.StoreTypeMetaRef(checkedTypeMeta, index);
+                    return SkipStructBaseTypeInfo.WithWireTypeInfo(TypeId.CompatibleStruct, typeMeta);
+                }
+
+                if (wireTypeId == TypeId.NamedEnum)
+                {
+                    checkedTypeMeta = context.StoreRemoteTypeMeta(typeMeta.HeaderHash, typeMeta, owner: null);
+                    context.StoreTypeMetaRef(checkedTypeMeta, index);
+                    return SkipEnumBaseTypeInfo.WithWireTypeInfo(TypeId.NamedEnum);
+                }
+            }
+
+            if (typeMeta.IdentityKind == IdentityKind.ByName)
+            {
+                throw new TypeNotRegisteredException($"namespace={typeMeta.NamespaceName.Value}, type={typeMeta.TypeName.Value}");
+            }
+
+            throw new TypeNotRegisteredException($"user_type_id={typeMeta.UserTypeId}");
+        }
+
+        ValidateAnyReadWireType(resolvedInfo, wireTypeId, compatible);
+        TypeInfo localInfo = GetTypeInfo(resolvedInfo.Type);
+        TypeMeta? localTypeMeta = null;
+        if (localInfo.HasWireTypeMeta)
+        {
+            TypeInfo.TypeMetaCacheEntry local = localInfo.GetTypeMetaCacheEntry(context.TrackRef);
+            localTypeMeta = local.TypeMeta;
+            // This first miss is already decoded and policy-resolved. The 52-bit hash alone selects
+            // the local schema owner; local hits are not remote-cache entries or schema versions.
+            if (local.HeaderHash == typeMeta.HeaderHash)
+            {
+                checkedTypeMeta = local.CheckedTypeMeta;
+                resolvedInfo = RequireAnyMetaOwner(checkedTypeMeta, wireTypeId);
+                context.StoreTypeMetaRef(checkedTypeMeta, index);
+                if (wireTypeId == TypeId.CompatibleStruct)
+                {
+                    context.StoreTypeMeta(resolvedInfo.Type, local.TypeMeta);
+                }
+
+                return resolvedInfo;
+            }
+        }
+
+        TypeMeta adapted = wireTypeId == TypeId.CompatibleStruct
+            ? typeMeta.AdaptToLocal(TypeMetaFields(resolvedInfo, context.TrackRef), localTypeMeta)
+            : typeMeta;
+        resolvedInfo = resolvedInfo.WithWireTypeInfo(wireTypeId, adapted);
+        checkedTypeMeta = context.StoreRemoteTypeMeta(
+            typeMeta.HeaderHash,
+            typeMeta,
+            resolvedInfo,
+            resolvedInfo.Type,
+            adapted);
+        resolvedInfo = RequireAnyMetaOwner(checkedTypeMeta, wireTypeId);
         context.StoreTypeMetaRef(checkedTypeMeta, index);
-        context.StoreTypeMeta(resolvedInfo.Type, typeMeta);
+        if (wireTypeId == TypeId.CompatibleStruct)
+        {
+            context.StoreTypeMeta(resolvedInfo.Type, resolvedInfo.GetTypeMeta() ?? adapted);
+        }
+
         return resolvedInfo;
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static TypeInfo ResolveDynamicCheckedTypeMeta(
+        CheckedTypeMeta checkedTypeMeta,
+        TypeId wireTypeId,
+        ReadContext context,
+        bool allowUnknownSkip)
+    {
+        TypeInfo? owner = checkedTypeMeta.Owner;
+        if (owner is not null)
+        {
+            if (owner.WireTypeId != wireTypeId)
+            {
+                ThrowAnyMetaOwnerMismatch();
+            }
+
+            if (wireTypeId == TypeId.CompatibleStruct)
+            {
+                context.StoreTypeMeta(owner.Type, owner.GetTypeMeta() ?? checkedTypeMeta.TypeMeta);
+            }
+
+            return owner;
+        }
+
+        if (allowUnknownSkip)
+        {
+            if (wireTypeId == TypeId.CompatibleStruct &&
+                checkedTypeMeta.TypeMeta.TypeId == (uint)TypeId.CompatibleStruct)
+            {
+                return SkipStructBaseTypeInfo.WithWireTypeInfo(TypeId.CompatibleStruct, checkedTypeMeta.TypeMeta);
+            }
+
+            if (wireTypeId == TypeId.NamedEnum &&
+                checkedTypeMeta.TypeMeta.TypeId == (uint)TypeId.NamedEnum)
+            {
+                return SkipEnumBaseTypeInfo.WithWireTypeInfo(TypeId.NamedEnum);
+            }
+        }
+
+        if (checkedTypeMeta.TypeMeta.IdentityKind == IdentityKind.Unbound)
+        {
+            throw new TypeNotRegisteredException(
+                "unregistered UNBOUND type cannot be deserialized without a declared target type");
+        }
+
+        ThrowAnyMetaOwnerMismatch();
+        return null!;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static TypeInfo RequireAnyMetaOwner(
         CheckedTypeMeta checkedTypeMeta,
         TypeId wireTypeId)
@@ -1356,7 +1689,7 @@ public sealed class TypeResolver
         return null!;
     }
 
-    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static void ThrowAnyMetaOwnerMismatch()
     {
         throw new InvalidDataException("cached TypeMeta owner does not match the current wire type");
@@ -1379,6 +1712,18 @@ public sealed class TypeResolver
 
     internal void SkipAnyValue(TypeInfo typeInfo, ReadContext context)
     {
+        if (ReferenceEquals(typeInfo.Type, typeof(SkippedUnknownStruct)))
+        {
+            SkipUnknownStructFields(typeInfo.GetTypeMeta()!, context);
+            return;
+        }
+
+        if (ReferenceEquals(typeInfo.Type, typeof(SkippedUnknownEnum)))
+        {
+            _ = context.Reader.ReadVarUInt32();
+            return;
+        }
+
         // Untracked compatible skips must not create or reserve a discarded CLR box. RefValue
         // skips use ReadAnyValue instead because their box is published to the reference table.
         TypeId wireTypeId = typeInfo.WireTypeId
@@ -1412,16 +1757,18 @@ public sealed class TypeResolver
                 _ = ReadNestedAnyMap(context, hasRef: false, refId: 0);
                 return;
             case TypeId.Struct:
+            case TypeId.TypedStruct:
             case TypeId.Ext:
+            case TypeId.TypedExt:
             case TypeId.TypedUnion:
             case TypeId.NamedStruct:
             case TypeId.NamedExt:
             case TypeId.NamedUnion:
             case TypeId.CompatibleStruct:
-            case TypeId.NamedCompatibleStruct:
                 SkipNestedRegisteredValue(typeInfo, context, typeInfo.GetTypeMeta());
                 return;
             case TypeId.Enum:
+            case TypeId.TypedEnum:
             case TypeId.NamedEnum:
                 SkipRegisteredValue(typeInfo, context, typeInfo.GetTypeMeta());
                 return;
@@ -1433,8 +1780,47 @@ public sealed class TypeResolver
         }
     }
 
+    private static void SkipUnknownStructFields(TypeMeta wireTypeMeta, ReadContext context)
+    {
+        context.IncreaseReadDepth();
+        IReadOnlyList<TypeMetaFieldInfo> fields = wireTypeMeta.Fields;
+        for (int i = 0; i < fields.Count; i++)
+        {
+            FieldSkipper.SkipFieldValue(context, fields[i].FieldType);
+        }
+
+        context.DecreaseReadDepth();
+    }
+
     private object? ReadAnyValue(TypeInfo typeInfo, ReadContext context, bool hasRef, uint refId)
     {
+        if (ReferenceEquals(typeInfo.Type, typeof(SkippedUnknownStruct)))
+        {
+            context.IncreaseReadDepth();
+            object? skippedObj = null;
+            if (hasRef)
+            {
+                context.ReserveGraphMemory(2L * IntPtr.Size);
+                skippedObj = new SkippedUnknownStruct();
+                context.RefReader.StoreRefAt(refId, skippedObj);
+            }
+
+            IReadOnlyList<TypeMetaFieldInfo> fields = typeInfo.GetTypeMeta()!.Fields;
+            for (int i = 0; i < fields.Count; i++)
+            {
+                FieldSkipper.SkipFieldValue(context, fields[i].FieldType);
+            }
+
+            context.DecreaseReadDepth();
+            return skippedObj;
+        }
+
+        if (ReferenceEquals(typeInfo.Type, typeof(SkippedUnknownEnum)))
+        {
+            _ = context.Reader.ReadVarUInt32();
+            return null;
+        }
+
         TypeId wireTypeId = typeInfo.WireTypeId
                             ?? throw new InvalidDataException($"missing read wire type for {typeInfo.Type}");
         switch (wireTypeId)
@@ -1458,15 +1844,17 @@ public sealed class TypeResolver
             case TypeId.Map:
                 return ReadNestedAnyMap(context, hasRef, refId);
             case TypeId.Struct:
+            case TypeId.TypedStruct:
             case TypeId.Ext:
+            case TypeId.TypedExt:
             case TypeId.TypedUnion:
             case TypeId.NamedStruct:
             case TypeId.NamedExt:
             case TypeId.NamedUnion:
             case TypeId.CompatibleStruct:
-            case TypeId.NamedCompatibleStruct:
                 return ReadNestedRegisteredValue(typeInfo, context, typeInfo.GetTypeMeta(), hasRef, refId);
             case TypeId.Enum:
+            case TypeId.TypedEnum:
             case TypeId.NamedEnum:
                 return ReadRegisteredValue(typeInfo, context, typeInfo.GetTypeMeta(), hasRef, refId);
             case TypeId.None:
@@ -1539,35 +1927,45 @@ public sealed class TypeResolver
     {
         if (typeMeta is not null)
         {
-            typeMeta.EnsureAssignedFieldIds(TypeMetaFields(typeInfo, context.TrackRef));
             context.StoreTypeMeta(typeInfo.Type, typeMeta);
         }
 
         typeInfo.SkipDataObject(context);
     }
 
-    private TypeInfo ResolveAnyTypeInfoFromMeta(TypeId wireTypeId, TypeMeta typeMeta, bool compatible)
+    private TypeInfo ResolveAnyUserTypeInfo(TypeId wireTypeId, uint userTypeId, bool compatible, bool allowUnknownSkip)
     {
-        ValidateTypeMetaWireType(typeMeta, wireTypeId);
-        TypeInfo typeInfo = typeMeta.RegisterByName
-            ? RequireRegisteredTypeInfoByName(typeMeta.NamespaceName.Value, typeMeta.TypeName.Value)
-            : typeMeta.UserTypeId.HasValue
-                ? RequireRegisteredTypeInfoByUserTypeId(typeMeta.UserTypeId.Value)
-                : throw new InvalidDataException("missing user type id in compatible type meta");
-        ValidateAnyReadWireType(typeInfo, wireTypeId, compatible);
-        return typeInfo;
-    }
+        if (!_byUserTypeId.TryGetValue(userTypeId, out TypeInfo? typeInfo))
+        {
+            if (allowUnknownSkip && wireTypeId == TypeId.TypedEnum)
+            {
+                return SkipEnumBaseTypeInfo.WithWireTypeInfo(TypeId.TypedEnum);
+            }
 
-    private TypeInfo ResolveAnyUserTypeInfo(TypeId wireTypeId, uint userTypeId, bool compatible)
-    {
-        TypeInfo typeInfo = RequireRegisteredTypeInfoByUserTypeId(userTypeId);
+            throw new TypeNotRegisteredException($"user_type_id={userTypeId}");
+        }
+
         ValidateAnyReadWireType(typeInfo, wireTypeId, compatible);
         return typeInfo.WithWireTypeInfo(wireTypeId);
     }
 
-    private TypeInfo ResolveAnyUserTypeInfo(TypeId wireTypeId, string namespaceName, string typeName, bool compatible)
+    private TypeInfo ResolveAnyUserTypeInfo(
+        TypeId wireTypeId,
+        string namespaceName,
+        string typeName,
+        bool compatible,
+        bool allowUnknownSkip)
     {
-        TypeInfo typeInfo = RequireRegisteredTypeInfoByName(namespaceName, typeName);
+        if (!_byTypeName.TryGetValue((namespaceName, typeName), out TypeInfo? typeInfo))
+        {
+            if (allowUnknownSkip && wireTypeId == TypeId.NamedEnum)
+            {
+                return SkipEnumBaseTypeInfo.WithWireTypeInfo(TypeId.NamedEnum);
+            }
+
+            throw new TypeNotRegisteredException($"namespace={namespaceName}, type={typeName}");
+        }
+
         ValidateAnyReadWireType(typeInfo, wireTypeId, compatible);
         return typeInfo.WithWireTypeInfo(wireTypeId);
     }
@@ -1579,15 +1977,27 @@ public sealed class TypeResolver
             return;
         }
 
-        if (!IsAllowedWireType(
-                wireTypeId,
-                typeInfo.UserTypeKind.Value,
-                typeInfo.RegisterByName,
-                compatible,
-                typeInfo.Evolving))
+        if (!IsAllowedWireType(wireTypeId, typeInfo.UserTypeKind.Value, compatible))
         {
             throw new InvalidDataException(
                 $"wire type {wireTypeId} is not valid for registered type {typeInfo.Type}");
+        }
+
+        if (wireTypeId is TypeId.NamedEnum or TypeId.NamedStruct or TypeId.NamedExt or TypeId.NamedUnion)
+        {
+            if (!typeInfo.RegisterByName)
+            {
+                throw new InvalidDataException(
+                    $"wire type {wireTypeId} is not valid for id-registered type {typeInfo.Type}");
+            }
+        }
+        else if (wireTypeId is TypeId.TypedEnum or TypeId.TypedStruct or TypeId.TypedExt or TypeId.TypedUnion)
+        {
+            if (typeInfo.RegisterByName)
+            {
+                throw new InvalidDataException(
+                    $"wire type {wireTypeId} is not valid for name-registered type {typeInfo.Type}");
+            }
         }
     }
 
@@ -1635,36 +2045,16 @@ public sealed class TypeResolver
         };
     }
 
-    private TypeInfo RequireRegisteredTypeInfoByUserTypeId(uint userTypeId)
-    {
-        if (_byUserTypeId.TryGetValue(userTypeId, out TypeInfo? typeInfo))
-        {
-            return typeInfo;
-        }
-
-        throw new TypeNotRegisteredException($"user_type_id={userTypeId}");
-    }
-
-    private TypeInfo RequireRegisteredTypeInfoByName(string namespaceName, string typeName)
-    {
-        if (_byTypeName.TryGetValue((namespaceName, typeName), out TypeInfo? typeInfo))
-        {
-            return typeInfo;
-        }
-
-        throw new TypeNotRegisteredException($"namespace={namespaceName}, type={typeName}");
-    }
-
     internal bool TryGetLocalTypeInfo(TypeMeta typeMeta, out TypeInfo typeInfo)
     {
-        if (typeMeta.RegisterByName)
+        if (typeMeta.IdentityKind == IdentityKind.ByName)
         {
             return _byTypeName.TryGetValue(
                 (typeMeta.NamespaceName.Value, typeMeta.TypeName.Value),
                 out typeInfo!);
         }
 
-        if (typeMeta.UserTypeId.HasValue)
+        if (typeMeta.IdentityKind == IdentityKind.ById && typeMeta.UserTypeId.HasValue)
         {
             return _byUserTypeId.TryGetValue(typeMeta.UserTypeId.Value, out typeInfo!);
         }
@@ -1673,22 +2063,29 @@ public sealed class TypeResolver
         return false;
     }
 
-    private static bool WireTypeNeedsUserTypeId(TypeId typeId)
-    {
-        return typeId is TypeId.Enum or TypeId.Struct or TypeId.Ext or TypeId.TypedUnion;
-    }
-
-    private static void ValidateTypeMeta(
+    private static void ValidateRemoteTypeMetaForTarget(
         TypeMeta remoteTypeMeta,
         TypeInfo localInfo,
-        UserTypeKind declaredKind,
-        bool registerByName,
-        bool compatible,
         TypeId actualWireTypeId)
     {
         ValidateTypeMetaWireType(remoteTypeMeta, actualWireTypeId);
+        if (remoteTypeMeta.IdentityKind == IdentityKind.Unbound)
+        {
+            if (actualWireTypeId != TypeId.CompatibleStruct)
+            {
+                throw new InvalidDataException("UNBOUND TypeMeta is valid only for COMPATIBLE_STRUCT");
+            }
 
-        if (remoteTypeMeta.RegisterByName)
+            return;
+        }
+
+        if (!localInfo.IsRegistered)
+        {
+            // Asymmetric registration: unregistered target accepts registered wire identity.
+            return;
+        }
+
+        if (remoteTypeMeta.IdentityKind == IdentityKind.ByName)
         {
             if (!localInfo.RegisterByName || !localInfo.NamespaceName.HasValue || !localInfo.TypeName.HasValue)
             {
@@ -1708,7 +2105,7 @@ public sealed class TypeResolver
                     $"type name mismatch: expected {localInfo.TypeName.Value.Value}, got {remoteTypeMeta.TypeName.Value}");
             }
         }
-        else
+        else if (remoteTypeMeta.IdentityKind == IdentityKind.ById)
         {
             if (localInfo.RegisterByName)
             {
@@ -1729,16 +2126,6 @@ public sealed class TypeResolver
             if (remoteTypeMeta.UserTypeId.Value != localInfo.UserTypeId.Value)
             {
                 throw new TypeMismatchException(localInfo.UserTypeId.Value, remoteTypeMeta.UserTypeId.Value);
-            }
-        }
-
-        if (remoteTypeMeta.TypeId.HasValue &&
-            IsKnownTypeId(remoteTypeMeta.TypeId.Value))
-        {
-            TypeId remoteWireTypeId = (TypeId)remoteTypeMeta.TypeId.Value;
-            if (!IsAllowedWireType(remoteWireTypeId, declaredKind, registerByName, compatible, localInfo.Evolving))
-            {
-                throw new TypeMismatchException((uint)actualWireTypeId, remoteTypeMeta.TypeId.Value);
             }
         }
     }
