@@ -455,7 +455,7 @@ func GetDispatchId(t reflect.Type) DispatchId {
 		return PrimitiveUint8DispatchId
 	case reflect.Uint16:
 		// Check for fory.Float16 (aliased to uint16)
-		if t.Name() == "Float16" && (t.PkgPath() == "github.com/apache/fory/go/fory/float16" || strings.HasSuffix(t.PkgPath(), "/float16")) {
+		if t.Name() == "Float16" && (t.PkgPath() == "github.com/apache/fory/go/fory/v2/float16" || strings.HasSuffix(t.PkgPath(), "/float16")) {
 			return PrimitiveFloat16DispatchId
 		}
 		return PrimitiveUint16DispatchId
@@ -492,10 +492,10 @@ func GetDispatchId(t reflect.Type) DispatchId {
 			return UintSliceDispatchId
 		case reflect.Uint16:
 			// Check if it's float16 slice
-			if t.Elem().Name() == "Float16" && (t.Elem().PkgPath() == "github.com/apache/fory/go/fory/float16" || strings.HasSuffix(t.Elem().PkgPath(), "/float16")) {
+			if t.Elem().Name() == "Float16" && (t.Elem().PkgPath() == "github.com/apache/fory/go/fory/v2/float16" || strings.HasSuffix(t.Elem().PkgPath(), "/float16")) {
 				return Float16SliceDispatchId
 			}
-			if t.Elem().Name() == "BFloat16" && (t.Elem().PkgPath() == "github.com/apache/fory/go/fory/bfloat16" || strings.HasSuffix(t.Elem().PkgPath(), "/bfloat16")) {
+			if t.Elem().Name() == "BFloat16" && (t.Elem().PkgPath() == "github.com/apache/fory/go/fory/v2/bfloat16" || strings.HasSuffix(t.Elem().PkgPath(), "/bfloat16")) {
 				return BFloat16SliceDispatchId
 			}
 			return Uint16SliceDispatchId

@@ -22,7 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"testing"
 
-	"github.com/apache/fory/go/fory/meta"
+	"github.com/apache/fory/go/fory/v2/meta"
 )
 
 // TestMetaStringResolverNegativeIndexPanic reproduces the CRITICAL security bug

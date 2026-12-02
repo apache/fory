@@ -23,7 +23,7 @@ import (
 	"math"
 	"time"
 
-	fory "github.com/apache/fory/go/fory"
+	fory "github.com/apache/fory/go/fory/v2"
 )
 
 // Row is a zero-copy reader over one row's bytes. Getters read directly

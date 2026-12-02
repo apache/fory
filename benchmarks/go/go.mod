@@ -20,11 +20,11 @@ module github.com/apache/fory/benchmarks/go
 go 1.25.0
 
 require (
-	github.com/apache/fory/go/fory v2.0.0-alpha.0
+	github.com/apache/fory/go/fory/v2 v2.0.0-alpha.0
 	github.com/vmihailenco/msgpack/v5 v5.4.1
 	google.golang.org/protobuf v1.36.0
 )
 
 require github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect
 
-replace github.com/apache/fory/go/fory => ../../go/fory
+replace github.com/apache/fory/go/fory/v2 => ../../go/fory

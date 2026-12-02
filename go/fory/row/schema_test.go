@@ -20,7 +20,7 @@ package row
 import (
 	"testing"
 
-	fory "github.com/apache/fory/go/fory"
+	fory "github.com/apache/fory/go/fory/v2"
 	"github.com/stretchr/testify/require"
 )
 

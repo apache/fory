@@ -24,7 +24,7 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/apache/fory/go/fory/meta"
+	"github.com/apache/fory/go/fory/v2/meta"
 )
 
 const (

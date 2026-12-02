@@ -23,7 +23,7 @@ import (
 	"testing"
 
 	pb "github.com/apache/fory/benchmarks/go/proto"
-	"github.com/apache/fory/go/fory"
+	"github.com/apache/fory/go/fory/v2"
 	"github.com/vmihailenco/msgpack/v5"
 	"google.golang.org/protobuf/proto"
 )
