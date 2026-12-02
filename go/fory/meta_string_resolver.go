@@ -20,7 +20,7 @@ package fory
 import (
 	"encoding/binary"
 	"fmt"
-	"github.com/apache/fory/go/fory/meta"
+	"github.com/apache/fory/go/fory/v2/meta"
 )
 
 // Constants for string handling

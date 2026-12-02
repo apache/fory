@@ -24,7 +24,7 @@ import (
 	"unsafe"
 )
 
-const optionalPkgPath = "github.com/apache/fory/go/fory/optional"
+const optionalPkgPath = "github.com/apache/fory/go/fory/v2/optional"
 
 // optionalInfo describes the Optional[T] layout for fast access.
 type optionalInfo struct {

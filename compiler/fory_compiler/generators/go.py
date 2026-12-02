@@ -385,8 +385,8 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
         imports: Set[str] = set()
 
         # Collect imports (including from nested types)
-        imports.add('fory "github.com/apache/fory/go/fory"')
-        imports.add('threadsafe "github.com/apache/fory/go/fory/threadsafe"')
+        imports.add('fory "github.com/apache/fory/go/fory/v2"')
+        imports.add('threadsafe "github.com/apache/fory/go/fory/v2/threadsafe"')
         imports.add('"sync"')
 
         for message in self.schema.messages:
@@ -458,7 +458,7 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
         for field in message.fields:
             self.collect_imports(field.field_type, imports)
             if self.field_uses_option(field):
-                imports.add('optional "github.com/apache/fory/go/fory/optional"')
+                imports.add('optional "github.com/apache/fory/go/fory/v2/optional"')
         for nested_msg in message.nested_messages:
             self.collect_message_imports(nested_msg, imports)
         for nested_union in message.nested_unions:
@@ -1463,9 +1463,9 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
             ):
                 imports.add('"time"')
             elif field_type.kind == PrimitiveKind.FLOAT16:
-                imports.add('float16 "github.com/apache/fory/go/fory/float16"')
+                imports.add('float16 "github.com/apache/fory/go/fory/v2/float16"')
             elif field_type.kind == PrimitiveKind.BFLOAT16:
-                imports.add('bfloat16 "github.com/apache/fory/go/fory/bfloat16"')
+                imports.add('bfloat16 "github.com/apache/fory/go/fory/v2/bfloat16"')
 
         elif isinstance(field_type, ListType):
             self.collect_imports(field_type.element_type, imports)

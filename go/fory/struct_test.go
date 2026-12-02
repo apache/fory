@@ -22,9 +22,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/apache/fory/go/fory/bfloat16"
-	"github.com/apache/fory/go/fory/float16"
-	"github.com/apache/fory/go/fory/optional"
+	"github.com/apache/fory/go/fory/v2/bfloat16"
+	"github.com/apache/fory/go/fory/v2/float16"
+	"github.com/apache/fory/go/fory/v2/optional"
 	"github.com/stretchr/testify/require"
 )
 

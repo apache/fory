@@ -23,8 +23,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/apache/fory/go/fory/meta"
-	"github.com/apache/fory/go/fory/optional"
+	"github.com/apache/fory/go/fory/v2/meta"
+	"github.com/apache/fory/go/fory/v2/optional"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
