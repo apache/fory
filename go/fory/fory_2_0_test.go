@@ -436,3 +436,58 @@ func TestFory20UnboundQuotaSaturationUncached(t *testing.T) {
 	require.LessOrEqual(t, len(reader.typeResolver.defIdToTypeDef), 1)
 	require.Empty(t, reader.MetaContext().readTypeInfos)
 }
+
+func TestFory20UnboundMetaBackRefDynamicRejected(t *testing.T) {
+	type typedAndDyn struct {
+		First  f20Point2D
+		Second any
+	}
+	writer := New(WithXlang(true), WithCompatible(true))
+	data, err := writer.Serialize(&typedAndDyn{
+		First:  f20Point2D{X: 1, Y: 2},
+		Second: f20Point2D{X: 3, Y: 4},
+	})
+	require.NoError(t, err)
+	wireBytes := bytes.Clone(data)
+
+	// Warm f20Point2D on reader so First takes the L0 hit path and appends localInfo to MetaContext.
+	reader := New(WithXlang(true), WithCompatible(true))
+	pBytes, err := writer.Serialize(&f20Point2D{X: 7, Y: 8})
+	require.NoError(t, err)
+	var warmed f20Point2D
+	require.NoError(t, reader.Deserialize(bytes.Clone(pBytes), &warmed))
+
+	// Second is dynamic any referencing the same UNBOUND meta index; must reject rather than
+	// materializing an unregistered concrete Go struct into any.
+	var out typedAndDyn
+	err = reader.Deserialize(wireBytes, &out)
+	require.Error(t, err)
+}
+
+func TestFory20UnboundMetaBackRefDistinctTargetsAfterL0Hit(t *testing.T) {
+	// Write a struct with two identical f20Point2D fields so the second uses a stream meta back-ref,
+	// then decode into f20PointAndVector (P: f20Point2D, V: f20Vector2D) after warming f20Point2D on L0.
+	type twoPoints struct {
+		P f20Point2D
+		V f20Point2D
+	}
+	writer := New(WithXlang(true), WithCompatible(true))
+	data, err := writer.Serialize(&twoPoints{
+		P: f20Point2D{X: 10, Y: 20},
+		V: f20Point2D{X: 30, Y: 40},
+	})
+	require.NoError(t, err)
+	wireBytes := bytes.Clone(data)
+
+	reader := New(WithXlang(true), WithCompatible(true))
+	// Warm f20Point2D so decoding P hits L0 and stores localInfo in MetaContext.readTypeInfos.
+	pBytes, err := writer.Serialize(&f20Point2D{X: 1, Y: 2})
+	require.NoError(t, err)
+	var warmed f20Point2D
+	require.NoError(t, reader.Deserialize(bytes.Clone(pBytes), &warmed))
+
+	var out f20PointAndVector
+	require.NoError(t, reader.Deserialize(wireBytes, &out))
+	require.Equal(t, f20Point2D{X: 10, Y: 20}, out.P)
+	require.Equal(t, f20Vector2D{X: 30, Y: 40}, out.V)
+}

@@ -173,14 +173,6 @@ export class MapAnySerializer {
     private allowSkipUnbound = false,
   ) {}
 
-  getKeySerializer(): Serializer | null {
-    return this.keySerializer;
-  }
-
-  getValueSerializer(): Serializer | null {
-    return this.valueSerializer;
-  }
-
   private readDeclaredOrDetectSerializer(expected: Serializer | null): Serializer {
     if (expected !== null) {
       return expected.readTypeInfo() || expected;
@@ -586,6 +578,7 @@ export class MapSerializerGenerator extends BaseSerializerGenerator {
       ${assignStmt(`${serializer}.read(${refState})`)}
       ${readContextName}.decReadDepth();
     `;
+    const allowSkipArg = shouldSkipCompatibleRead(this.typeInfo) ? ", true" : "";
 
     return `
       let ${count} = ${this.builder.reader.readVarUint32Small7()};
@@ -620,10 +613,10 @@ export class MapSerializerGenerator extends BaseSerializerGenerator {
         let ${valueSerializer} = null;
         if (!keyIncludeNone && !valueIncludeNone) {
           if (!${keyDeclaredType}) {
-            ${keySerializer} = ${anyHelper}.detectSerializer(${readContextName});
+            ${keySerializer} = ${anyHelper}.detectSerializer(${readContextName}${allowSkipArg});
           }
           if (!${valueDeclaredType}) {
-            ${valueSerializer} = ${anyHelper}.detectSerializer(${readContextName});
+            ${valueSerializer} = ${anyHelper}.detectSerializer(${readContextName}${allowSkipArg});
           }
         }
         ${
@@ -650,7 +643,7 @@ export class MapSerializerGenerator extends BaseSerializerGenerator {
                   ${readKey((x) => `key = ${x}`, "true")}
                 } else {
                   if (!${keySerializer}) {
-                    ${keySerializer} = ${anyHelper}.detectSerializer(${readContextName});
+                    ${keySerializer} = ${anyHelper}.detectSerializer(${readContextName}${allowSkipArg});
                   }
                   ${readDynamic(keySerializer, (x) => `key = ${x}`, "true")}
                 }
@@ -666,7 +659,7 @@ export class MapSerializerGenerator extends BaseSerializerGenerator {
                   ${readKey((x) => `key = ${x}`, "false")}
                 } else {
                   if (!${keySerializer}) {
-                    ${keySerializer} = ${anyHelper}.detectSerializer(${readContextName});
+                    ${keySerializer} = ${anyHelper}.detectSerializer(${readContextName}${allowSkipArg});
                   }
                   ${readDynamic(keySerializer, (x) => `key = ${x}`, "false")}
                 }
@@ -677,7 +670,7 @@ export class MapSerializerGenerator extends BaseSerializerGenerator {
                 ${readKey((x) => `key = ${x}`, "false")}
               } else {
                 if (!${keySerializer}) {
-                  ${keySerializer} = ${anyHelper}.detectSerializer(${readContextName});
+                  ${keySerializer} = ${anyHelper}.detectSerializer(${readContextName}${allowSkipArg});
                 }
                 ${readDynamic(keySerializer, (x) => `key = ${x}`, "false")}
               }
@@ -693,7 +686,7 @@ export class MapSerializerGenerator extends BaseSerializerGenerator {
                   ${readValue((x) => `value = ${x}`, "true")}
                 } else {
                   if (!${valueSerializer}) {
-                    ${valueSerializer} = ${anyHelper}.detectSerializer(${readContextName});
+                    ${valueSerializer} = ${anyHelper}.detectSerializer(${readContextName}${allowSkipArg});
                   }
                   ${readDynamic(valueSerializer, (x) => `value = ${x}`, "true")}
                 }
@@ -709,7 +702,7 @@ export class MapSerializerGenerator extends BaseSerializerGenerator {
                   ${readValue((x) => `value = ${x}`, "false")}
                 } else {
                   if (!${valueSerializer}) {
-                    ${valueSerializer} = ${anyHelper}.detectSerializer(${readContextName});
+                    ${valueSerializer} = ${anyHelper}.detectSerializer(${readContextName}${allowSkipArg});
                   }
                   ${readDynamic(valueSerializer, (x) => `value = ${x}`, "false")}
                 }
@@ -720,7 +713,7 @@ export class MapSerializerGenerator extends BaseSerializerGenerator {
               ${readValue((x) => `value = ${x}`, "false")}
             } else {
               if (!${valueSerializer}) {
-                ${valueSerializer} = ${anyHelper}.detectSerializer(${readContextName});
+                ${valueSerializer} = ${anyHelper}.detectSerializer(${readContextName}${allowSkipArg});
               }
               ${readDynamic(valueSerializer, (x) => `value = ${x}`, "false")}
             }

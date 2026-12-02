@@ -212,7 +212,8 @@ public class UnionSerializerTest extends ForyTestBase {
     Fory writer =
         Fory.builder().withXlang(true).requireClassRegistration(true).withCompatible(true).build();
     UnionSerializer writerSerializer =
-        (UnionSerializer) writer.getTypeResolver().getSerializer(Union.class);
+        new UnionSerializer(writer.getTypeResolver(), DynamicDepthUnion.class);
+    writer.registerUnion(DynamicDepthUnion.class, 109, writerSerializer);
 
     Fory reader =
         Fory.builder()
@@ -222,7 +223,8 @@ public class UnionSerializerTest extends ForyTestBase {
             .withCompatible(true)
             .build();
     UnionSerializer readerSerializer =
-        (UnionSerializer) reader.getTypeResolver().getSerializer(Union.class);
+        new UnionSerializer(reader.getTypeResolver(), DynamicDepthUnion.class);
+    reader.registerUnion(DynamicDepthUnion.class, 109, readerSerializer);
 
     MemoryBuffer shallowBuffer = MemoryUtils.buffer(64);
     writeSerializer(writer, writerSerializer, shallowBuffer, recursiveDynamicUnion(2));
@@ -285,10 +287,10 @@ public class UnionSerializerTest extends ForyTestBase {
     return value;
   }
 
-  private static Union recursiveDynamicUnion(int levels) {
-    Union value = null;
+  private static DynamicDepthUnion recursiveDynamicUnion(int levels) {
+    DynamicDepthUnion value = null;
     for (int i = 0; i < levels; i++) {
-      value = new Union(0, value);
+      value = new DynamicDepthUnion(0, value);
     }
     return value;
   }
@@ -310,6 +312,12 @@ public class UnionSerializerTest extends ForyTestBase {
 
     public StructWithUnion(Union union) {
       this.union = union;
+    }
+  }
+
+  public static final class DynamicDepthUnion extends Union {
+    public DynamicDepthUnion(int caseId, Object value) {
+      super(caseId, value);
     }
   }
 

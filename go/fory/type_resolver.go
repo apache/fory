@@ -1873,20 +1873,23 @@ func (r *TypeResolver) resolveMetaBackRefSlow(
 		// Untargeted dynamic read or skip: never leak a target-bound TypeInfo for an UNBOUND
 		// or unregistered wire TypeDef into dynamic any!
 		if info.IdentityKind == IdentityUnbound ||
-			(info.TypeDef != nil && (info.TypeDef.identityKind == IdentityUnbound || info.TypeDef.type_ == nil)) {
-			if info.TypeDef != nil {
-				if forSkip {
-					return info.TypeDef.getSkipTypeInfo()
-				}
-				ti, buildErr := info.TypeDef.getOrBuildTypeInfo(r)
-				if buildErr != nil {
-					err.SetError(buildErr)
-					return nil
-				}
-				return ti
+			(info.TypeDef != nil && info.TypeDef.identityKind == IdentityUnbound) {
+			if forSkip && info.TypeDef != nil {
+				return info.TypeDef.getSkipTypeInfo()
 			}
 			err.SetError(DeserializationErrorf("cannot materialize UNBOUND metadata back-reference without target type"))
 			return nil
+		}
+		if info.TypeDef != nil && info.TypeDef.type_ == nil {
+			if forSkip {
+				return info.TypeDef.getSkipTypeInfo()
+			}
+			ti, buildErr := info.TypeDef.getOrBuildTypeInfo(r)
+			if buildErr != nil {
+				err.SetError(buildErr)
+				return nil
+			}
+			return ti
 		}
 		if info.Serializer == nil && !forSkip {
 			err.SetError(fmt.Errorf("TypeInfo has nil Serializer (type=%v, typeID=%d)", info.Type, info.TypeID))
@@ -1941,6 +1944,13 @@ func (r *TypeResolver) resolveCachedTypeDef(
 	err *Error,
 ) *TypeInfo {
 	if baseExpected == nil {
+		if td.identityKind == IdentityUnbound {
+			if forSkip {
+				return td.getSkipTypeInfo()
+			}
+			err.SetError(DeserializationErrorf("cannot materialize UNBOUND wire type without target type"))
+			return nil
+		}
 		if forSkip && td.type_ == nil {
 			return td.getSkipTypeInfo()
 		}
@@ -1951,7 +1961,7 @@ func (r *TypeResolver) resolveCachedTypeDef(
 		}
 		return ti
 	}
-	if td.type_ != nil && td.type_ != baseExpected {
+	if td.identityKind != IdentityUnbound && td.type_ != nil && td.type_ != baseExpected {
 		err.SetError(DeserializationErrorf(
 			"wire concrete type %v does not match declared type %v", td.type_, baseExpected))
 		return nil

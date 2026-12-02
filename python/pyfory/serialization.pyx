@@ -1060,24 +1060,30 @@ cdef class TypeInfo:
                     return info
         return None
 
-    cpdef cache_adapted_type_info(self, uint64_t hash_key, TypeInfo info):
+    cpdef cache_adapted_type_info(self, uint64_t hash_key, TypeInfo info, int32_t max_versions=0):
         cdef size_t i
         cdef size_t n
         if hash_key == 0:
             return
-        self._last_adapted_hash = hash_key
-        self._last_adapted_info = info
         if self._adapted_infos is None:
             self._adapted_infos = [info]
             self._adapted_hashes.push_back(hash_key)
+            self._last_adapted_hash = hash_key
+            self._last_adapted_info = info
             return
         n = self._adapted_hashes.size()
         for i in range(n):
             if self._adapted_hashes[i] == hash_key:
                 self._adapted_infos[i] = info
+                self._last_adapted_hash = hash_key
+                self._last_adapted_info = info
                 return
+        if max_versions > 0 and n >= <size_t>max_versions:
+            return
         self._adapted_hashes.push_back(hash_key)
         self._adapted_infos.append(info)
+        self._last_adapted_hash = hash_key
+        self._last_adapted_info = info
 
     def __repr__(self):
         return (

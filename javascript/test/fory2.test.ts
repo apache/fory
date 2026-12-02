@@ -409,16 +409,20 @@ describe("fory 2.0", () => {
     expect(cyclicOut.next).toBe(cyclicOut);
   });
 
-  test("compatible skip handles removed UNBOUND structs and containers", () => {
+  test("compatible skip handles removed UNBOUND structs and nested containers", () => {
     const RemovedLeaf = Type.struct({ a: Type.int32(), b: Type.string() });
     const RemovedNested = Type.struct({
       leaf: RemovedLeaf,
       items: Type.list(RemovedLeaf),
+      nestedItems: Type.list(Type.list(RemovedLeaf)),
       byKey: Type.map(Type.string(), RemovedLeaf),
+      byKeyList: Type.map(Type.string(), Type.list(RemovedLeaf)),
     });
     const WriterSchema = Type.struct({
       keep: Type.string(),
       dropped: RemovedNested,
+      droppedNestedList: Type.list(Type.list(RemovedLeaf)),
+      droppedMapList: Type.map(Type.string(), Type.list(RemovedLeaf)),
       after: Type.int32(),
     });
     const ReaderSchema = Type.struct({
@@ -429,14 +433,19 @@ describe("fory 2.0", () => {
     const writerFory = new Fory({ compatible: true, ref: true });
     const readerFory = new Fory({ compatible: true, ref: true });
     const sharedLeaf = { a: 7, b: "shared" };
+    const otherLeaf = { a: 8, b: "other" };
     const bytes = writerFory.serialize(
       {
         keep: "ok",
         dropped: {
           leaf: sharedLeaf,
-          items: [sharedLeaf, { a: 8, b: "other" }],
+          items: [sharedLeaf, otherLeaf],
+          nestedItems: [[sharedLeaf], [otherLeaf]],
           byKey: new Map([["k", sharedLeaf]]),
+          byKeyList: new Map([["g", [sharedLeaf, otherLeaf]]]),
         },
+        droppedNestedList: [[sharedLeaf, otherLeaf]],
+        droppedMapList: new Map([["m", [sharedLeaf]]]),
         after: 42,
       },
       WriterSchema,

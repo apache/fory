@@ -465,6 +465,20 @@ public class TypeDef implements Serializable {
     return NativeTypeDefDecoder.decodeTypeDef((ClassResolver) resolver, buffer, header);
   }
 
+  /**
+   * Read class definition from buffer without resolving the root class in native mode, so
+   * target-guided adaptation and compatible skip can handle unknown/unregistered BY_NAME schemas
+   * under strict class registration policies.
+   */
+  @Internal
+  public static TypeDef readTypeDefWithoutRootClass(
+      TypeResolver resolver, MemoryBuffer buffer, long header) {
+    if (resolver.isCrossLanguage()) {
+      return TypeDefDecoder.decodeTypeDef((XtypeResolver) resolver, buffer, header);
+    }
+    return NativeTypeDefDecoder.decodeTypeDef((ClassResolver) resolver, buffer, header, false);
+  }
+
   /** Decode a native class definition without resolving its root class. */
   @Internal
   public static TypeDef readTypeDefWithoutRootClass(ClassResolver resolver, byte[] encoded) {

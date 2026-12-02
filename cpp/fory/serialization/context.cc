@@ -665,6 +665,19 @@ ReadContext::read_type_meta_owner(const TypeInfo *expected_type_info) {
   return raw_ptr;
 }
 
+bool ReadContext::is_wire_type_info_cached(
+    const TypeInfo *wire_type_info) const {
+  if (FORY_PREDICT_TRUE(uncached_type_infos_.empty())) {
+    return true;
+  }
+  for (const auto &entry : uncached_type_infos_) {
+    if (&entry->type_info == wire_type_info) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const TypeInfo *
 ReadContext::adapt_struct_meta_slot(LocalTypeSlot &slot,
                                     const TypeInfo *wire_type_info,
@@ -716,7 +729,8 @@ ReadContext::adapt_struct_meta_slot(LocalTypeSlot &slot,
   adapted_info->type_meta = std::move(adapted_meta);
 
   const TypeInfo *adapted_ptr = adapted_info.get();
-  if (wire_is_cached) {
+  if (wire_is_cached &&
+      slot.adapted.size() < config_->max_schema_versions_per_type) {
     adapted_type_infos_.push_back(std::move(adapted_info));
     slot.adapted.emplace_back(meta_hash, adapted_ptr);
   } else {

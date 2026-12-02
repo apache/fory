@@ -60,6 +60,7 @@ type PreparedField = {
 
 type PreparedStruct = {
   fields: PreparedField[];
+  skipFields?: PreparedField[];
   graphBytes: number;
 };
 
@@ -261,7 +262,10 @@ export class UnknownStructSerializer implements Serializer {
       this.readContext.reference(result);
     }
     const skipUnbound = allowSkipUnbound || typeMeta.getIdentityKind() === TypeIdentityKind.UNBOUND;
-    for (const field of prepared.fields) {
+    const fields = skipUnbound
+      ? (prepared.skipFields ??= typeMeta.getFieldInfo().map((f) => this.prepareField(f, true)))
+      : prepared.fields;
+    for (const field of fields) {
       result[field.name] = this.readField(field, skipUnbound);
     }
     return result;
@@ -356,13 +360,16 @@ export class UnknownStructSerializer implements Serializer {
     throw new Error(`Unsupported unknown Struct field type ${field.type.typeId}`);
   }
 
-  private prepareField(field: InnerFieldInfo & { fieldName?: string }): PreparedField {
-    const prepared = this.prepareInner(field);
+  private prepareField(
+    field: InnerFieldInfo & { fieldName?: string },
+    allowSkipUnbound = false,
+  ): PreparedField {
+    const prepared = this.prepareInner(field, allowSkipUnbound);
     prepared.name = field.fieldName ?? "";
     return prepared;
   }
 
-  private prepareInner(type: InnerFieldInfo): PreparedField {
+  private prepareInner(type: InnerFieldInfo, allowSkipUnbound = false): PreparedField {
     const field = {
       name: "",
       type,
@@ -373,6 +380,7 @@ export class UnknownStructSerializer implements Serializer {
     if (type.typeId === TypeId.LIST || type.typeId === TypeId.SET) {
       const inner = this.prepareInner(
         type.typeId === TypeId.LIST ? type.options!.inner! : type.options!.key!,
+        allowSkipUnbound,
       );
       field.elementDynamic = inner.dynamic;
       field.leaf = inner.leaf;
@@ -380,13 +388,14 @@ export class UnknownStructSerializer implements Serializer {
         this.writeContext,
         this.readContext,
         inner.dynamic ? null : inner.serializer,
+        allowSkipUnbound,
       );
       field.serializer = new FieldBodySerializer(this, field);
       return field;
     }
     if (type.typeId === TypeId.MAP) {
-      const key = this.prepareInner(type.options!.key!);
-      const value = this.prepareInner(type.options!.value!);
+      const key = this.prepareInner(type.options!.key!, allowSkipUnbound);
+      const value = this.prepareInner(type.options!.value!, allowSkipUnbound);
       field.leaf = key.leaf && value.leaf;
       field.keyDynamic = key.dynamic;
       field.valueDynamic = value.dynamic;
@@ -395,6 +404,7 @@ export class UnknownStructSerializer implements Serializer {
         this.readContext,
         key.dynamic ? null : key.serializer,
         value.dynamic ? null : value.serializer,
+        allowSkipUnbound,
       );
       field.serializer = new FieldBodySerializer(this, field);
       return field;
@@ -455,76 +465,6 @@ export class UnknownStructSerializer implements Serializer {
         return this.readDynamicRef(allowSkipUnbound);
       }
       return this.readDynamicNoRef(allowSkipUnbound);
-    }
-    if (allowSkipUnbound && field.collection !== undefined) {
-      const skipCol = new CollectionAnySerializer(
-        this.writeContext,
-        this.readContext,
-        field.elementDynamic ? null : field.collection.getDeclaredSerializer(),
-        true,
-      );
-      if (field.type.trackingRef || field.type.nullable) {
-        const flag = this.readContext.reader.readInt8();
-        if (flag === RefFlags.NullFlag) return null;
-        if (flag === RefFlags.RefFlag) {
-          return this.readContext.getReadRef(this.readContext.reader.readVarUInt32());
-        }
-        const fromRef = flag === RefFlags.RefValueFlag;
-        this.readContext.incReadDepth();
-        const value =
-          field.type.typeId === TypeId.SET
-            ? skipCol.read(
-                (r, _i, v) => r.add(v),
-                () => new Set(),
-                fromRef,
-              )
-            : skipCol.read(
-                (r, i, v) => (r[i] = v),
-                (l) => new Array(l),
-                fromRef,
-              );
-        this.readContext.decReadDepth();
-        return value;
-      }
-      this.readContext.incReadDepth();
-      const value =
-        field.type.typeId === TypeId.SET
-          ? skipCol.read(
-              (r, _i, v) => r.add(v),
-              () => new Set(),
-              false,
-            )
-          : skipCol.read(
-              (r, i, v) => (r[i] = v),
-              (l) => new Array(l),
-              false,
-            );
-      this.readContext.decReadDepth();
-      return value;
-    }
-    if (allowSkipUnbound && field.map !== undefined) {
-      const skipMap = new MapAnySerializer(
-        this.writeContext,
-        this.readContext,
-        field.keyDynamic ? null : field.map.getKeySerializer(),
-        field.valueDynamic ? null : field.map.getValueSerializer(),
-        true,
-      );
-      if (field.type.trackingRef || field.type.nullable) {
-        const flag = this.readContext.reader.readInt8();
-        if (flag === RefFlags.NullFlag) return null;
-        if (flag === RefFlags.RefFlag) {
-          return this.readContext.getReadRef(this.readContext.reader.readVarUInt32());
-        }
-        this.readContext.incReadDepth();
-        const value = skipMap.read(flag === RefFlags.RefValueFlag);
-        this.readContext.decReadDepth();
-        return value;
-      }
-      this.readContext.incReadDepth();
-      const value = skipMap.read(false);
-      this.readContext.decReadDepth();
-      return value;
     }
     if (field.type.trackingRef || field.type.nullable) {
       return this.readFramed(field.serializer, false);

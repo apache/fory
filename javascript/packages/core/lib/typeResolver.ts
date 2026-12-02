@@ -35,6 +35,7 @@ import { BFloat16Array } from "./types/bfloat16";
 import { BoolArray } from "./types/boolArray";
 import { isFloat16Array } from "./types/float16";
 import { getUnknownTypeMeta, UnknownStructSerializer } from "./unknownStruct";
+import { markCompatibleSkipRead } from "./compatible/field";
 
 const uninitSerialize = {
   _initialized: false,
@@ -142,6 +143,10 @@ export default class TypeResolver {
     this.unknownStructSerializer = new UnknownStructSerializer(this, writeContext, readContext);
   }
 
+  private skipListSerializer?: Serializer;
+  private skipSetSerializer?: Serializer;
+  private skipMapSerializer?: Serializer;
+
   getUnknownStructSerializer(
     typeMeta?: import("./meta/TypeMeta").TypeMeta,
     wireTypeId?: number,
@@ -150,6 +155,25 @@ export default class TypeResolver {
     return typeMeta === undefined
       ? this.unknownStructSerializer
       : this.unknownStructSerializer.createReadSerializer(typeMeta, wireTypeId, allowSkipUnbound);
+  }
+
+  getSkipContainerSerializer(typeId: number): Serializer | undefined {
+    switch (typeId) {
+      case TypeId.LIST:
+        return (this.skipListSerializer ??= this.generateReadSerializer(
+          markCompatibleSkipRead(Type.list(Type.any())),
+        ));
+      case TypeId.SET:
+        return (this.skipSetSerializer ??= this.generateReadSerializer(
+          markCompatibleSkipRead(Type.set(Type.any())),
+        ));
+      case TypeId.MAP:
+        return (this.skipMapSerializer ??= this.generateReadSerializer(
+          markCompatibleSkipRead(Type.map(Type.any(), Type.any())),
+        ));
+      default:
+        return undefined;
+    }
   }
 
   isCompatible() {

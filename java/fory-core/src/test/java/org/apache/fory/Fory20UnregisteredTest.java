@@ -53,6 +53,8 @@ import org.apache.fory.exception.InsecureException;
 import org.apache.fory.memory.MemoryBuffer;
 import org.apache.fory.reflect.TypeRef;
 import org.apache.fory.serializer.UnknownClass.UnknownStruct;
+import org.apache.fory.type.Types;
+import org.apache.fory.type.union.Union;
 import org.apache.fory.type.union.Union2;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -644,5 +646,76 @@ public class Fory20UnregisteredTest extends ForyTestBase {
     assertEquals(poolFory.deserialize(bytes, new TypeRef<List<Item>>() {}), list);
     assertNotNull(
         poolFory.deserialize(MemoryBuffer.fromByteArray(bytes), new TypeRef<List<Item>>() {}));
+  }
+
+  public static final class CustomUnregUnion extends Union {
+    public CustomUnregUnion(int index, Object value) {
+      super(index, value);
+    }
+
+    public CustomUnregUnion(int index, Object value, int valueTypeId) {
+      super(index, value, valueTypeId);
+    }
+  }
+
+  @Data
+  @NoArgsConstructor
+  @AllArgsConstructor
+  public static class NativeSkipByNameSender {
+    public int keep;
+    public Point2D removed;
+  }
+
+  @Data
+  @NoArgsConstructor
+  @AllArgsConstructor
+  public static class NativeSkipByNameReceiver {
+    public int keep;
+  }
+
+  @Test
+  public void testUnregisteredCustomUnionSubclassXlang() {
+    for (boolean compatible : new boolean[] {false, true}) {
+      Fory fory =
+          Fory.builder()
+              .withXlang(true)
+              .withCompatible(compatible)
+              .requireClassRegistration(true)
+              .build();
+      CustomUnregUnion input = new CustomUnregUnion(0, "hello", Types.STRING);
+      byte[] bytes = fory.serialize(input);
+      assertEquals(bytes[2], (byte) Types.UNION);
+      CustomUnregUnion out = fory.deserialize(bytes, CustomUnregUnion.class);
+      assertEquals(out.getIndex(), 0);
+      assertEquals(out.getValue(), "hello");
+      // Dynamic untyped read MUST reject unbound wire Types.UNION (35).
+      assertThrows(RuntimeException.class, () -> fory.deserialize(bytes));
+    }
+  }
+
+  @Test
+  public void testNativeByNameStrictSkipAndAsymmetricTarget() {
+    Fory writer =
+        Fory.builder().withXlang(false).withCompatible(true).requireClassRegistration(true).build();
+    writer.register(Point2D.class, "remote", "Point2D");
+    writer.register(NativeSkipByNameSender.class, "remote", "Envelope");
+
+    Fory reader =
+        Fory.builder()
+            .withXlang(false)
+            .withCompatible(true)
+            .requireClassRegistration(true)
+            .withDeserializeUnknownClass(false)
+            .build();
+    // Asymmetric native BY_NAME -> concrete target under strict registration & no unknown classes.
+    byte[] pointBytes = writer.serialize(new Point2D(3.5, 4.5));
+    Vector2D adapted = reader.deserialize(pointBytes, Vector2D.class);
+    assertEquals(adapted, new Vector2D(3.5, 4.5));
+
+    // Compatible skip of unregistered BY_NAME removed field under strict registration.
+    byte[] envelopeBytes = writer.serialize(new NativeSkipByNameSender(99, new Point2D(1.0, 2.0)));
+    NativeSkipByNameReceiver skipped =
+        reader.deserialize(envelopeBytes, NativeSkipByNameReceiver.class);
+    assertEquals(skipped.keep, 99);
   }
 }

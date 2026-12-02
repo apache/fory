@@ -726,6 +726,7 @@ private:
   const TypeInfo *adapt_struct_meta_slot(LocalTypeSlot &slot,
                                          const TypeInfo *wire_type_info,
                                          bool wire_is_cached, Error &error);
+  bool is_wire_type_info_cached(const TypeInfo *wire_type_info) const;
   void read_non_compatible_struct_type_info_slot(const LocalTypeSlot &slot,
                                                  Error &error);
   void read_user_type_info_slot(const LocalTypeSlot &slot, TypeId unbound_tid,

@@ -2847,6 +2847,12 @@ public sealed partial class ForyModelGenerator
             case "global::Apache.Fory.TypeId.Enum":
                 typeId = 25;
                 return true;
+            case "global::Apache.Fory.TypeId.Struct":
+                typeId = 28;
+                return true;
+            case "global::Apache.Fory.TypeId.CompatibleStruct":
+                typeId = 31;
+                return true;
             case "global::Apache.Fory.TypeId.Union":
                 typeId = 35;
                 return true;

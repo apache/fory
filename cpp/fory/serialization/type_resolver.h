@@ -2760,7 +2760,9 @@ ReadContext::adapt_struct_meta_for(const TypeInfo *wire_type_info,
     error = std::move(slot_res).error();
     return nullptr;
   }
-  return adapt_struct_meta_slot(*slot_res.value(), wire_type_info, true, error);
+  return adapt_struct_meta_slot(*slot_res.value(), wire_type_info,
+                                is_wire_type_info_cached(wire_type_info),
+                                error);
 }
 
 template <typename T>

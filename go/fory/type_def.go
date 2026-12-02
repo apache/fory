@@ -335,7 +335,7 @@ func (td *TypeDef) buildTypeInfoForTarget(resolver *TypeResolver, targetType ref
 	for targetType.Kind() == reflect.Ptr {
 		targetType = targetType.Elem()
 	}
-	if td.type_ != nil && td.type_ != targetType {
+	if td.identityKind != IdentityUnbound && td.type_ != nil && td.type_ != targetType {
 		return nil, DeserializationErrorf(
 			"wire concrete type %v does not match declared type %v", td.type_, targetType)
 	}
@@ -569,7 +569,9 @@ func buildTypeDef(fory *Fory, value reflect.Value) (*TypeDef, error) {
 		}
 	}
 	typeDef := NewTypeDef(typeId, infoPtr.IdentityKind, infoPtr.UserTypeID, infoPtr.PkgPathBytes, infoPtr.NameBytes, false, fieldDefs)
-	typeDef.type_ = value.Type()
+	if infoPtr.IdentityKind != IdentityUnbound {
+		typeDef.type_ = value.Type()
+	}
 
 	// encoding the typeDef, and save the encoded bytes
 	encoded, err := encodingTypeDef(fory.typeResolver, typeDef)
@@ -582,9 +584,12 @@ func buildTypeDef(fory *Fory, value reflect.Value) (*TypeDef, error) {
 		typeDef.headerHash = h
 		infoPtr.localHeaderHash = h
 	}
-	// Keep locally built metadata linked to the type owner so warmed writes
-	// and exact-local reads reuse the canonical TypeDef and serializer.
-	typeDef.cachedTypeInfo = infoPtr
+	// Keep registered locally built metadata linked to its concrete owner; UNBOUND wire TypeDefs
+	// must stay target-independent so dynamic any reads cannot materialize them and distinct
+	// structurally identical targets (e.g. Point2D/Vector2D) can share meta back-references.
+	if infoPtr.IdentityKind != IdentityUnbound {
+		typeDef.cachedTypeInfo = infoPtr
+	}
 	infoPtr.TypeDef = typeDef
 	if DebugOutputEnabled {
 		fmt.Printf("[Go TypeDef BUILT] %s\n", typeDef.String())

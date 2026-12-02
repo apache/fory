@@ -991,6 +991,24 @@ public class XtypeResolver extends TypeResolver {
           return info;
         }
       }
+      if (Union.class.isAssignableFrom(cls)) {
+        DisallowedList.checkNotInDisallowedList(cls.getName());
+        if (!checkType(cls.getName())) {
+          throw new InsecureException(
+              String.format("Class %s is forbidden for serialization.", cls.getName()));
+        }
+        TypeInfo info =
+            new TypeInfo(
+                cls,
+                null,
+                null,
+                new UnionSerializer(this, (Class<? extends Union>) cls),
+                Types.UNION,
+                INVALID_USER_TYPE_ID,
+                Types.IDENTITY_UNBOUND);
+        classInfoMap.put(cls, info);
+        return info;
+      }
       if (isEligibleUnboundXlangStruct(cls)) {
         final Class<?> structCls = cls;
         DisallowedList.checkNotInDisallowedList(structCls.getName());
@@ -1050,6 +1068,7 @@ public class XtypeResolver extends TypeResolver {
         || cls == Object.class
         || cls == Class.class
         || UnknownClass.class.isAssignableFrom(cls)
+        || Union.class.isAssignableFrom(cls)
         || Throwable.class.isAssignableFrom(cls)
         || Functions.isLambda(cls)
         || ReflectionUtils.isJdkProxy(cls)) {

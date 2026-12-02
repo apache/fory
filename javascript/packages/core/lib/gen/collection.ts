@@ -165,10 +165,6 @@ export class CollectionAnySerializer {
     private allowSkipUnbound = false,
   ) {}
 
-  getDeclaredSerializer(): Serializer | null {
-    return this.declaredSerializer;
-  }
-
   private readSerializerWithDepth(serializer: Serializer, fromRef: boolean) {
     this.readContext.incReadDepth();
     const result = serializer.read(fromRef);

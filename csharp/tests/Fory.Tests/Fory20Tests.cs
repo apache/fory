@@ -165,6 +165,20 @@ public abstract partial class UnregShapeUnion
     }
 }
 
+[ForyStruct(Evolving = false)]
+public sealed class UnregFixedChild
+{
+    public int Value { get; set; }
+}
+
+[ForyStruct]
+public sealed class UnregNestedStructMetaHolder
+{
+    public UnregPoint2D Evolving { get; set; } = new();
+    public UnregFixedChild Fixed { get; set; } = new();
+    public List<UnregPoint2D> EvolvingList { get; set; } = [];
+}
+
 public sealed class Fory20Tests
 {
     private static UnregMediaContent SampleMediaContent()
@@ -506,5 +520,35 @@ public sealed class Fory20Tests
         ForyRuntime afterFailedDeserialize = ForyRuntime.Builder().Compatible(true).Build();
         Assert.ThrowsAny<Exception>(() => afterFailedDeserialize.Deserialize<int>([0x01]));
         Assert.Throws<InvalidOperationException>(() => afterFailedDeserialize.Register<UnregPoint2D>(202));
+    }
+
+    [Fact]
+    public void NestedEvolvingStructTypeMetaPreservesCompatibleStructId()
+    {
+        ForyRuntime fory = ForyRuntime.Builder().Compatible(true).Build();
+        byte[] bytes = fory.Serialize(new UnregNestedStructMetaHolder());
+        ByteReader reader = new(bytes);
+        Assert.Equal((byte)0x41, reader.ReadUInt8());
+        Assert.Equal((sbyte)-1, reader.ReadInt8());
+        Assert.Equal((byte)TypeId.CompatibleStruct, reader.ReadUInt8());
+        Assert.Equal(0u, reader.ReadVarUInt32());
+        TypeMeta decoded = TypeMeta.Decode(reader);
+
+        Dictionary<string, TypeMetaFieldType> byName = decoded.Fields.ToDictionary(
+            f => f.FieldName,
+            f => f.FieldType);
+        Assert.Equal((uint)TypeId.CompatibleStruct, byName["evolving"].TypeId);
+        Assert.Equal((uint)TypeId.Struct, byName["fixed"].TypeId);
+        Assert.Equal((uint)TypeId.List, byName["evolving_list"].TypeId);
+        Assert.Equal((uint)TypeId.CompatibleStruct, byName["evolving_list"].Generics[0].TypeId);
+    }
+
+    [Fact]
+    public void DynamicAnyRejectsUnboundUnion()
+    {
+        ForyRuntime fory = ForyRuntime.Builder().Compatible(true).Build();
+        // Header 0x41, NOT_NULL (-1), TypeId.Union (35), case_id 0, NULL (-3)
+        byte[] unboundUnionBytes = [0x41, 0xFF, (byte)TypeId.Union, 0x00, 0xFD];
+        Assert.Throws<InvalidDataException>(() => fory.Deserialize<object?>(unboundUnionBytes));
     }
 }

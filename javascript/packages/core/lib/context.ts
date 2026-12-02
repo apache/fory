@@ -54,6 +54,7 @@ type TypeResolverLike = {
     wireTypeId?: number,
     allowSkipUnbound?: boolean,
   ): Serializer;
+  getSkipContainerSerializer(typeId: number): Serializer | undefined;
 };
 
 const adaptedSerializersSymbol = Symbol("adaptedSerializers");

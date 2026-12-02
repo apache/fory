@@ -1665,6 +1665,22 @@ public sealed partial class ForyModelGenerator
                 ImmutableArray<TypeMetaFieldTypeModel>.Empty);
         }
 
+        if (classification.TypeId == 28 &&
+            unwrapped is INamedTypeSymbol structSymbol &&
+            !structSymbol.IsAbstract &&
+            structSymbol.TypeKind is TypeKind.Class or TypeKind.Struct)
+        {
+            AttributeData? fieldAttr = GetForyAttribute(structSymbol, out _);
+            bool fieldEvolving = fieldAttr is null || GetEvolving(fieldAttr);
+            return new TypeMetaFieldTypeModel(
+                fieldEvolving
+                    ? "(uint)global::Apache.Fory.TypeId.CompatibleStruct"
+                    : "(uint)global::Apache.Fory.TypeId.Struct",
+                nullable,
+                true,
+                ImmutableArray<TypeMetaFieldTypeModel>.Empty);
+        }
+
         return new TypeMetaFieldTypeModel(
             $"(uint){classification.TypeId}",
             nullable,

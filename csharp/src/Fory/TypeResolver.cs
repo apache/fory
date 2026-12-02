@@ -2039,7 +2039,6 @@ public sealed class TypeResolver
             TypeId.List => GetTypeInfo<List<object?>>().WithWireTypeInfo(wireTypeId),
             TypeId.Set => GetTypeInfo<HashSet<object?>>().WithWireTypeInfo(wireTypeId),
             TypeId.Map => GetTypeInfo<NullableKeyDictionary<object, object?>>().WithWireTypeInfo(wireTypeId),
-            TypeId.Union => GetTypeInfo<Union>().WithWireTypeInfo(wireTypeId),
             TypeId.None => GetTypeInfo<object?>().WithWireTypeInfo(wireTypeId),
             _ => throw new InvalidDataException($"unsupported dynamic type id {wireTypeId}"),
         };

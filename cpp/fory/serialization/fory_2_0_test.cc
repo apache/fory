@@ -681,6 +681,61 @@ TEST(Fory20Test, UnboundSchemaQuotaSaturationStillDecodes) {
   EXPECT_EQ(d1.value(), (Point2D{1, 2}));
   EXPECT_EQ(d2.value(), (Point2D{3, 4}));
   EXPECT_EQ(d3.value(), (Point2D{6, 7}));
+
+  // Also verify L2 slot.adapted stays bounded by max_schema_versions_per_type
+  // both when adapting overflow wire schemas and when adapting multiple
+  // distinct named wire schemas to the same unregistered target.
+  auto named_writer = Fory::builder().xlang(true).compatible(true).build();
+  ASSERT_TRUE(named_writer.register_struct<Point3D>("ns", "WireA").ok());
+  ASSERT_TRUE(named_writer.register_struct<EvolvedSender>("ns", "WireB").ok());
+  auto n1 = named_writer.serialize(std::vector<Point3D>{Point3D{10, 20, 30}});
+  auto n2 = named_writer.serialize(
+      std::vector<EvolvedSender>{EvolvedSender{40, 50, "x", Point3D{1, 2, 3}}});
+  ASSERT_TRUE(n1.ok());
+  ASSERT_TRUE(n2.ok());
+
+  auto v1 = reader.deserialize<std::vector<Point2D>>(n1.value().data(),
+                                                     n1.value().size());
+  ASSERT_TRUE(v1.ok()) << v1.error().to_string();
+  ASSERT_EQ(v1.value().size(), 1u);
+  EXPECT_EQ(v1.value()[0], (Point2D{10, 20}));
+
+  auto v2 = reader.deserialize<std::vector<Point2D>>(n2.value().data(),
+                                                     n2.value().size());
+  ASSERT_TRUE(v2.ok()) << v2.error().to_string();
+  ASSERT_EQ(v2.value().size(), 1u);
+  EXPECT_EQ(v2.value()[0], (Point2D{40, 50}));
+
+  // Directly inspect LocalTypeSlot::adapted on a ReadContext with quota 1.
+  Config cfg;
+  cfg.xlang = true;
+  cfg.compatible = true;
+  cfg.max_schema_versions_per_type = 1;
+  ReadContext ctx(cfg, std::make_unique<TypeResolver>());
+  auto ti_a = named_writer.type_resolver().get_type_info<Point3D>();
+  auto ti_b = named_writer.type_resolver().get_type_info<EvolvedSender>();
+  ASSERT_TRUE(ti_a.ok());
+  ASSERT_TRUE(ti_b.ok());
+  for (const auto *ti : {ti_a.value(), ti_b.value()}) {
+    Buffer buf;
+    buf.write_var_uint32(0); // inline TypeDef marker (LSB=0)
+    buf.write_bytes(ti->type_def.data(),
+                    static_cast<uint32_t>(ti->type_def.size()));
+    buf.reader_index(0);
+    ctx.attach(buf);
+    auto wire_res = ctx.read_type_meta();
+    ASSERT_TRUE(wire_res.ok()) << wire_res.error().to_string();
+    Error err;
+    const TypeInfo *adapted =
+        ctx.adapt_struct_meta_for<Point2D>(wire_res.value(), err);
+    ASSERT_TRUE(err.ok()) << err.to_string();
+    ASSERT_NE(adapted, nullptr);
+    ctx.detach();
+    ctx.reset();
+  }
+  auto slot_res = ctx.type_resolver().get_or_init_local_slot<Point2D>();
+  ASSERT_TRUE(slot_res.ok());
+  EXPECT_EQ(slot_res.value()->adapted.size(), 1u);
 }
 
 } // namespace

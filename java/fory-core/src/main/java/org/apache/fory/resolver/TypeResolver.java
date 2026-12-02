@@ -738,14 +738,9 @@ public abstract class TypeResolver {
       case Types.ENUM:
       case Types.STRUCT:
       case Types.EXT:
+      case Types.UNION:
         throwUnboundDynamicTypeError(typeId);
         return null;
-      case Types.UNION:
-        typeInfo = getInternalTypeInfoByTypeId(Types.UNION);
-        if (typeInfo == null) {
-          throwUnboundDynamicTypeError(typeId);
-        }
-        break;
       case Types.TYPED_ENUM:
       case Types.TYPED_STRUCT:
       case Types.TYPED_EXT:
@@ -882,14 +877,9 @@ public abstract class TypeResolver {
       case Types.ENUM:
       case Types.STRUCT:
       case Types.EXT:
+      case Types.UNION:
         throwUnboundDynamicTypeError(typeId);
         return null;
-      case Types.UNION:
-        typeInfo = getInternalTypeInfoByTypeId(Types.UNION);
-        if (typeInfo == null) {
-          throwUnboundDynamicTypeError(typeId);
-        }
-        break;
       case Types.TYPED_ENUM:
       case Types.TYPED_STRUCT:
       case Types.TYPED_EXT:
@@ -940,14 +930,9 @@ public abstract class TypeResolver {
       case Types.ENUM:
       case Types.STRUCT:
       case Types.EXT:
+      case Types.UNION:
         throwUnboundDynamicTypeError(typeId);
         return null;
-      case Types.UNION:
-        typeInfo = getInternalTypeInfoByTypeId(Types.UNION);
-        if (typeInfo == null) {
-          throwUnboundDynamicTypeError(typeId);
-        }
-        break;
       case Types.TYPED_ENUM:
       case Types.TYPED_STRUCT:
       case Types.TYPED_EXT:
@@ -1439,7 +1424,7 @@ public abstract class TypeResolver {
           ? ensureUnknownStructSerializer(typeInfo)
           : ensureSerializer(typeInfo);
     }
-    TypeDef remoteTypeDef = TypeDef.readTypeDef(this, buffer, header);
+    TypeDef remoteTypeDef = TypeDef.readTypeDefWithoutRootClass(this, buffer, header);
     if (remoteTypeDef.isUnbound()) {
       typeInfo =
           buildCheckedUnboundWireTypeInfo(
@@ -1447,7 +1432,8 @@ public abstract class TypeResolver {
       addMetaReadTypeInfo(metaReadContext, typeInfo);
       return ensureUnknownStructSerializer(typeInfo);
     }
-    if (remoteTypeDef.getClassSpec().type == UnknownStruct.class) {
+    if (remoteTypeDef.getClassSpec().type == UnknownStruct.class
+        || loadClassIfKnown(remoteTypeDef.getClassSpec()) == null) {
       // Unregistered BY_ID/BY_NAME struct being skipped in a removed field: skip safely even if
       // deserializeUnknownClass is false.
       typeInfo = buildCheckedSkipUnknownTypeInfo(remoteTypeDef);
@@ -1549,7 +1535,7 @@ public abstract class TypeResolver {
       return adaptWireTypeInfoToTarget(wireTypeInfo, expectedTypeInfo, headerHash, true);
     }
     // Cold miss: parse, validate flags/limits/52-bit hash, and check policy.
-    TypeDef remoteTypeDef = TypeDef.readTypeDef(this, buffer, header);
+    TypeDef remoteTypeDef = TypeDef.readTypeDefWithoutRootClass(this, buffer, header);
     boolean cacheable;
     if (remoteTypeDef.isUnbound()) {
       wireTypeInfo = buildCheckedUnboundWireTypeInfo(remoteTypeDef, targetClass);

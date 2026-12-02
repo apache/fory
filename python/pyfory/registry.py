@@ -341,21 +341,27 @@ else:
                         return info
             return None
 
-        def cache_adapted_type_info(self, hash_key: int, info):
+        def cache_adapted_type_info(self, hash_key: int, info, max_versions: int = 0):
             if hash_key == 0:
                 return
-            self._last_adapted_hash = hash_key
-            self._last_adapted_info = info
             if self._adapted_hashes is None:
                 self._adapted_hashes = [hash_key]
                 self._adapted_infos = [info]
+                self._last_adapted_hash = hash_key
+                self._last_adapted_info = info
                 return
             for i, h in enumerate(self._adapted_hashes):
                 if h == hash_key:
                     self._adapted_infos[i] = info
+                    self._last_adapted_hash = hash_key
+                    self._last_adapted_info = info
                     return
+            if max_versions > 0 and len(self._adapted_hashes) >= max_versions:
+                return
             self._adapted_hashes.append(hash_key)
             self._adapted_infos.append(info)
+            self._last_adapted_hash = hash_key
+            self._last_adapted_info = info
 
         def __repr__(self):
             return f"TypeInfo(cls={self.cls}, type_id={self.type_id}, user_type_id={self.user_type_id}, serializer={self.serializer})"
@@ -2007,14 +2013,14 @@ class TypeResolver:
                 raise TypeUnregisteredError(f"Cannot skip non-evolving TypeDef kind {type_def.type_id}")
             adapted = self._build_type_info_from_typedef(type_def, target_cls=UnknownStruct, is_registered=False, target_key=UnknownStruct)
             if cache_in_l2:
-                expected_typeinfo.cache_adapted_type_info(type_def.header_hash, adapted)
+                expected_typeinfo.cache_adapted_type_info(type_def.header_hash, adapted, MAX_ANONYMOUS_SCHEMA_VERSIONS)
             return adapted
         if not is_field_bearing_typedef_kind(type_def.type_id):
             if self._matches_expected_non_evolving_kind(type_def.type_id, expected_typeinfo):
                 if expected_typeinfo.serializer is None:
                     self._set_type_info(expected_typeinfo)
                 if cache_in_l2:
-                    expected_typeinfo.cache_adapted_type_info(type_def.header_hash, expected_typeinfo)
+                    expected_typeinfo.cache_adapted_type_info(type_def.header_hash, expected_typeinfo, self.config.max_schema_versions_per_type)
                 return expected_typeinfo
             raise TypeError(f"TypeDef kind {type_def.type_id} is incompatible with declared target {expected_typeinfo.cls}")
         if not is_struct_type(expected_typeinfo.type_id):
@@ -2047,7 +2053,7 @@ class TypeResolver:
             type_hints_override=expected_typeinfo._type_hints_override,
         )
         if cache_in_l2:
-            expected_typeinfo.cache_adapted_type_info(type_def.header_hash, adapted)
+            expected_typeinfo.cache_adapted_type_info(type_def.header_hash, adapted, self.config.max_schema_versions_per_type)
         return adapted
 
     def _resolve_unbound_typedef_for_target(self, type_def, expected_typeinfo):
@@ -2083,7 +2089,7 @@ class TypeResolver:
             return self._adapt_typedef_to_target(type_info.type_def, expected_typeinfo, cache_in_l2=True)
         if self._is_compatible_target_cls(type_info.cls, expected_typeinfo.cls):
             if type_info is not expected_typeinfo and type_info.local_header_hash != 0:
-                expected_typeinfo.cache_adapted_type_info(type_info.local_header_hash, type_info)
+                expected_typeinfo.cache_adapted_type_info(type_info.local_header_hash, type_info, self.config.max_schema_versions_per_type)
             return type_info
         if not expected_typeinfo.is_registered and type_info.type_def is not None and is_field_bearing_typedef_kind(type_info.type_def.type_id):
             return self._adapt_typedef_to_target(type_info.type_def, expected_typeinfo, cache_in_l2=True)
@@ -2181,7 +2187,7 @@ class TypeResolver:
                     and not self._is_skip_target(expected_typeinfo)
                     and local_type_info._target_key is not expected_typeinfo._target_key
                 ):
-                    expected_typeinfo.cache_adapted_type_info(hash_key, local_type_info)
+                    expected_typeinfo.cache_adapted_type_info(hash_key, local_type_info, self.config.max_schema_versions_per_type)
                 return local_type_info
             type_key = self._remote_type_def_cache_key(type_def)
             self._bind_local_type_def(type_def, local_type_info)
@@ -2190,7 +2196,7 @@ class TypeResolver:
                 self._meta_shared_type_info[hash_key] = type_info
                 self._record_remote_type_def(type_key)
                 if expected_typeinfo is not None and not self._is_skip_target(expected_typeinfo) and type_info is not expected_typeinfo:
-                    expected_typeinfo.cache_adapted_type_info(hash_key, type_info)
+                    expected_typeinfo.cache_adapted_type_info(hash_key, type_info, self.config.max_schema_versions_per_type)
             return type_info
 
         # Wire BY_ID / BY_NAME is NOT registered locally.

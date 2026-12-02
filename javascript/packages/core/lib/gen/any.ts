@@ -95,6 +95,13 @@ export class AnyHelper {
           }
         }
         break;
+      case TypeId.LIST:
+      case TypeId.SET:
+      case TypeId.MAP:
+        serializer = allowSkipUnbound
+          ? typeResolver.getSkipContainerSerializer(typeId)
+          : typeResolver.getSerializerById(typeId, userTypeId);
+        break;
       default:
         serializer = typeResolver.getSerializerById(typeId, userTypeId);
         break;

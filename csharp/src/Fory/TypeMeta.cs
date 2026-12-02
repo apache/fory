@@ -160,8 +160,8 @@ public sealed class TypeMetaFieldType : IEquatable<TypeMetaFieldType>
             (uint)global::Apache.Fory.TypeId.NamedEnum => (uint)global::Apache.Fory.TypeId.Enum,
             (uint)global::Apache.Fory.TypeId.Struct or
             (uint)global::Apache.Fory.TypeId.TypedStruct or
-            (uint)global::Apache.Fory.TypeId.NamedStruct or
-            (uint)global::Apache.Fory.TypeId.CompatibleStruct => (uint)global::Apache.Fory.TypeId.Struct,
+            (uint)global::Apache.Fory.TypeId.NamedStruct => (uint)global::Apache.Fory.TypeId.Struct,
+            (uint)global::Apache.Fory.TypeId.CompatibleStruct => (uint)global::Apache.Fory.TypeId.CompatibleStruct,
             (uint)global::Apache.Fory.TypeId.Ext or
             (uint)global::Apache.Fory.TypeId.TypedExt or
             (uint)global::Apache.Fory.TypeId.NamedExt => (uint)global::Apache.Fory.TypeId.Ext,

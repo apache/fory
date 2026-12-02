@@ -474,11 +474,33 @@ def test_compatible_skip_removed_unregistered_fields_and_quota():
     assert reader.deserialize(data, LocalWithoutRemoved) == LocalWithoutRemoved(kept=77)
 
     # Quota saturation for UNBOUND evolution still decodes without unbounded cache growth.
+    point_ti = reader.type_resolver.resolve_target_type_info(Point2D)
+    unbound_hashes = []
     for i in range(4):
         remote_cls = make_dataclass(f"EvolvingPoint{i}", [("x", pyfory.Float64), ("y", pyfory.Float64), (f"extra_{i}", pyfory.Int32)])
         inst = remote_cls(1.0, 2.0, i)
         payload = writer.serialize(inst)
         assert reader.deserialize(payload, Point2D) == Point2D(1.0, 2.0)
+        unbound_hashes.append(writer.type_resolver.get_type_info(remote_cls).local_header_hash)
+    assert point_ti.get_adapted_type_info(unbound_hashes[0]) is not None
+    for h in unbound_hashes[1:]:
+        assert point_ti.get_adapted_type_info(h) is None
+
+    # Multiple distinct registered BY_NAME schemas adapted to the same unregistered
+    # target must also stay capped by max_schema_versions_per_type on target L2.
+    named_reader = Fory(xlang=True, compatible=True, strict=True, max_schema_versions_per_type=1)
+    named_point_ti = named_reader.type_resolver.resolve_target_type_info(Point2D)
+    named_hashes = []
+    for i in range(4):
+        named_writer = Fory(xlang=True, compatible=True, strict=True)
+        remote_cls = make_dataclass(f"NamedRemotePoint{i}", [("x", pyfory.Float64), ("y", pyfory.Float64), (f"extra_{i}", pyfory.Int32)])
+        named_writer.register_type(remote_cls, name=f"ns.RemotePoint{i}")
+        payload = named_writer.serialize(remote_cls(3.0, 4.0, i))
+        assert named_reader.deserialize(payload, Point2D) == Point2D(3.0, 4.0)
+        named_hashes.append(named_writer.type_resolver.get_type_info(remote_cls).local_header_hash)
+    assert named_point_ti.get_adapted_type_info(named_hashes[0]) is not None
+    for h in named_hashes[1:]:
+        assert named_point_ti.get_adapted_type_info(h) is None
 
 
 def test_security_strict_rejects_reduce_and_plain_classes_and_covariant_subclasses():
