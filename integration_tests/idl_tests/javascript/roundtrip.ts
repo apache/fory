@@ -127,20 +127,9 @@ function buildFory(
 function resolveRootSerializer(fory: Fory, bytes: Uint8Array): Serializer {
   fory.readContext.reset(bytes);
   const reader = fory.readContext.reader;
-  const bitmap = reader.readUint8();
-  const supportedBitmap =
-    ConfigFlags.isCrossLanguageFlag | ConfigFlags.isOutOfBandFlag;
-  if ((bitmap & ~supportedBitmap) !== 0) {
-    throw new Error("unsupported root header bitmap");
-  }
-  if (
-    (bitmap & ConfigFlags.isCrossLanguageFlag) !==
-    ConfigFlags.isCrossLanguageFlag
-  ) {
-    throw new Error("support crosslanguage mode only");
-  }
-  if ((bitmap & ConfigFlags.isOutOfBandFlag) === ConfigFlags.isOutOfBandFlag) {
-    throw new Error("outofband mode is not supported now");
+  const header = reader.readUint8();
+  if (header !== ConfigFlags.xlangV2Header) {
+    throw new Error(`unsupported root header bitmap: 0x${header.toString(16)}`);
   }
   const refFlag = fory.readContext.readRefFlag();
   if (refFlag === RefFlags.NullFlag) {

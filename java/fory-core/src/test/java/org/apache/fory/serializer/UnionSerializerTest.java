@@ -272,6 +272,41 @@ public class UnionSerializerTest extends ForyTestBase {
     copy = reader.deserialize(valid, StringListUnion.class);
     assertEquals(copy.getStrings(), strings);
     assertGenericStateCleared(reader);
+
+    // Ensure container union case retains declared element type metadata on both
+    // compatible and schema-consistent paths (required for IDL/xlang interop).
+    for (boolean compatible : new boolean[] {false, true}) {
+      Fory f =
+          Fory.builder()
+              .withXlang(true)
+              .requireClassRegistration(true)
+              .withCompatible(compatible)
+              .build();
+      UnionSerializer s = new UnionSerializer(f.getTypeResolver(), StringListUnion.class);
+      f.registerUnion(StringListUnion.class, 110, s);
+      byte[] raw = f.serialize(value);
+      // Verify the serialized List<String> collection flags mark IS_DECL_ELEMENT_TYPE
+      // so peers expecting declared generic element types decode cleanly.
+      MemoryBuffer rawBuf = MemoryUtils.wrap(raw);
+      assertEquals(rawBuf.readByte(), (byte) 0x41);
+      assertEquals(rawBuf.readByte(), Fory.NOT_NULL_VALUE_FLAG);
+      assertEquals(rawBuf.readByte() & 0xff, Types.TYPED_UNION);
+      assertEquals(rawBuf.readVarUInt32(), 110);
+      assertEquals(rawBuf.readVarUInt32(), 0);
+      assertEquals(rawBuf.readByte(), Fory.NOT_NULL_VALUE_FLAG);
+      assertEquals(rawBuf.readByte() & 0xff, Types.LIST);
+      assertEquals(rawBuf.readVarUInt32Small7(), 1);
+      int collectionFlags = rawBuf.readByte() & 0xff;
+      assertTrue(
+          (collectionFlags
+                  & org.apache.fory.serializer.collection.CollectionFlags.IS_DECL_ELEMENT_TYPE)
+              != 0,
+          "Expected IS_DECL_ELEMENT_TYPE on Union List<String> case (compatible="
+              + compatible
+              + ")");
+      StringListUnion decoded = (StringListUnion) f.deserialize(raw);
+      assertEquals(decoded.getStrings(), strings);
+    }
   }
 
   private static void assertGenericStateCleared(Fory fory) {

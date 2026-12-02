@@ -587,10 +587,14 @@ public class UnionSerializer extends Serializer<Union> {
     for (Map.Entry<Integer, TypeRef<?>> entry : caseValueTypes.entrySet()) {
       TypeRef<?> expectedTypeRef = entry.getValue();
       Class<?> expectedType = expectedTypeRef.getRawType();
-      if (expectedType.isPrimitive()
-          || expectedType == Object.class
-          || expectedType.isInterface()
-          || (!expectedType.isEnum() && ReflectionUtils.isAbstract(expectedType))) {
+      boolean containerCaseType =
+          TypeUtils.isCollection(expectedType) || TypeUtils.isMap(expectedType);
+      if (expectedType.isPrimitive() || expectedType == Object.class) {
+        continue;
+      }
+      if (!containerCaseType
+          && (expectedType.isInterface()
+              || (!expectedType.isEnum() && ReflectionUtils.isAbstract(expectedType)))) {
         continue;
       }
       TypeInfo typeInfo = resolver.getTypeInfo(expectedType);

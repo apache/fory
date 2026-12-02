@@ -134,9 +134,11 @@ class UnionSerializer(Serializer):
             case_type = self._case_types.get(case_id)
             if case_type is None:
                 raise ValueError(f"unknown union case id: {case_id}")
+            from pyfory.error import TypeUnregisteredError
+
             try:
                 typeinfo = self.type_resolver.get_type_info(case_type)
-            except (AttributeError, TypeError):
+            except (AttributeError, TypeError, TypeUnregisteredError):
                 from pyfory.registry import TypeInfo
                 from pyfory.struct import StructFieldSerializerVisitor
                 from pyfory.type_util import infer_field
@@ -158,6 +160,7 @@ class UnionSerializer(Serializer):
                     declared_typeinfo.typename_bytes,
                     declared_typeinfo.dynamic_type,
                     declared_typeinfo.type_def,
+                    is_registered=False,
                 )
             self._case_type_infos[case_id] = typeinfo
         return typeinfo
