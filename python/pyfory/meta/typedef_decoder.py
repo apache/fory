@@ -29,9 +29,9 @@ from pyfory.serialization import Buffer
 from pyfory.meta.typedef import TypeDef, FieldInfo, FieldType
 from pyfory.meta.typedef import (
     SMALL_NUM_FIELDS_THRESHOLD,
-    REGISTER_BY_NAME_FLAG,
-    COMPATIBLE_TYPEDEF_FLAG,
-    STRUCT_TYPEDEF_FLAG,
+    TYPE_DEF_FIELD_BEARING_FLAG,
+    TYPE_DEF_IDENTITY_SHIFT,
+    TYPE_DEF_IDENTITY_MASK,
     FIELD_NAME_SIZE_THRESHOLD,
     BIG_NAME_THRESHOLD,
     COMPRESS_META_FLAG,
@@ -43,12 +43,11 @@ from pyfory.meta.typedef import (
     TYPE_NAME_ENCODINGS,
     FIELD_NAME_ENCODING_TAG_ID,
     TAG_ID_SIZE_THRESHOLD,
-    is_named_typedef_kind,
-    xlang_non_struct_type_id,
+    xlang_identity_only_type_id,
     _typedef_header_hash,
     _UINT64_MASK,
 )
-from pyfory.types import TypeId
+from pyfory.types import IdentityKind, TypeId
 from pyfory._fory import NO_USER_TYPE_ID
 from pyfory.meta.metastring import MetaStringDecoder, Encoding
 
@@ -131,21 +130,20 @@ def decode_typedef(buffer: Buffer, resolver, header=None) -> TypeDef:
     # Create a new buffer for meta data
     meta_buffer = Buffer(meta_data)
 
-    # Read meta header
+    # Read meta header (Fory 2.0):
+    # - bit 7 = 1 (field-bearing COMPATIBLE_STRUCT): [1][identity_kind:2][num_fields:5]
+    # - bit 7 = 0 (identity-only NAMED_*): [0][000][kind_code:4]
     meta_header = meta_buffer.read_uint8()
 
-    is_struct = (meta_header & STRUCT_TYPEDEF_FLAG) != 0
+    is_field_bearing = (meta_header & TYPE_DEF_FIELD_BEARING_FLAG) != 0
     num_fields = 0
-    is_registered_by_name = False
-
     user_type_id = NO_USER_TYPE_ID
-    if is_struct:
-        is_registered_by_name = (meta_header & REGISTER_BY_NAME_FLAG) != 0
-        compatible = (meta_header & COMPATIBLE_TYPEDEF_FLAG) != 0
-        if is_registered_by_name:
-            type_id = TypeId.NAMED_COMPATIBLE_STRUCT if compatible else TypeId.NAMED_STRUCT
-        else:
-            type_id = TypeId.COMPATIBLE_STRUCT if compatible else TypeId.STRUCT
+
+    if is_field_bearing:
+        identity_kind = (meta_header >> TYPE_DEF_IDENTITY_SHIFT) & TYPE_DEF_IDENTITY_MASK
+        if identity_kind == 3:
+            raise ValueError("Invalid TypeDef identity kind 3")
+        type_id = TypeId.COMPATIBLE_STRUCT
         num_fields = meta_header & SMALL_NUM_FIELDS_THRESHOLD
         if num_fields == SMALL_NUM_FIELDS_THRESHOLD:
             num_fields += meta_buffer.read_var_uint32()
@@ -158,22 +156,26 @@ def decode_typedef(buffer: Buffer, resolver, header=None) -> TypeDef:
     else:
         if meta_header & 0b01110000:
             raise ValueError("Invalid TypeDef kind header")
-        type_id = xlang_non_struct_type_id(meta_header & 0b1111)
-        is_registered_by_name = is_named_typedef_kind(type_id)
+        type_id = xlang_identity_only_type_id(meta_header & 0b1111)
+        identity_kind = IdentityKind.BY_NAME
 
-    # Read type info
-    if is_registered_by_name:
+    # Read type identity
+    if identity_kind == IdentityKind.BY_NAME:
         namespace = read_namespace(meta_buffer)
         typename = read_typename(meta_buffer)
-    else:
+    elif identity_kind == IdentityKind.BY_ID:
         user_type_id = meta_buffer.read_var_uint32()
         namespace = "fory"
         typename = f"UnknownStruct{user_type_id if user_type_id != NO_USER_TYPE_ID else type_id}"
+    else:
+        # IdentityKind.UNBOUND carries zero identity bytes on wire.
+        namespace = ""
+        typename = "UnboundStruct"
     name = namespace + "." + typename if namespace else typename
 
     field_infos = read_fields_info(meta_buffer, resolver, name, num_fields)
-    if not is_struct and field_infos:
-        raise ValueError("Non-struct TypeDef cannot carry field metadata")
+    if not is_field_bearing and field_infos:
+        raise ValueError("Identity-only TypeDef cannot carry field metadata")
     if meta_buffer.get_reader_index() != meta_buffer.size():
         raise ValueError("Invalid TypeDef metadata size")
     _validate_parsed_typedef_hash(header, encoded_meta_data)
@@ -189,6 +191,7 @@ def decode_typedef(buffer: Buffer, resolver, header=None) -> TypeDef:
         encoded.to_bytes(0, encoded.get_writer_index()),
         is_compressed,
         user_type_id=user_type_id,
+        identity_kind=identity_kind,
     )
     return type_def
 

@@ -56,11 +56,13 @@ func splitRegisteredName(name string) (string, string, error) {
 // Constants
 // ============================================================================
 
-// Bitmap flags for protocol header
+// Bitmap flags for Fory 2.0 protocol header
 const (
-	XLangFlag      = 1 << 0
-	OutOfBandFlag  = 1 << 1
-	headerFlagMask = XLangFlag | OutOfBandFlag
+	XLangFlag            = 1 << 0
+	OutOfBandFlag        = 1 << 1
+	ProtocolVersion2Flag = 1 << 6 // bits 6..7 = 01 (Fory 2.0)
+	protocolVersionMask  = 0b11 << 6
+	headerFlagMask       = ProtocolVersion2Flag | XLangFlag | OutOfBandFlag
 )
 
 // ============================================================================
@@ -257,8 +259,9 @@ func New(opts ...Option) *Fory {
 	f.readCtx.refResolver = f.refResolver
 	f.readCtx.compatible = f.config.Compatible
 	f.readCtx.xlang = f.config.IsXlang
+	f.readCtx.rootHeader = ProtocolVersion2Flag
 	if f.config.IsXlang {
-		f.readCtx.rootHeader = XLangFlag
+		f.readCtx.rootHeader |= XLangFlag
 	}
 
 	return f
@@ -340,8 +343,7 @@ func (f *Fory) RegisterStruct(type_ any, typeID uint32) error {
 	}
 
 	// Determine the internal type ID based on config
-	var internalTypeID TypeId
-	internalTypeID = f.typeResolver.structTypeID(t, false)
+	internalTypeID := f.typeResolver.structTypeID(t, IdentityByID)
 
 	return f.typeResolver.RegisterStruct(t, internalTypeID, typeID)
 }
@@ -905,9 +907,9 @@ func (f *Fory) serializeReflectValue(value reflect.Value) ([]byte, error) {
 // Protocol Header
 // ============================================================================
 
-// writeHeader writes the Fory protocol header
+// writeHeader writes the Fory 2.0 protocol header
 func writeHeader(ctx *WriteContext, config Config) {
-	var bitmap byte = 0
+	var bitmap byte = ProtocolVersion2Flag
 	if config.IsXlang {
 		bitmap |= XLangFlag
 	}
@@ -917,7 +919,7 @@ func writeHeader(ctx *WriteContext, config Config) {
 	ctx.buffer.WriteByte_(bitmap)
 }
 
-// readHeader reads and validates the Fory protocol header
+// readHeader reads and validates the Fory 2.0 protocol header
 // Sets error on ctx if header is invalid (use ctx.HasError() to check)
 func readHeader(ctx *ReadContext) {
 	err := ctx.Err()
@@ -933,6 +935,10 @@ func readHeader(ctx *ReadContext) {
 
 //go:noinline
 func readHeaderSlow(ctx *ReadContext, bitmap byte) {
+	if (bitmap & protocolVersionMask) != ProtocolVersion2Flag {
+		ctx.SetError(DeserializationErrorf("unsupported Fory protocol version in root header bitmap 0x%02x", bitmap))
+		return
+	}
 	if bitmap&^headerFlagMask != 0 {
 		ctx.SetError(DeserializationErrorf("unsupported root header bitmap 0x%02x", bitmap))
 		return
@@ -1283,11 +1289,19 @@ func Deserialize[T any](f *Fory, data []byte, target *T) error {
 			targetVal = reflect.ValueOf(target).Elem()
 			targetType = targetVal.Type()
 		}
+		if targetType.Kind() == reflect.Interface {
+			f.readCtx.ReadValue(targetVal, f.rootRefMode(), true)
+			return f.readCtx.CheckError()
+		}
+		if typeInfo := f.readCtx.getTypeInfoByType(targetType); typeInfo != nil && typeInfo.Serializer != nil {
+			typeInfo.Serializer.Read(f.readCtx, f.rootRefMode(), true, false, targetVal)
+			return f.readCtx.CheckError()
+		}
 		serializer, err := f.typeResolver.getSerializerByType(targetType, false)
 		if err != nil {
 			return fmt.Errorf("failed to get serializer for type %v: %w", targetType, err)
 		}
-		serializer.Read(f.readCtx, RefModeTracking, true, false, targetVal)
+		serializer.Read(f.readCtx, f.rootRefMode(), true, false, targetVal)
 		return f.readCtx.CheckError()
 	}
 }

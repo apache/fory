@@ -80,6 +80,7 @@ Object? readTypeInfoValue(
   TypeInfo typeInfo,
   FieldType? fieldType, {
   bool hasPreservedRef = false,
+  bool allowSkipUnknown = false,
 }) {
   if (TypeIds.isPrimitive(typeInfo.typeId)) {
     return convertResolvedPrimitiveValue(
@@ -90,6 +91,12 @@ Object? readTypeInfoValue(
   }
   if (typeInfo.typeId == TypeIds.string) {
     return StringSerializer.readPayload(context);
+  }
+  if (typeInfo.isSkippedStruct) {
+    return typeInfo.readSkippedStruct(
+      context,
+      hasPreservedRef: hasPreservedRef,
+    );
   }
   if (typeInfo.kind == RegistrationKind.struct) {
     return typeInfo.structSerializer!.readValue(
@@ -105,6 +112,7 @@ Object? readTypeInfoValue(
       typeInfo,
       fieldType,
       hasPreservedRef: hasPreservedRef,
+      allowSkipUnknown: allowSkipUnknown,
     );
   }
   return context.readSerializerPayload(
@@ -130,7 +138,12 @@ bool tracksNestedPayloadDepth(TypeInfo typeInfo) {
 }
 
 bool sameTypeInfo(TypeInfo left, TypeInfo right) {
-  if (left.kind != right.kind || left.typeId != right.typeId) {
+  if (identical(left, right)) {
+    return true;
+  }
+  if (left.kind != right.kind ||
+      left.typeId != right.typeId ||
+      left.identityKind != right.identityKind) {
     return false;
   }
   if (left.userTypeId != null || right.userTypeId != null) {
@@ -139,7 +152,7 @@ bool sameTypeInfo(TypeInfo left, TypeInfo right) {
   if (left.namespace != null || right.namespace != null) {
     return left.namespace == right.namespace && left.typeName == right.typeName;
   }
-  return true;
+  return left.type == right.type;
 }
 
 void writeFieldTypeValue(
@@ -220,12 +233,12 @@ T readFieldTypeValue<T>(
   }
   if (!usesDeclaredType) {
     if (fieldType.ref) {
-      return context.readRef() as T;
+      return context.readRefWithExpected(declaredTypeInfo) as T;
     }
     if (fieldType.nullable) {
-      return context.readNullable() as T;
+      return context.readNullableWithExpected(declaredTypeInfo) as T;
     }
-    return context.readNonRef() as T;
+    return context.readNonRefWithExpected(declaredTypeInfo) as T;
   }
   final resolved = declaredTypeInfo!;
   if (fieldType.nullable || fieldType.ref) {
@@ -340,8 +353,13 @@ final class ListSerializer extends Serializer<List> {
     ReadContext context,
     FieldType? elementFieldType, {
     bool hasPreservedRef = false,
+    bool allowSkipUnknown = false,
   }) {
-    final state = _prepareListRead(context, elementFieldType);
+    final state = _prepareListRead(
+      context,
+      elementFieldType,
+      allowSkipUnknown: allowSkipUnknown,
+    );
     if (state.guardUnbackedItems) {
       context.checkUnbackedContainerAllocation(state.size);
     } else {
@@ -411,8 +429,13 @@ final class SetSerializer extends Serializer<Set> {
     ReadContext context,
     FieldType? elementFieldType, {
     bool hasPreservedRef = false,
+    bool allowSkipUnknown = false,
   }) {
-    final state = _prepareListRead(context, elementFieldType);
+    final state = _prepareListRead(
+      context,
+      elementFieldType,
+      allowSkipUnknown: allowSkipUnknown,
+    );
     if (!state.guardUnbackedItems) {
       context.buffer.checkReadableBytes(state.size);
     }
@@ -1098,10 +1121,12 @@ final class _PreparedListRead {
   final bool hasNull;
   final bool usesDeclaredType;
   final FieldType? elementFieldType;
+  final TypeInfo? expectedElementTypeInfo;
   final TypeInfo? declaredTypeInfo;
   final TypeInfo? sameTypeInfo;
   final bool tracksDepth;
   final bool guardUnbackedItems;
+  final bool allowSkipUnknown;
 
   const _PreparedListRead({
     required this.size,
@@ -1109,18 +1134,21 @@ final class _PreparedListRead {
     required this.hasNull,
     required this.usesDeclaredType,
     required this.elementFieldType,
+    required this.expectedElementTypeInfo,
     required this.declaredTypeInfo,
     required this.sameTypeInfo,
     required this.tracksDepth,
     required this.guardUnbackedItems,
+    required this.allowSkipUnknown,
   });
 }
 
 @pragma('vm:prefer-inline')
 _PreparedListRead _prepareListRead(
   ReadContext context,
-  FieldType? elementFieldType,
-) {
+  FieldType? elementFieldType, {
+  bool allowSkipUnknown = false,
+}) {
   final size = context.buffer.readVarUint32();
   context.reserveGraphMemory(_listOwnerBytes + size * _referenceBytes);
   if (size == 0) {
@@ -1130,10 +1158,12 @@ _PreparedListRead _prepareListRead(
       hasNull: false,
       usesDeclaredType: false,
       elementFieldType: elementFieldType,
+      expectedElementTypeInfo: null,
       declaredTypeInfo: null,
       sameTypeInfo: null,
       tracksDepth: false,
       guardUnbackedItems: false,
+      allowSkipUnknown: allowSkipUnknown,
     );
   }
   final header = context.buffer.readUint8();
@@ -1149,7 +1179,7 @@ _PreparedListRead _prepareListRead(
   final needsExpectedElementType =
       elementFieldType != null &&
       (usesDeclaredType ||
-          (sameType && TypeIds.isUserType(elementFieldType.typeId)));
+          (!allowSkipUnknown && TypeIds.isUserType(elementFieldType.typeId)));
   final expectedElementTypeInfo =
       needsExpectedElementType
           ? context.typeResolver.tryResolveFieldType(elementFieldType)
@@ -1157,7 +1187,9 @@ _PreparedListRead _prepareListRead(
   final declaredTypeInfo = usesDeclaredType ? expectedElementTypeInfo : null;
   final sameTypeInfo =
       (!usesDeclaredType && sameType)
-          ? context.readTypeMetaValue(expectedElementTypeInfo)
+          ? (allowSkipUnknown
+              ? context.readSkipTypeMetaValue()
+              : context.readTypeMetaValue(expectedElementTypeInfo))
           : null;
   final tracksDepth =
       (declaredTypeInfo != null &&
@@ -1175,10 +1207,12 @@ _PreparedListRead _prepareListRead(
     hasNull: hasNull,
     usesDeclaredType: usesDeclaredType,
     elementFieldType: elementFieldType,
+    expectedElementTypeInfo: expectedElementTypeInfo,
     declaredTypeInfo: declaredTypeInfo,
     sameTypeInfo: sameTypeInfo,
     tracksDepth: tracksDepth,
     guardUnbackedItems: guardUnbackedItems,
+    allowSkipUnknown: allowSkipUnknown,
   );
 }
 
@@ -1191,6 +1225,7 @@ Object? _readPreparedListItem(ReadContext context, _PreparedListRead state) {
       state.elementFieldType,
       state.trackRef,
       state.hasNull,
+      allowSkipUnknown: state.allowSkipUnknown,
     );
   }
   if (state.sameTypeInfo != null) {
@@ -1200,6 +1235,7 @@ Object? _readPreparedListItem(ReadContext context, _PreparedListRead state) {
       null,
       state.trackRef,
       state.hasNull,
+      allowSkipUnknown: state.allowSkipUnknown,
     );
   }
   if (state.usesDeclaredType && state.elementFieldType != null) {
@@ -1210,7 +1246,13 @@ Object? _readPreparedListItem(ReadContext context, _PreparedListRead state) {
       state.usesDeclaredType,
     );
   }
-  return _readDifferentTypeElement(context, state.trackRef, state.hasNull);
+  return _readDifferentTypeElement(
+    context,
+    state.trackRef,
+    state.hasNull,
+    state.expectedElementTypeInfo,
+    state.allowSkipUnknown,
+  );
 }
 
 @pragma('vm:prefer-inline')
@@ -1219,8 +1261,9 @@ Object? _readSameTypeElement(
   TypeInfo typeInfo,
   FieldType? fieldType,
   bool trackRef,
-  bool hasNull,
-) {
+  bool hasNull, {
+  bool allowSkipUnknown = false,
+}) {
   if (hasNull || trackRef) {
     final flag = context.refReader.tryPreserveRefId(context.buffer);
     final preservedRefId = flag >= RefWriter.refValueFlag ? flag : null;
@@ -1235,6 +1278,7 @@ Object? _readSameTypeElement(
       typeInfo,
       fieldType,
       hasPreservedRef: preservedRefId != null,
+      allowSkipUnknown: allowSkipUnknown,
     );
     if (preservedRefId != null &&
         typeInfo.supportsRef &&
@@ -1243,7 +1287,12 @@ Object? _readSameTypeElement(
     }
     return value;
   }
-  return readTypeInfoValue(context, typeInfo, fieldType);
+  return readTypeInfoValue(
+    context,
+    typeInfo,
+    fieldType,
+    allowSkipUnknown: allowSkipUnknown,
+  );
 }
 
 @pragma('vm:prefer-inline')
@@ -1251,14 +1300,25 @@ Object? _readDifferentTypeElement(
   ReadContext context,
   bool trackRef,
   bool hasNull,
+  TypeInfo? expectedElementTypeInfo,
+  bool allowSkipUnknown,
 ) {
+  if (allowSkipUnknown) {
+    if (trackRef) {
+      return context.readSkipRef();
+    }
+    if (hasNull) {
+      return context.readSkipNullable();
+    }
+    return context.readSkipNonRef();
+  }
   if (trackRef) {
-    return context.readRef();
+    return context.readRefWithExpected(expectedElementTypeInfo);
   }
   if (hasNull) {
-    return context.readNullable();
+    return context.readNullableWithExpected(expectedElementTypeInfo);
   }
-  return context.readNonRef();
+  return context.readNonRefWithExpected(expectedElementTypeInfo);
 }
 
 @pragma('vm:prefer-inline')

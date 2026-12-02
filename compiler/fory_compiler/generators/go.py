@@ -690,20 +690,18 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
             if isinstance(type_def, Enum):
                 if type_def.type_id is None:
                     return "fory.NAMED_ENUM"
-                return "fory.ENUM"
+                return "fory.TYPED_ENUM"
             if isinstance(type_def, Union):
                 if type_def.type_id is None:
                     return "fory.NAMED_UNION"
-                return "fory.UNION"
+                return "fory.TYPED_UNION"
             if isinstance(type_def, Message):
                 evolving = self.get_effective_evolving(type_def)
-                if type_def.type_id is None:
-                    if evolving:
-                        return "fory.NAMED_COMPATIBLE_STRUCT"
-                    return "fory.NAMED_STRUCT"
                 if evolving:
                     return "fory.COMPATIBLE_STRUCT"
-                return "fory.STRUCT"
+                if type_def.type_id is None:
+                    return "fory.NAMED_STRUCT"
+                return "fory.TYPED_STRUCT"
         return "fory.UNKNOWN"
 
     def get_union_case_reflect_type_expr(
@@ -837,20 +835,18 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
             if isinstance(type_def, Enum):
                 if type_def.type_id is None:
                     return "fory.NAMED_ENUM"
-                return "fory.ENUM"
+                return "fory.TYPED_ENUM"
             if isinstance(type_def, Union):
                 if type_def.type_id is None:
                     return "fory.NAMED_UNION"
-                return "fory.UNION"
+                return "fory.TYPED_UNION"
             if isinstance(type_def, Message):
                 evolving = self.get_effective_evolving(type_def)
-                if type_def.type_id is None:
-                    if evolving:
-                        return "fory.NAMED_COMPATIBLE_STRUCT"
-                    return "fory.NAMED_STRUCT"
                 if evolving:
                     return "fory.COMPATIBLE_STRUCT"
-                return "fory.STRUCT"
+                if type_def.type_id is None:
+                    return "fory.NAMED_STRUCT"
+                return "fory.TYPED_STRUCT"
         return "fory.UNKNOWN"
 
     def get_scalar_type_id_expr(self, field_type: PrimitiveType) -> Optional[str]:

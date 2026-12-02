@@ -133,7 +133,7 @@ fn read_inner<T: ?Sized + 'static, C: PointeeSerializer<T>>(
         return C::read_with_type_info(context, RefMode::None, type_info);
     }
     if read_type_info {
-        C::read_type_info(context)?;
+        return C::read(context, RefMode::None, true);
     }
     C::read_data(context)
 }
@@ -248,6 +248,11 @@ where
     }
 
     #[inline(always)]
+    fn read_group_type_info(context: &mut ReadContext) -> Result<Option<Rc<TypeInfo>>, Error> {
+        C::read_group_type_info(context)
+    }
+
+    #[inline(always)]
     fn static_type_id() -> TypeId {
         C::static_type_id()
     }
@@ -264,6 +269,8 @@ where
     const IS_WRAPPER: bool = true;
 
     const REQUIRES_SCOPED_ACCESS: bool = C::REQUIRES_SCOPED_ACCESS;
+
+    const IS_EVOLVING: bool = C::IS_EVOLVING;
 
     #[inline(always)]
     fn dynamic_type_id(value: &Rc<T>) -> Result<Option<std::any::TypeId>, Error> {

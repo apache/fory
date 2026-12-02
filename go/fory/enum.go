@@ -90,7 +90,7 @@ func (s *enumSerializer) Read(ctx *ReadContext, refMode RefMode, readType bool, 
 			return
 		}
 		internalID := TypeId(typeID)
-		if internalID != ENUM && internalID != NAMED_ENUM {
+		if !isEnumTypeId(internalID) {
 			ctx.SetError(TypeMismatchError(internalID, ENUM))
 			return
 		}

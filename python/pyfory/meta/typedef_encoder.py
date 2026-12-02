@@ -21,9 +21,8 @@ from pyfory.meta.typedef import (
     TypeDef,
     build_field_infos,
     SMALL_NUM_FIELDS_THRESHOLD,
-    REGISTER_BY_NAME_FLAG,
-    COMPATIBLE_TYPEDEF_FLAG,
-    STRUCT_TYPEDEF_FLAG,
+    TYPE_DEF_FIELD_BEARING_FLAG,
+    TYPE_DEF_IDENTITY_SHIFT,
     FIELD_NAME_SIZE_THRESHOLD,
     BIG_NAME_THRESHOLD,
     COMPRESS_META_FLAG,
@@ -33,14 +32,14 @@ from pyfory.meta.typedef import (
     TYPE_NAME_ENCODINGS,
     FIELD_NAME_ENCODING_TAG_ID,
     TAG_ID_SIZE_THRESHOLD,
-    is_struct_typedef_kind,
-    xlang_non_struct_kind_code,
+    is_field_bearing_typedef_kind,
+    xlang_identity_only_kind_code,
     _typedef_header_hash,
 )
 from pyfory.meta.metastring import MetaStringEncoder
 from pyfory._fory import NO_USER_TYPE_ID
 from pyfory.field import MAX_FIELD_ID
-from pyfory.types import TypeId
+from pyfory.types import IdentityKind
 
 from pyfory.serialization import Buffer
 
@@ -51,33 +50,29 @@ TYPENAME_ENCODER = MetaStringEncoder("$", "_")
 FIELD_NAME_ENCODER = MetaStringEncoder("$", "_")
 
 
-def encode_typedef(type_resolver, cls, include_fields: bool = True):
+def encode_typedef(type_resolver, cls, include_fields: bool = True, typeinfo=None, type_hints_override=None):
     """
-    Encode the typedef of the type for xlang serialization.
-
-    Args:
-        type_resolver: The type resolver.
-        cls: The class to encode.
-
-    Returns:
-        The encoded TypeDef.
+    Encode the Fory 2.0 TypeDef for xlang/native compatible serialization.
     """
-    type_id, user_type_id = type_resolver.get_registered_type_ids(cls)
-    if include_fields and is_struct_typedef_kind(type_id):
-        field_infos = build_field_infos(type_resolver, cls)
+    if typeinfo is None:
+        typeinfo = type_resolver.get_type_info(cls)
+    type_id = typeinfo.type_id
+    user_type_id = typeinfo.user_type_id
+    identity_kind = typeinfo.identity_kind
+
+    if include_fields and is_field_bearing_typedef_kind(type_id):
+        field_infos = build_field_infos(type_resolver, cls, type_hints_override=type_hints_override)
     else:
         field_infos = []
 
     buffer = Buffer.allocate(64)
 
-    # Write kind header
-    if is_struct_typedef_kind(type_id):
+    # Write Fory 2.0 body header byte:
+    # - bit 7 = 1 (field-bearing COMPATIBLE_STRUCT): [1][identity_kind:2][num_fields:5]
+    # - bit 7 = 0 (identity-only NAMED_*): [0][000][kind_code:4]
+    if is_field_bearing_typedef_kind(type_id):
         num_fields = len(field_infos)
-        header = STRUCT_TYPEDEF_FLAG | min(num_fields, SMALL_NUM_FIELDS_THRESHOLD)
-        if type_id in {TypeId.COMPATIBLE_STRUCT, TypeId.NAMED_COMPATIBLE_STRUCT}:
-            header |= COMPATIBLE_TYPEDEF_FLAG
-        if type_resolver.is_registered_by_name(cls):
-            header |= REGISTER_BY_NAME_FLAG
+        header = TYPE_DEF_FIELD_BEARING_FLAG | ((identity_kind & 0b11) << TYPE_DEF_IDENTITY_SHIFT) | min(num_fields, SMALL_NUM_FIELDS_THRESHOLD)
         if num_fields >= SMALL_NUM_FIELDS_THRESHOLD:
             buffer.write_uint8(header)
             buffer.write_var_uint32(num_fields - SMALL_NUM_FIELDS_THRESHOLD)
@@ -85,21 +80,30 @@ def encode_typedef(type_resolver, cls, include_fields: bool = True):
             buffer.write_uint8(header)
     else:
         if field_infos:
-            raise ValueError(f"Non-struct TypeDef {type_id} cannot carry field metadata")
-        buffer.write_uint8(xlang_non_struct_kind_code(type_id))
+            raise ValueError(f"Identity-only TypeDef {type_id} cannot carry field metadata")
+        if identity_kind != IdentityKind.BY_NAME:
+            raise ValueError(f"Identity-only TypeDef {type_id} requires BY_NAME identity")
+        buffer.write_uint8(xlang_identity_only_kind_code(type_id))
 
-    # Write type info
-    if type_resolver.is_registered_by_name(cls):
-        namespace, typename = type_resolver.get_registered_name(cls)
+    # Write type identity according to identity_kind
+    namespace = ""
+    typename = ""
+    if identity_kind == IdentityKind.BY_NAME:
+        namespace = typeinfo.decode_namespace()
+        typename = typeinfo.decode_typename()
         write_namespace(buffer, namespace)
         write_typename(buffer, typename)
-    else:
-        assert type_resolver.is_registered_by_id(cls=cls), "Class must be registered by name or id"
+    elif identity_kind == IdentityKind.BY_ID:
         if user_type_id in {None, NO_USER_TYPE_ID}:
-            raise ValueError(f"user_type_id required for type_id {type_id}")
+            raise ValueError(f"user_type_id required for BY_ID TypeDef {type_id}")
         buffer.write_var_uint32(user_type_id)
+    elif identity_kind == IdentityKind.UNBOUND:
+        # UNBOUND emits zero identity bytes on wire.
+        pass
+    else:
+        raise ValueError(f"Unsupported TypeDef identity_kind {identity_kind}")
 
-    # Write fields info
+    # Write fields info (empty for identity-only NAMED_* TypeDefs)
     write_fields_info(type_resolver, buffer, field_infos)
 
     # Get the encoded binary (only the written portion, not the full buffer)
@@ -108,10 +112,7 @@ def encode_typedef(type_resolver, cls, include_fields: bool = True):
     is_compressed = False
     # Prepend header
     binary = prepend_header(binary, is_compressed)
-    # Extract namespace and typename
-    if type_resolver.is_registered_by_name(cls):
-        namespace, typename = type_resolver.get_registered_name(cls)
-    else:
+    if identity_kind != IdentityKind.BY_NAME and cls is not None:
         splits = cls.__name__.rsplit(".", 1)
         if len(splits) == 1:
             splits.insert(0, "")
@@ -126,6 +127,7 @@ def encode_typedef(type_resolver, cls, include_fields: bool = True):
         binary,
         is_compressed,
         user_type_id=user_type_id,
+        identity_kind=identity_kind,
     )
     return result
 

@@ -62,12 +62,15 @@ in the same stream.
 The header is a single byte:
 
 ```text
-| bits 7..2 reserved | bit 1 out-of-band | bit 0 xlang |
+| bits 7..6 generation | bits 5..2 reserved | bit 1 out-of-band | bit 0 xlang |
 ```
 
+- `generation` (bits 6..7): `01` (`0x40`) for Fory 2.0. Standard Java native headers are `0x40`
+  (in-band) and `0x42` (out-of-band). Readers MUST verify `generation == 01` and reject any other
+  value.
 - `xlang` must be `0` for Java native mode.
 - `out-of-band` is `1` when a `BufferCallback` is configured.
-- Reserved bits must be `0`.
+- Reserved bits (`bits 5..2`) must be `0`.
 
 Java native mode does not write a language ID after the header.
 
@@ -388,27 +391,36 @@ Root kind codes:
 | Code  | Kind                                         |
 | ----- | -------------------------------------------- |
 | 0     | `STRUCT`                                     |
-| 1     | `COMPATIBLE_STRUCT`                          |
+| 1     | `TYPED_STRUCT`                               |
 | 2     | `NAMED_STRUCT`                               |
-| 3     | `NAMED_COMPATIBLE_STRUCT`                    |
+| 3     | `COMPATIBLE_STRUCT`                          |
 | 4     | `ENUM`                                       |
-| 5     | `NAMED_ENUM`                                 |
-| 6     | `EXT`                                        |
-| 7     | `NAMED_EXT`                                  |
-| 8     | `TYPED_UNION`                                |
-| 9     | `NAMED_UNION`                                |
-| 10-14 | Reserved                                     |
+| 5     | `TYPED_ENUM`                                 |
+| 6     | `NAMED_ENUM`                                 |
+| 7     | `EXT`                                        |
+| 8     | `TYPED_EXT`                                  |
+| 9     | `NAMED_EXT`                                  |
+| 10    | `UNION`                                      |
+| 11    | `TYPED_UNION`                                |
+| 12    | `NAMED_UNION`                                |
+| 13-14 | Reserved                                     |
 | 15    | Extended-kind escape, rejected until defined |
 
-`class_header = (num_fields << 1) | registered_flag`.
+`class_header = (num_fields << 2) | identity_kind` (encoded as `varuint32Small7`):
 
-- If `registered_flag == 1`, write the class type ID as one byte. For
-  user-registered `ENUM`, `STRUCT`, `COMPATIBLE_STRUCT`, `EXT`, and
-  `TYPED_UNION`, write the user type ID as `varuint32`.
-- If `registered_flag == 0`, write namespace and type name as meta strings.
+- `identity_kind == 00` (`UNBOUND`): no type ID, package name, or class name bytes follow; used for
+  unregistered ordinary data classes when `requireClassRegistration` is enabled. Multi-layer
+  inheritance chains align parent-to-child layers onto the static target class hierarchy.
+- `identity_kind == 01` (`BY_ID`): write the class type ID as one byte. For user-registered
+  `TYPED_ENUM`, `TYPED_STRUCT`, `COMPATIBLE_STRUCT`, `TYPED_EXT`, and `TYPED_UNION`, write the user
+  type ID as `varuint32`.
+- `identity_kind == 10` (`BY_NAME`): write package/namespace and type name as meta strings (used for
+  name-registered classes and for unregistered classes when `requireClassRegistration` is disabled).
+- `identity_kind == 11`: reserved, rejected on cold parse.
 
 Class layers are encoded from parent to leaf. Field lists inside each layer use
-the field order defined above.
+the field order defined above. Non-primitive field ordering treats all user-defined types uniformly
+as `UNKNOWN` so field order is invariant under registration and lazy codec construction.
 
 Readers may reject a received TypeDef that exceeds runtime resource limits such
 as maximum metadata body bytes or maximum fields in one TypeDef. These limits
@@ -463,14 +475,18 @@ nested_field_type_header = (type_tag << 2) | (nullable << 1) | trackingRef
 
 Type tags:
 
-| Tag | Field type                  | Payload                          |
-| --- | --------------------------- | -------------------------------- |
-| 0   | Object/dynamic              | none                             |
-| 1   | Map                         | key field type, value field type |
-| 2   | Collection/List/Set         | element field type               |
-| 3   | Java array                  | dimensions, component field type |
-| 4   | Enum                        | none                             |
-| 5+  | Registered or built-in type | `tag - 5` is the type ID         |
+| Tag | Field type                                        | Payload                           |
+| --- | ------------------------------------------------- | --------------------------------- |
+| 0   | Object / dynamic / user-defined struct, ext, etc. | none                              |
+| 1   | Map                                               | key field type, value field type  |
+| 2   | Collection/List/Set                               | element field type                |
+| 3   | Java array                                        | dimensions, component field type  |
+| 4   | Enum                                              | none                              |
+| 5+  | Built-in type                                     | `tag - 5` is the built-in type ID |
+
+User-defined field types (whether registered by ID, registered by name, or unbound) encode
+uniformly with tag `0` (or tag `4` for enums) rather than tag `5+` so enclosing TypeDefs remain
+invariant under asymmetric registration.
 
 ## Meta Strings
 

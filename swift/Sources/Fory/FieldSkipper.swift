@@ -133,7 +133,7 @@ extension ReadContext {
             return try readSkippedTypeInfoValue(fieldType: fieldType, typeInfo: typeInfo)
         }
         if readTypeInfo {
-            let typeInfo = try self.readTypeInfo()
+            let typeInfo = try self.readSkipTypeInfo()
             return try readSkippedTypeInfoValue(fieldType: fieldType, typeInfo: typeInfo)
         }
 
@@ -239,7 +239,7 @@ extension ReadContext {
             return try readSkippedMap(fieldType: fieldType)
         case .union, .typedUnion, .namedUnion:
             return try readSkippedUnion()
-        case .enumType, .namedEnum:
+        case .enumType, .typedEnum, .namedEnum:
             return try buffer.readVarUInt32()
         default:
             throw ForyError.invalidData("unsupported compatible field type id \(fieldType.typeID)")
@@ -283,7 +283,7 @@ extension ReadContext {
 
         var typeInfo: TypeInfo?
         if sameType, !declared {
-            typeInfo = try self.readTypeInfo()
+            typeInfo = try self.readSkipTypeInfo()
         }
 
         if sameType, !trackRef, !hasNull {
@@ -445,8 +445,8 @@ extension ReadContext {
                 throw invalidMapChunkSize(dynamic: false)
             }
 
-            let keyTypeInfo = keyDeclared ? nil : try self.readTypeInfo()
-            let valueTypeInfo = valueDeclared ? nil : try self.readTypeInfo()
+            let keyTypeInfo = keyDeclared ? nil : try self.readSkipTypeInfo()
+            let valueTypeInfo = valueDeclared ? nil : try self.readSkipTypeInfo()
             let alwaysAdvances =
                 trackKeyRef || trackValueRef
                 || skippedFieldReadAlwaysAdvances(keyType, typeInfo: keyTypeInfo)
@@ -493,12 +493,17 @@ extension ReadContext {
 
     private func readSkippedUnion() throws -> Any {
         _ = try buffer.readVarUInt32()
-        // The selected TypeInfo owns the materialization depth. The skip itself
-        // must not charge the same recursive value a second time.
-        return try DynamicSerializer<Any>.read(
-            self,
+        // The selected TypeInfo owns the materialization depth. Route through
+        // readSkippedValue so unregistered union payloads can also be skipped.
+        return try readSkippedValue(
+            fieldType: TypeMeta.FieldType(
+                typeID: TypeId.unknown.rawValue,
+                nullable: true,
+                trackRef: true
+            ),
+            typeInfo: nil,
             refMode: .tracking,
             readTypeInfo: true
-        )
+        ) ?? ForyAnyNullValue()
     }
 }

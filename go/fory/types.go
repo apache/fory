@@ -75,87 +75,149 @@ const (
 	SET = 23
 	// MAP Map a repeated struct logical type
 	MAP = 24
-	// ENUM a data type consisting of a set of named values
+	// ENUM an unbound enum (no wire registration identity)
 	ENUM = 25
-	// NAMED_ENUM an enum whose value will be serialized as the registered name
-	NAMED_ENUM = 26
-	// STRUCT a morphic(final) type serialized by Fory Struct serializer
-	STRUCT = 27
-	// COMPATIBLE_STRUCT a morphic(final) type serialized by Fory compatible Struct serializer
-	COMPATIBLE_STRUCT = 28
-	// NAMED_STRUCT a struct whose type mapping will be encoded as a name
-	NAMED_STRUCT = 29
-	// NAMED_COMPATIBLE_STRUCT a compatible_struct whose type mapping will be encoded as a name
-	NAMED_COMPATIBLE_STRUCT = 30
-	// EXT a type which will be serialized by a custom serializer
-	EXT = 31
-	// NAMED_EXT an ext type whose type mapping will be encoded as a name
-	NAMED_EXT = 32
-	// UNION a union value whose schema identity is not embedded
-	UNION = 33
+	// TYPED_ENUM an enum registered by numeric user type ID
+	TYPED_ENUM = 26
+	// NAMED_ENUM an enum registered by namespace and type name
+	NAMED_ENUM = 27
+	// STRUCT an unbound non-evolving struct (no wire registration identity)
+	STRUCT = 28
+	// TYPED_STRUCT a non-evolving struct registered by numeric user type ID
+	TYPED_STRUCT = 29
+	// NAMED_STRUCT a non-evolving struct registered by namespace and type name
+	NAMED_STRUCT = 30
+	// COMPATIBLE_STRUCT an evolving struct carrying a shared TypeDef (UNBOUND, BY_ID, or BY_NAME)
+	COMPATIBLE_STRUCT = 31
+	// EXT an unbound extension type (no wire registration identity)
+	EXT = 32
+	// TYPED_EXT an extension type registered by numeric user type ID
+	TYPED_EXT = 33
+	// NAMED_EXT an extension type registered by namespace and type name
+	NAMED_EXT = 34
+	// UNION an unbound union value whose schema identity is not embedded
+	UNION = 35
 	// TYPED_UNION a union value with embedded numeric union type ID
-	TYPED_UNION = 34
+	TYPED_UNION = 36
 	// NAMED_UNION a union value with embedded union type name/TypeDef
-	NAMED_UNION = 35
+	NAMED_UNION = 37
 	// NONE a null value with no data
-	NONE = 36
+	NONE = 38
 	// DURATION Measure of elapsed time in either seconds milliseconds microseconds
-	DURATION = 37
+	DURATION = 39
 	// TIMESTAMP Exact timestamp encoded with seconds(int64) + nanos(uint32) since UNIX epoch
-	TIMESTAMP = 38
+	TIMESTAMP = 40
 	// DATE a naive date without timezone
-	DATE = 39
+	DATE = 41
 	// DECIMAL Precision- and scale-based decimal type
-	DECIMAL = 40
+	DECIMAL = 42
 	// BINARY Variable-length bytes (no guarantee of UTF8-ness)
-	BINARY = 41
+	BINARY = 43
 	// ARRAY a multidimensional array which every sub-array can have different sizes but all have the same type
-	ARRAY = 42
+	ARRAY = 44
 	// BOOL_ARRAY one dimensional bool array
-	BOOL_ARRAY = 43
+	BOOL_ARRAY = 45
 	// INT8_ARRAY one dimensional int8 array
-	INT8_ARRAY = 44
+	INT8_ARRAY = 46
 	// INT16_ARRAY one dimensional int16 array
-	INT16_ARRAY = 45
+	INT16_ARRAY = 47
 	// INT32_ARRAY one dimensional int32 array
-	INT32_ARRAY = 46
+	INT32_ARRAY = 48
 	// INT64_ARRAY one dimensional int64 array
-	INT64_ARRAY = 47
+	INT64_ARRAY = 49
 	// UINT8_ARRAY one dimensional uint8 array
-	UINT8_ARRAY = 48
+	UINT8_ARRAY = 50
 	// UINT16_ARRAY one dimensional uint16 array
-	UINT16_ARRAY = 49
+	UINT16_ARRAY = 51
 	// UINT32_ARRAY one dimensional uint32 array
-	UINT32_ARRAY = 50
+	UINT32_ARRAY = 52
 	// UINT64_ARRAY one dimensional uint64 array
-	UINT64_ARRAY = 51
+	UINT64_ARRAY = 53
 	// FLOAT8_ARRAY one dimensional float8 array
-	FLOAT8_ARRAY = 52
+	FLOAT8_ARRAY = 54
 	// FLOAT16_ARRAY one dimensional float16 array
-	FLOAT16_ARRAY = 53
+	FLOAT16_ARRAY = 55
 	// BFLOAT16_ARRAY one dimensional bfloat16 array
-	BFLOAT16_ARRAY = 54
+	BFLOAT16_ARRAY = 56
 	// FLOAT32_ARRAY one dimensional float32 array
-	FLOAT32_ARRAY = 55
+	FLOAT32_ARRAY = 57
 	// FLOAT64_ARRAY one dimensional float64 array
-	FLOAT64_ARRAY = 56
+	FLOAT64_ARRAY = 58
+)
+
+// IdentityKind encodes how a user-defined type is identified on the wire in Fory 2.0.
+type IdentityKind uint8
+
+const (
+	IdentityUnbound IdentityKind = 0 // 0b00: no wire registration identity
+	IdentityByID    IdentityKind = 1 // 0b01: numeric user_type_id
+	IdentityByName  IdentityKind = 2 // 0b10: namespace + type_name
 )
 
 // IsNamespacedType checks whether the given type ID is a namespace type
 func IsNamespacedType(typeID TypeId) bool {
 	switch typeID {
-	case NAMED_EXT, NAMED_ENUM, NAMED_STRUCT, NAMED_COMPATIBLE_STRUCT, NAMED_UNION:
+	case NAMED_EXT, NAMED_ENUM, NAMED_STRUCT, NAMED_UNION:
 		return true
 	default:
 		return false
 	}
 }
 
+func isTypedUserType(typeID TypeId) bool {
+	switch typeID {
+	case TYPED_ENUM, TYPED_STRUCT, TYPED_EXT, TYPED_UNION:
+		return true
+	default:
+		return false
+	}
+}
+
+func isUnboundUserType(typeID TypeId) bool {
+	switch typeID {
+	case ENUM, STRUCT, EXT, UNION:
+		return true
+	default:
+		return false
+	}
+}
+
+func isEnumTypeId(typeID TypeId) bool {
+	return typeID == ENUM || typeID == TYPED_ENUM || typeID == NAMED_ENUM
+}
+
+func isExtTypeId(typeID TypeId) bool {
+	return typeID == EXT || typeID == TYPED_EXT || typeID == NAMED_EXT
+}
+
+func isUnionTypeId(typeID TypeId) bool {
+	return typeID == UNION || typeID == TYPED_UNION || typeID == NAMED_UNION
+}
+
+// stripUserTypeIdentity strips wire registration identity (TYPED_*/NAMED_*) from user types
+// in TypeDef FieldType metadata while preserving COMPATIBLE_STRUCT vs STRUCT.
+func stripUserTypeIdentity(typeID TypeId) TypeId {
+	switch typeID {
+	case ENUM, TYPED_ENUM, NAMED_ENUM:
+		return ENUM
+	case STRUCT, TYPED_STRUCT, NAMED_STRUCT:
+		return STRUCT
+	case COMPATIBLE_STRUCT:
+		return COMPATIBLE_STRUCT
+	case EXT, TYPED_EXT, NAMED_EXT:
+		return EXT
+	case UNION, TYPED_UNION, NAMED_UNION:
+		return UNION
+	default:
+		return typeID
+	}
+}
+
 // NeedsTypeMetaWrite checks whether a type needs additional type meta written after type ID
-// This includes namespaced types and struct types that need meta share in compatible mode
 func NeedsTypeMetaWrite(typeID TypeId) bool {
 	switch typeID {
-	case NAMED_EXT, NAMED_ENUM, NAMED_STRUCT, NAMED_COMPATIBLE_STRUCT, NAMED_UNION, COMPATIBLE_STRUCT, STRUCT:
+	case TYPED_ENUM, NAMED_ENUM, TYPED_STRUCT, NAMED_STRUCT, COMPATIBLE_STRUCT,
+		TYPED_EXT, NAMED_EXT, TYPED_UNION, NAMED_UNION:
 		return true
 	default:
 		return false
@@ -272,17 +334,7 @@ func getPrimitiveTypeSize(typeID TypeId) int {
 }
 
 func isUserDefinedType(typeID TypeId) bool {
-	return typeID == STRUCT ||
-		typeID == COMPATIBLE_STRUCT ||
-		typeID == NAMED_STRUCT ||
-		typeID == NAMED_COMPATIBLE_STRUCT ||
-		typeID == EXT ||
-		typeID == NAMED_EXT ||
-		typeID == ENUM ||
-		typeID == NAMED_ENUM ||
-		typeID == UNION ||
-		typeID == TYPED_UNION ||
-		typeID == NAMED_UNION
+	return typeID >= ENUM && typeID <= NAMED_UNION
 }
 
 // ============================================================================

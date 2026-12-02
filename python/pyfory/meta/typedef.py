@@ -21,7 +21,14 @@ import typing
 from collections import abc
 from typing import List
 from pyfory.annotation import ArrayMeta
-from pyfory.types import TypeId, is_polymorphic_type, is_union_type
+from pyfory.types import (
+    IdentityKind,
+    TypeId,
+    is_enum_type,
+    is_polymorphic_type,
+    is_union_type,
+    strip_user_type_identity,
+)
 from pyfory._fory import NO_USER_TYPE_ID
 from pyfory.serialization import Buffer
 from pyfory.type_util import get_homogeneous_tuple_elem_type, infer_field
@@ -32,11 +39,11 @@ from pyfory.lib.mmh3 import hash_buffer
 from pyfory.field import MAX_FIELD_ID
 
 
-# Constants from the specification
+# Constants from the Fory 2.0 specification
 SMALL_NUM_FIELDS_THRESHOLD = 0b11111
-REGISTER_BY_NAME_FLAG = 0b00100000
-COMPATIBLE_TYPEDEF_FLAG = 0b01000000
-STRUCT_TYPEDEF_FLAG = 0b10000000
+TYPE_DEF_FIELD_BEARING_FLAG = 0b10000000
+TYPE_DEF_IDENTITY_SHIFT = 5
+TYPE_DEF_IDENTITY_MASK = 0b11
 FIELD_NAME_SIZE_THRESHOLD = 0b1111  # 4-bit threshold for field names
 BIG_NAME_THRESHOLD = 0b111111  # 6-bit threshold for namespace/typename
 COMPRESS_META_FLAG = 0b1 << 8
@@ -78,64 +85,63 @@ TAG_ID_SIZE_THRESHOLD = 0b1111  # 4-bit threshold for tag IDs (0-14 inline, 15 =
 def is_struct_typedef_kind(type_id: int) -> bool:
     return type_id in {
         TypeId.STRUCT,
-        TypeId.COMPATIBLE_STRUCT,
+        TypeId.TYPED_STRUCT,
         TypeId.NAMED_STRUCT,
-        TypeId.NAMED_COMPATIBLE_STRUCT,
+        TypeId.COMPATIBLE_STRUCT,
     }
+
+
+def is_field_bearing_typedef_kind(type_id: int) -> bool:
+    return type_id == TypeId.COMPATIBLE_STRUCT
 
 
 def is_named_typedef_kind(type_id: int) -> bool:
     return type_id in {
         TypeId.NAMED_STRUCT,
-        TypeId.NAMED_COMPATIBLE_STRUCT,
         TypeId.NAMED_ENUM,
         TypeId.NAMED_EXT,
         TypeId.NAMED_UNION,
     }
 
 
-def xlang_non_struct_kind_code(type_id: int) -> int:
+def xlang_identity_only_kind_code(type_id: int) -> int:
     mapping = {
-        TypeId.ENUM: 0,
-        TypeId.NAMED_ENUM: 1,
-        TypeId.EXT: 2,
-        TypeId.NAMED_EXT: 3,
-        TypeId.TYPED_UNION: 4,
-        TypeId.NAMED_UNION: 5,
+        TypeId.NAMED_ENUM: 0,
+        TypeId.NAMED_STRUCT: 1,
+        TypeId.NAMED_EXT: 2,
+        TypeId.NAMED_UNION: 3,
     }
     try:
         return mapping[type_id]
     except KeyError as exc:
-        raise ValueError(f"Unsupported TypeDef kind {type_id}") from exc
+        raise ValueError(f"Unsupported identity-only TypeDef kind {type_id}") from exc
 
 
-def xlang_non_struct_type_id(kind_code: int) -> int:
+def xlang_identity_only_type_id(kind_code: int) -> int:
     mapping = {
-        0: TypeId.ENUM,
-        1: TypeId.NAMED_ENUM,
-        2: TypeId.EXT,
-        3: TypeId.NAMED_EXT,
-        4: TypeId.TYPED_UNION,
-        5: TypeId.NAMED_UNION,
+        0: TypeId.NAMED_ENUM,
+        1: TypeId.NAMED_STRUCT,
+        2: TypeId.NAMED_EXT,
+        3: TypeId.NAMED_UNION,
     }
     try:
         return mapping[kind_code]
     except KeyError as exc:
-        raise ValueError(f"Unsupported TypeDef kind code {kind_code}") from exc
+        raise ValueError(f"Unsupported identity-only TypeDef kind code {kind_code}") from exc
 
 
 def _normalize_user_type_id(type_id: int) -> int:
     if type_id in {
         TypeId.STRUCT,
+        TypeId.TYPED_STRUCT,
         TypeId.COMPATIBLE_STRUCT,
         TypeId.NAMED_STRUCT,
-        TypeId.NAMED_COMPATIBLE_STRUCT,
         TypeId.UNKNOWN,
     }:
         return TypeId.STRUCT
-    if type_id in {TypeId.ENUM, TypeId.NAMED_ENUM}:
+    if type_id in {TypeId.ENUM, TypeId.TYPED_ENUM, TypeId.NAMED_ENUM}:
         return TypeId.ENUM
-    if type_id in {TypeId.EXT, TypeId.NAMED_EXT}:
+    if type_id in {TypeId.EXT, TypeId.TYPED_EXT, TypeId.NAMED_EXT}:
         return TypeId.EXT
     if type_id in {TypeId.UNION, TypeId.TYPED_UNION, TypeId.NAMED_UNION}:
         return TypeId.UNION
@@ -170,17 +176,42 @@ class TypeDef:
         encoded: bytes = None,
         is_compressed: bool = False,
         user_type_id: int = NO_USER_TYPE_ID,
+        identity_kind: int = None,
     ):
         self.namespace = namespace
         self.typename = typename
         self.cls = cls
         self.type_id = type_id
         self.user_type_id = user_type_id
+        if identity_kind is None:
+            if is_named_typedef_kind(type_id):
+                identity_kind = IdentityKind.BY_NAME
+            elif user_type_id not in {None, NO_USER_TYPE_ID}:
+                identity_kind = IdentityKind.BY_ID
+            else:
+                identity_kind = IdentityKind.UNBOUND
+        self.identity_kind = identity_kind
         self.fields = fields
         self.encoded = encoded
         self.is_compressed = is_compressed
+        if type(encoded) is bytes and len(encoded) >= 8:
+            self.header_hash = _typedef_hash_key(int.from_bytes(encoded[:8], "little", signed=True))
+        else:
+            self.header_hash = 0
 
-    def create_fields_serializer(self, resolver, resolved_field_names=None, local_field_types=None):
+    def is_isomorphic_to(self, other: "TypeDef") -> bool:
+        if other is None or self.type_id != other.type_id or len(self.fields) != len(other.fields):
+            return False
+        for rf, lf in zip(self.fields, other.fields):
+            if rf.tag_id != lf.tag_id:
+                return False
+            if rf.tag_id < 0 and rf.name != lf.name and _snake_to_camel(rf.name) != lf.name:
+                return False
+            if not _isomorphic_field_type_match(rf.field_type, lf.field_type):
+                return False
+        return True
+
+    def create_fields_serializer(self, resolver, resolved_field_names=None, local_field_types=None, target_cls=None):
         """Create serializers for each field.
 
         Args:
@@ -188,10 +219,12 @@ class TypeDef:
             resolved_field_names: Optional list of resolved field names (for TAG_ID encoding).
                                   If None, uses field_info.name directly.
             local_field_types: Optional precomputed local field type map.
+            target_cls: Optional concrete target class overriding self.cls.
         """
+        cls = target_cls if target_cls is not None else self.cls
         field_types = local_field_types
         if field_types is None:
-            field_types = infer_field_types(self.cls, field_nullable=resolver.field_nullable)
+            field_types = infer_field_types(cls, field_nullable=resolver.field_nullable)
         serializers = []
         for i, field_info in enumerate(self.fields):
             # Use resolved name if provided, otherwise use original name
@@ -203,11 +236,11 @@ class TypeDef:
     def get_field_names(self):
         return [field_info.name for field_info in self.fields]
 
-    def _resolve_field_names_from_tag_ids(self):
+    def _resolve_field_names_from_tag_ids(self, target_cls=None):
         """Resolve actual field names from TAG_ID encoding or wire field names.
 
         When TAG_ID encoding is used, field names in the TypeDef are placeholders like "__tag_N__".
-        This method looks up the registered class's field metadata to find the actual field names
+        This method looks up the target class's field metadata to find the actual field names
         that correspond to each tag_id.
 
         For field name encoding (non-TAG_ID), the wire field name may be in snake_case
@@ -220,11 +253,13 @@ class TypeDef:
         import dataclasses
         from pyfory.field import extract_field_meta
 
+        cls = target_cls if target_cls is not None else self.cls
+
         # Build tag_id -> actual field name mapping from the class
         tag_id_to_field_name = {}
         class_field_names = set()
-        if dataclasses.is_dataclass(self.cls):
-            for dc_field in dataclasses.fields(self.cls):
+        if cls is not None and dataclasses.is_dataclass(cls):
+            for dc_field in dataclasses.fields(cls):
                 class_field_names.add(dc_field.name)
                 meta = extract_field_meta(dc_field)
                 if meta is not None and meta.id >= 0:
@@ -252,33 +287,38 @@ class TypeDef:
                         resolved_names.append(wire_name)
         return resolved_names
 
-    def create_serializer(self, resolver):
-        if not is_struct_typedef_kind(self.type_id):
+    def create_serializer(self, resolver, target_cls=None, type_hints_override=None):
+        cls = target_cls if target_cls is not None else self.cls
+        if not is_field_bearing_typedef_kind(self.type_id):
+            if cls is not None:
+                return resolver.get_type_info(cls).serializer
             if is_named_typedef_kind(self.type_id):
-                try:
-                    return resolver.get_type_info_by_name(self.namespace, self.typename).serializer
-                except Exception:
-                    if self.type_id == TypeId.NAMED_ENUM:
-                        from pyfory.serializer import NonExistEnumSerializer
+                typeinfo = resolver.get_type_info_by_name(self.namespace, self.typename)
+                if typeinfo is not None:
+                    return typeinfo.serializer
+                if self.type_id == TypeId.NAMED_ENUM:
+                    from pyfory.serializer import NonExistEnumSerializer
 
-                        return NonExistEnumSerializer(resolver)
-                    raise
+                    return NonExistEnumSerializer(resolver)
+                name = f"{self.namespace}.{self.typename}" if self.namespace else self.typename
+                raise ValueError(f"TypeDef {name} is not registered")
             return resolver.get_type_info_by_id(self.type_id, user_type_id=self.user_type_id).serializer
         from pyfory.struct import DataClassSerializer, UnknownStruct, UnknownStructSerializer
         from pyfory.struct import FieldInfo as StructFieldInfo
         from pyfory.type_util import get_type_hints, unwrap_optional
 
-        if self.cls is UnknownStruct:
+        if cls is UnknownStruct:
             return UnknownStructSerializer(resolver, self)
 
         # Resolve actual field names from TAG_ID encoding if needed
-        field_names = self._resolve_field_names_from_tag_ids()
+        field_names = self._resolve_field_names_from_tag_ids(target_cls=cls)
 
-        local_field_infos = build_field_infos(resolver, self.cls)
+        local_field_infos = build_field_infos(resolver, cls, type_hints_override=type_hints_override)
         local_infos_by_name = {field_info.name: field_info for field_info in local_field_infos}
         local_infos_by_tag = {field_info.tag_id: field_info for field_info in local_field_infos if field_info.tag_id >= 0}
-        local_field_types = infer_field_types(self.cls, field_nullable=resolver.field_nullable)
-        type_hints = get_type_hints(self.cls)
+        local_field_types = infer_field_types(cls, field_nullable=resolver.field_nullable, type_hints_override=type_hints_override)
+        type_hints = type_hints_override if type_hints_override is not None else get_type_hints(cls)
+        unknown_struct_typeinfo = resolver.get_type_info(UnknownStruct, create=False)
         runtime_field_infos = []
         for i, field_info in enumerate(self.fields):
             resolved_name = field_names[i]
@@ -295,6 +335,7 @@ class TypeDef:
                 from pyfory.error import TypeNotCompatibleError
 
                 raise TypeNotCompatibleError(f"Compatible field {resolved_name!r} cannot be read as local field {local_info.name!r}")
+            for_skip = local_info is None or not can_assign
             type_hint = type_hints.get(resolved_name, typing.Any)
             unwrapped_type, _ = unwrap_optional(type_hint, field_nullable=resolver.field_nullable)
             serializer = _create_compatible_field_serializer(
@@ -303,8 +344,16 @@ class TypeDef:
                 type_hint,
                 field_info.field_type,
                 local_info.field_type if local_info is not None else None,
-                local_field_types.get(resolved_name, None),
+                None if for_skip else local_field_types.get(resolved_name, None),
+                for_skip=for_skip,
             )
+            expected_typeinfo = None
+            is_dynamic = is_polymorphic_type(field_info.field_type.type_id)
+            if is_dynamic:
+                if for_skip:
+                    expected_typeinfo = unknown_struct_typeinfo
+                elif unwrapped_type is not typing.Any and unwrapped_type is not object:
+                    expected_typeinfo = resolver.resolve_field_target_type_info(unwrapped_type)
             runtime_field_infos.append(
                 StructFieldInfo(
                     name=resolved_name,
@@ -313,7 +362,7 @@ class TypeDef:
                     tag_id=field_info.tag_id,
                     nullable=field_info.field_type.is_nullable,
                     ref=field_info.field_type.is_tracking_ref,
-                    dynamic=is_polymorphic_type(field_info.field_type.type_id),
+                    dynamic=is_dynamic,
                     runtime_ref_tracking=field_info.field_type.is_tracking_ref,
                     type_id=field_info.field_type.type_id,
                     serializer=serializer,
@@ -321,20 +370,22 @@ class TypeDef:
                     field_type=field_info.field_type,
                     assign=can_assign,
                     validation_field_type=validation_field_type,
+                    expected_typeinfo=expected_typeinfo,
                 )
             )
 
         return DataClassSerializer(
             resolver,
-            self.cls,
+            cls,
             field_infos=runtime_field_infos,
             fields_from_typedef=True,
+            type_hints_override=type_hints_override,
         )
 
     def __repr__(self):
         return (
             f"TypeDef(namespace={self.namespace}, typename={self.typename}, cls={self.cls}, "
-            f"type_id={self.type_id}, user_type_id={self.user_type_id}, "
+            f"type_id={self.type_id}, identity_kind={self.identity_kind}, user_type_id={self.user_type_id}, "
             f"fields={self.fields}, is_compressed={self.is_compressed})"
         )
 
@@ -455,7 +506,7 @@ class FieldType:
                 user_type_id=user_type_id,
             )
 
-    def create_serializer(self, resolver, type_):
+    def create_serializer(self, resolver, type_, for_skip: bool = False):
         # Handle list wrapper
         if isinstance(type_, list):
             type_ = type_[0]
@@ -482,24 +533,23 @@ class FieldType:
                 return None
         # Types that need to be handled dynamically during deserialization
         # For these types, we don't know the concrete type at compile time
-        if self.type_id in [
+        if self.type_id in (
             TypeId.EXT,
+            TypeId.TYPED_EXT,
             TypeId.NAMED_EXT,
             TypeId.STRUCT,
+            TypeId.TYPED_STRUCT,
             TypeId.NAMED_STRUCT,
             TypeId.COMPATIBLE_STRUCT,
-            TypeId.NAMED_COMPATIBLE_STRUCT,
             TypeId.UNKNOWN,
-        ]:
+        ):
             if type_ is None:
                 return None
+            target_info = resolver.resolve_field_target_type_info(type_)
+            return None if target_info is None else target_info.serializer
+        if is_enum_type(self.type_id):
             try:
-                return resolver.get_type_info(cls=type_).serializer
-            except Exception:
-                return None
-        if self.type_id in [TypeId.ENUM]:
-            try:
-                if issubclass(type_, enum.Enum):
+                if isinstance(type_, type) and issubclass(type_, enum.Enum):
                     return resolver.get_type_info(cls=type_).serializer
             except Exception:
                 pass
@@ -517,12 +567,7 @@ class FieldType:
         )
 
 
-_COMPATIBLE_MAP_CHILD_TYPES = frozenset(
-    (
-        TypeId.COMPATIBLE_STRUCT,
-        TypeId.NAMED_COMPATIBLE_STRUCT,
-    )
-)
+_COMPATIBLE_MAP_CHILD_TYPES = frozenset((TypeId.COMPATIBLE_STRUCT,))
 
 
 class CollectionFieldType(FieldType):
@@ -537,7 +582,7 @@ class CollectionFieldType(FieldType):
         super().__init__(type_id, is_monomorphic, is_nullable, is_tracking_ref)
         self.element_type = element_type
 
-    def create_serializer(self, resolver, type_):
+    def create_serializer(self, resolver, type_, for_skip: bool = False):
         from pyfory.serializer import ListSerializer, SetSerializer, TupleSerializer
 
         declared_root_type = type_
@@ -550,22 +595,30 @@ class CollectionFieldType(FieldType):
                 elem_type = extra[0] if extra else None
         elif type_ and not isinstance(type_, ArrayMeta) and len(type_) >= 2:
             elem_type = type_[1]
-        elem_serializer = self.element_type.create_serializer(resolver, elem_type)
+        elem_serializer = self.element_type.create_serializer(resolver, elem_type, for_skip=for_skip)
+        elem_type_info = None
+        if for_skip and elem_serializer is None:
+            from pyfory.struct import UnknownStruct
+
+            elem_type_info = resolver.get_type_info(UnknownStruct, create=False)
+        elif elem_type is not None:
+            unwrapped_elem = elem_type[0] if isinstance(elem_type, list) else elem_type
+            elem_type_info = resolver.resolve_field_target_type_info(unwrapped_elem)
         elem_override = getattr(self.element_type, "tracking_ref_override", None)
         if self.type_id == TypeId.LIST:
             if declared_root_type in (tuple, typing.Tuple):
-                return TupleSerializer(resolver, tuple, elem_serializer, elem_override)
+                return TupleSerializer(resolver, tuple, elem_serializer, elem_override, elem_type_info=elem_type_info)
             if declared_root_type in (abc.Sequence, abc.MutableSequence):
                 from pyfory.collection import SequenceSerializer
 
-                return SequenceSerializer(resolver, list, elem_serializer, elem_override)
-            return ListSerializer(resolver, list, elem_serializer, elem_override)
+                return SequenceSerializer(resolver, list, elem_serializer, elem_override, elem_type_info=elem_type_info)
+            return ListSerializer(resolver, list, elem_serializer, elem_override, elem_type_info=elem_type_info)
         elif self.type_id == TypeId.SET:
             if declared_root_type in (abc.Set, abc.MutableSet):
                 from pyfory.collection import SetCollectionSerializer
 
-                return SetCollectionSerializer(resolver, set, elem_serializer, elem_override)
-            return SetSerializer(resolver, set, elem_serializer, elem_override)
+                return SetCollectionSerializer(resolver, set, elem_serializer, elem_override, elem_type_info=elem_type_info)
+            return SetSerializer(resolver, set, elem_serializer, elem_override, elem_type_info=elem_type_info)
         else:
             raise ValueError(f"Unknown collection type: {self.type_id}")
 
@@ -584,14 +637,31 @@ class MapFieldType(FieldType):
         self.key_type = key_type
         self.value_type = value_type
 
-    def create_serializer(self, resolver, type_):
+    def create_serializer(self, resolver, type_, for_skip: bool = False):
         key_type, value_type = None, None
         if type_ and len(type_) >= 2:
             key_type = type_[1]
         if type_ and len(type_) >= 3:
             value_type = type_[2]
-        key_serializer = self.key_type.create_serializer(resolver, key_type)
-        value_serializer = self.value_type.create_serializer(resolver, value_type)
+        key_serializer = self.key_type.create_serializer(resolver, key_type, for_skip=for_skip)
+        value_serializer = self.value_type.create_serializer(resolver, value_type, for_skip=for_skip)
+        key_type_info = None
+        value_type_info = None
+        if for_skip:
+            from pyfory.struct import UnknownStruct
+
+            skip_info = resolver.get_type_info(UnknownStruct, create=False)
+            if key_serializer is None:
+                key_type_info = skip_info
+            if value_serializer is None:
+                value_type_info = skip_info
+        else:
+            if key_type is not None:
+                unwrapped_key = key_type[0] if isinstance(key_type, list) else key_type
+                key_type_info = resolver.resolve_field_target_type_info(unwrapped_key)
+            if value_type is not None:
+                unwrapped_val = value_type[0] if isinstance(value_type, list) else value_type
+                value_type_info = resolver.resolve_field_target_type_info(unwrapped_val)
         # The outer TypeDef records only the nested user-type kind, not its
         # schema version. Compatible map chunks must therefore carry child
         # TypeInfo so the reader selects the matching remote schema codec.
@@ -614,6 +684,8 @@ class MapFieldType(FieldType):
             value_override,
             key_write_type_info,
             value_write_type_info,
+            key_type_info=key_type_info,
+            value_type_info=value_type_info,
         )
 
     def __repr__(self):
@@ -640,7 +712,7 @@ class DynamicFieldType(FieldType):
             user_type_id=user_type_id,
         )
 
-    def create_serializer(self, resolver, type_):
+    def create_serializer(self, resolver, type_, for_skip: bool = False):
         # For dynamic field types (UNKNOWN, STRUCT, etc.), default to None so
         # type info is written/read at runtime for cross-language compatibility.
         # Exception: union fields are declared, so we should use the union serializer
@@ -652,7 +724,7 @@ class DynamicFieldType(FieldType):
             they are not dynamic field types"
         )
         if self.type_id != TypeId.UNKNOWN:
-            return FieldType.create_serializer(self, resolver, type_)
+            return FieldType.create_serializer(self, resolver, type_, for_skip=for_skip)
         return None
 
     def __repr__(self):
@@ -745,6 +817,26 @@ def _remote_list_to_local_array_allowed(remote_field_type: FieldType, local_fiel
         and local_field_type.type_id in _ARRAY_TYPE_IDS
         and _list_array_element_type_matches(remote_field_type, local_field_type, require_unframed_element=True)
     )
+
+
+def _isomorphic_field_type_match(remote_field_type: FieldType, local_field_type: FieldType) -> bool:
+    if (
+        remote_field_type.is_nullable != local_field_type.is_nullable
+        or remote_field_type.is_tracking_ref != local_field_type.is_tracking_ref
+        or remote_field_type.type_id != local_field_type.type_id
+    ):
+        return False
+    remote_type_id = remote_field_type.type_id
+    if remote_type_id in (TypeId.LIST, TypeId.SET):
+        return _isomorphic_field_type_match(
+            remote_field_type.element_type,
+            local_field_type.element_type,
+        )
+    if remote_type_id == TypeId.MAP:
+        return _isomorphic_field_type_match(remote_field_type.key_type, local_field_type.key_type) and _isomorphic_field_type_match(
+            remote_field_type.value_type, local_field_type.value_type
+        )
+    return True
 
 
 def _exact_field_type_match(remote_field_type: FieldType, local_field_type: FieldType) -> bool:
@@ -857,6 +949,7 @@ def _create_compatible_field_serializer(
     remote_field_type: FieldType,
     local_field_type: typing.Optional[FieldType],
     local_declared_type,
+    for_skip: bool = False,
 ):
     if _is_root_list_array_shape_pair(remote_field_type, local_field_type) and not _is_root_list_array_pair(
         remote_field_type,
@@ -878,7 +971,7 @@ def _create_compatible_field_serializer(
 
         if remote_field_type.type_id == TypeId.LIST:
             if not _remote_list_to_local_array_allowed(remote_field_type, local_field_type):
-                return remote_field_type.create_serializer(resolver, local_declared_type)
+                return remote_field_type.create_serializer(resolver, local_declared_type, for_skip=for_skip)
             target_serializer = _create_local_typehint_serializer(resolver, field_name, type_hint)
             if target_serializer is None:
                 wrapper_type = fory_array_wrapper_type(local_field_type.type_id)
@@ -888,7 +981,7 @@ def _create_compatible_field_serializer(
                     local_field_type.type_id,
                     field_name,
                 )
-            elem_serializer = remote_field_type.element_type.create_serializer(resolver, None)
+            elem_serializer = remote_field_type.element_type.create_serializer(resolver, None, for_skip=for_skip)
             return CompatibleListToArrayFieldSerializer(
                 resolver,
                 target_serializer,
@@ -926,8 +1019,8 @@ def _create_compatible_field_serializer(
             and supports_compatible_scalar_conversion(remote_field_type.type_id, local_field_type.type_id)
         ):
             if _can_direct_read_integer_scalar(remote_field_type, local_field_type):
-                return remote_field_type.create_serializer(resolver, local_declared_type)
-            remote_serializer = remote_field_type.create_serializer(resolver, local_declared_type)
+                return remote_field_type.create_serializer(resolver, local_declared_type, for_skip=for_skip)
+            remote_serializer = remote_field_type.create_serializer(resolver, local_declared_type, for_skip=for_skip)
             return CompatibleScalarFieldSerializer(
                 resolver,
                 remote_serializer,
@@ -935,7 +1028,7 @@ def _create_compatible_field_serializer(
                 local_field_type.type_id,
                 field_name,
             )
-    return remote_field_type.create_serializer(resolver, local_declared_type)
+    return remote_field_type.create_serializer(resolver, local_declared_type, for_skip=for_skip)
 
 
 _SIGNED_INT8_TYPE_IDS = frozenset((TypeId.INT8,))
@@ -1231,7 +1324,7 @@ def _coerce_assignable_value(value, local_field_type: FieldType, completed):
     return result
 
 
-def build_field_infos(type_resolver, cls):
+def build_field_infos(type_resolver, cls, type_hints_override=None):
     """Build field information for the class.
 
     Extracts field metadata from pyfory.field() if present, including tag_id,
@@ -1242,10 +1335,10 @@ def build_field_infos(type_resolver, cls):
     from pyfory.field import extract_field_meta
     import dataclasses
 
-    field_names = get_field_names(cls)
     from pyfory.type_util import get_type_hints
 
-    type_hints = get_type_hints(cls)
+    type_hints = type_hints_override if type_hints_override is not None else get_type_hints(cls)
+    field_names = get_field_names(cls, type_hints=type_hints)
 
     # Extract field metadata from dataclass fields if available
     field_metas = {}
@@ -1302,7 +1395,7 @@ def build_field_infos(type_resolver, cls):
         field_info = FieldInfo(field_name, field_type, cls.__name__, tag_id)
         field_infos.append(field_info)
 
-    field_types = infer_field_types(cls, field_nullable=field_nullable)
+    field_types = infer_field_types(cls, field_nullable=field_nullable, type_hints_override=type_hints_override)
     serializers = [field_info.field_type.create_serializer(type_resolver, field_types.get(field_info.name, None)) for field_info in field_infos]
 
     # Get just the field names for sorting
@@ -1362,10 +1455,10 @@ def build_field_type_from_type_ids_with_ref(
     type_id = type_ids[0]
     if type_id is None:
         type_id = TypeId.UNKNOWN
-    if type_id == TypeId.NAMED_ENUM:
-        type_id = TypeId.ENUM
-    if type_id in (TypeId.NAMED_UNION, TypeId.TYPED_UNION):
-        type_id = TypeId.UNION
+    # Fory 2.0 FieldType strips registration identity (TYPED_*/NAMED_* -> base)
+    # while preserving COMPATIBLE_STRUCT vs STRUCT so registered/unregistered
+    # TypeDefs produce identical field descriptors and schema hashes.
+    type_id = strip_user_type_identity(type_id)
     assert type_id >= 0, f"Unknown type: {type_id} for field: {field_name}"
     morphic = not is_polymorphic_type(type_id)
     if type_id in [TypeId.SET, TypeId.LIST]:
@@ -1444,14 +1537,12 @@ def build_field_type_from_type_ids_with_ref(
         if value_ref_override is not None:
             value_type.tracking_ref_override = value_ref_override
         return MapFieldType(type_id, morphic, is_nullable, is_tracking_ref, key_type, value_type)
-    elif type_id in [
+    elif type_id in (
         TypeId.UNKNOWN,
         TypeId.EXT,
         TypeId.STRUCT,
-        TypeId.NAMED_STRUCT,
         TypeId.COMPATIBLE_STRUCT,
-        TypeId.NAMED_COMPATIBLE_STRUCT,
-    ]:
+    ):
         return DynamicFieldType(type_id, False, is_nullable, is_tracking_ref, user_type_id=NO_USER_TYPE_ID)
     else:
         if type_id <= 0 or type_id >= TypeId.BOUND:
@@ -1483,10 +1574,7 @@ def build_field_type_from_type_ids(type_resolver, field_name: str, type_ids, vis
     type_id = type_ids[0]
     if type_id is None:
         type_id = TypeId.UNKNOWN
-    if type_id == TypeId.NAMED_ENUM:
-        type_id = TypeId.ENUM
-    if type_id in (TypeId.NAMED_UNION, TypeId.TYPED_UNION):
-        type_id = TypeId.UNION
+    type_id = strip_user_type_identity(type_id)
     assert type_id >= 0, f"Unknown type: {type_id} for field: {field_name}"
     morphic = not is_polymorphic_type(type_id)
     if type_id in [TypeId.SET, TypeId.LIST]:
@@ -1544,14 +1632,12 @@ def build_field_type_from_type_ids(type_resolver, field_name: str, type_ids, vis
             type_hint=value_hint,
         )
         return MapFieldType(type_id, morphic, is_nullable, tracking_ref, key_type, value_type)
-    elif type_id in [
+    elif type_id in (
         TypeId.UNKNOWN,
         TypeId.EXT,
         TypeId.STRUCT,
-        TypeId.NAMED_STRUCT,
         TypeId.COMPATIBLE_STRUCT,
-        TypeId.NAMED_COMPATIBLE_STRUCT,
-    ]:
+    ):
         return DynamicFieldType(type_id, False, is_nullable, tracking_ref, user_type_id=NO_USER_TYPE_ID)
     else:
         if type_id <= 0 or type_id >= TypeId.BOUND:

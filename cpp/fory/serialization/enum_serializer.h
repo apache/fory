@@ -68,17 +68,14 @@ struct Serializer<E, std::enable_if_t<std::is_enum_v<E>>> {
   }
 
   static inline void write_type_info(WriteContext &ctx) {
-    // Use compile-time type lookup for faster enum type info writing
-    ctx.write_enum_type_info<E>();
+    auto res = ctx.write_enum_type_info<E>();
+    if (FORY_PREDICT_FALSE(!res.ok())) {
+      ctx.set_error(std::move(res).error());
+    }
   }
 
   static inline void read_type_info(ReadContext &ctx) {
-    auto type_info_res = ctx.read_enum_type_info(
-        std::type_index(typeid(E)), static_cast<uint32_t>(type_id));
-    if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
-      ctx.set_error(std::move(type_info_res).error());
-      return;
-    }
+    ctx.read_enum_type_info_for<E>(ctx.error());
   }
 
   static inline void write(E value, WriteContext &ctx, RefMode ref_mode,

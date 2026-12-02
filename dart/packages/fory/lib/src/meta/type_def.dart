@@ -20,16 +20,29 @@
 import 'dart:typed_data';
 
 import 'package:fory/src/meta/field_info.dart';
+import 'package:fory/src/meta/meta_string.dart';
 import 'package:fory/src/types/int64.dart';
+
+enum TypeIdentityKind { unbound, byId, byName }
 
 final class TypeDef {
   final bool evolving;
+  final int wireTypeId;
+  final TypeIdentityKind identityKind;
+  final int? userTypeId;
+  final EncodedMetaString? encodedNamespace;
+  final EncodedMetaString? encodedTypeName;
   final List<FieldInfo> fields;
   final Int64 header;
   final Uint8List encoded;
 
   const TypeDef({
     required this.evolving,
+    required this.wireTypeId,
+    required this.identityKind,
+    required this.userTypeId,
+    required this.encodedNamespace,
+    required this.encodedTypeName,
     required this.fields,
     required this.header,
     required this.encoded,

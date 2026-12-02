@@ -39,6 +39,12 @@ impl ForySerializer {
         Self { writer, reader }
     }
 
+    pub fn new_unregistered() -> Self {
+        let writer = Fory::builder().xlang(true).compatible(true).build();
+        let reader = Fory::builder().xlang(true).compatible(true).build();
+        Self { writer, reader }
+    }
+
     pub fn deserialize_value<T>(&self, data: &[u8]) -> Result<T, BoxError>
     where
         T: ForyValueSerializer<Target = T>,

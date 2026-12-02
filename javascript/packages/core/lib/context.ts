@@ -25,10 +25,11 @@ import {
   checkedTypeMetaWireTypeIdSymbol,
   InnerFieldInfo,
   localTypeMetaSymbol,
+  stripFieldTypeId,
   TypeMeta,
 } from "./meta/TypeMeta";
 import { Type, TypeInfo } from "./typeInfo";
-import { Config, RefFlags, Serializer, TypeId } from "./type";
+import { Config, RefFlags, Serializer, TypeId, TypeIdentityKind } from "./type";
 import { markCompatibleCollectionArrayRead } from "./gen/collection";
 import {
   isCompatibleScalarPair,
@@ -41,19 +42,37 @@ type TypeResolverLike = {
   config: Config;
   trackingRef: boolean;
   computeTypeId(typeInfo: TypeInfo): number;
+  getSerializerByTypeInfo(typeInfo: TypeInfo): Serializer | undefined;
   getSerializerById(id: number, userTypeId?: number): Serializer | undefined;
   getSerializerByName(name: string): Serializer | undefined;
   getSerializerByData(value: any): Serializer | null | undefined;
   isCompatible(): boolean;
   generateReadSerializer(typeInfo: TypeInfo): Serializer;
   regenerateReadSerializer(typeInfo: TypeInfo): Serializer;
-  getUnknownStructSerializer(typeMeta?: TypeMeta, wireTypeId?: number): Serializer;
+  getUnknownStructSerializer(
+    typeMeta?: TypeMeta,
+    wireTypeId?: number,
+    allowSkipUnbound?: boolean,
+  ): Serializer;
+  getSkipContainerSerializer(typeId: number): Serializer | undefined;
 };
 
-type CompatibleReadSerializerCacheEntry = {
-  localHash: number;
+const adaptedSerializersSymbol = Symbol("adaptedSerializers");
+const NOT_ADAPTED = Symbol("notAdapted");
+
+type AdaptedSerializerEntry = {
+  typeMeta: TypeMeta;
+  serializer: Serializer | undefined;
+};
+
+type TargetTypeMeta = TypeMeta & {
+  [adaptedSerializersSymbol]?: AdaptedSerializerEntry[];
+};
+
+type CompatibleAdaptationSlot = {
   owner: TypeMeta;
-  serializer: Serializer;
+  serializer: Serializer | undefined;
+  extra?: WeakMap<TypeMeta, Serializer | undefined>;
 };
 
 type LocalTypeMetaOwner = {
@@ -261,9 +280,16 @@ export class RefReader {
   }
 
   getReadRef(refId: number) {
-    // Missing compatible structs may surface as null field values, but they are
-    // not published as reference targets; keep this hot path as a direct lookup.
+    if (!(refId >= 0 && refId < this.readObjects.length)) {
+      this.throwInvalidRefId(refId);
+    }
     return this.readObjects[refId];
+  }
+
+  private throwInvalidRefId(refId: number): never {
+    throw new Error(
+      `Invalid reference id ${refId}; readObjects length is ${this.readObjects.length}`,
+    );
   }
 
   readRefFlag() {
@@ -551,6 +577,7 @@ export class WriteContext {
 export class ReadContext {
   private static readonly MIN_REMOTE_TYPE_META_LIMIT = 8192;
   private static readonly MAX_REMOTE_TYPE_KEYS = 8192;
+  private static readonly MAX_ANONYMOUS_SCHEMA_VERSIONS = 64;
 
   readonly reader: BinaryReader;
   readonly refReader: RefReader;
@@ -560,10 +587,14 @@ export class ReadContext {
   /** Persistent checked cache keyed by the 52-bit TypeMeta header hash. */
   private typeMetaCache: Map<number, TypeMeta> = new Map();
   private totalAcceptedSchemaVersions = 0;
+  private anonymousUnboundSchemaVersions = 0;
   private cachedTypeMeta: TypeMeta | undefined;
   // Derived serializers follow their metadata owner's lifetime, so overflow schemas
   // cannot accumulate in a persistent hash-indexed cache across roots.
-  private compatibleReadSerializers = new WeakMap<TypeMeta, CompatibleReadSerializerCacheEntry>();
+  private compatibleReadSerializers = new WeakMap<TypeMeta, CompatibleAdaptationSlot>();
+  private unboundSkipSerializers = new WeakMap<TypeMeta, Serializer>();
+  private unboundTargetIds = new WeakMap<TypeMeta, number>();
+  private nextUnboundTargetId = 0;
 
   private _depth = 0;
   private _maxDepth: number;
@@ -711,33 +742,156 @@ export class ReadContext {
     // marker must neither skip a slot nor overwrite metadata already bound.
     const expected = this.typeMeta.length;
     if (dynamicTypeId !== expected) {
-      throw new Error(`Invalid new TypeMeta index ${dynamicTypeId}; expected ${expected}`);
+      this.throwInvalidNewTypeMetaIndex(dynamicTypeId);
     }
+  }
+
+  private throwInvalidNewTypeMetaIndex(dynamicTypeId: number): never {
+    throw new Error(
+      `Invalid new TypeMeta index ${dynamicTypeId}; expected ${this.typeMeta.length}`,
+    );
+  }
+
+  private throwMissingLocalTypeMeta(): never {
+    throw new Error("compatible serializer is missing its local TypeMeta owner");
+  }
+
+  throwUnexpectedWireTypeId(expectedTypeId: number, actualTypeId?: number): never {
+    throw new Error(
+      actualTypeId === undefined
+        ? `Unexpected wire type id: expected ${expectedTypeId}`
+        : `Unexpected wire type id: expected ${expectedTypeId}, got ${actualTypeId}`,
+    );
+  }
+
+  readAsymmetricNonEvolvingTypeInfo(
+    wireTypeId: number,
+    expectedTypeId: number,
+    expectedIdentityKind: number,
+  ) {
+    if (
+      wireTypeId === TypeId.COMPATIBLE_STRUCT ||
+      expectedTypeId === TypeId.COMPATIBLE_STRUCT ||
+      this.canonicalTypeId(wireTypeId) !== this.canonicalTypeId(expectedTypeId)
+    ) {
+      this.throwUnexpectedWireTypeId(expectedTypeId, wireTypeId);
+    }
+    if (TypeId.isUnboundType(wireTypeId)) {
+      return;
+    }
+    if (TypeId.needsUserTypeId(wireTypeId)) {
+      const wireUserTypeId = this.reader.readVarUint32Small7();
+      if (expectedIdentityKind === TypeIdentityKind.UNBOUND) {
+        return;
+      }
+      throw new Error(
+        `Type identity mismatch: expected type ${expectedTypeId}, got type ${wireTypeId} userTypeId ${wireUserTypeId}`,
+      );
+    }
+    if (TypeId.isNamedType(wireTypeId)) {
+      if (expectedIdentityKind === TypeIdentityKind.UNBOUND) {
+        if (this.isCompatible()) {
+          this.readIdentityOnlyTypeMetaForUnboundTarget(wireTypeId);
+        } else {
+          this.readNamespace();
+          this.readTypeName();
+        }
+        return;
+      }
+      throw new Error(
+        `Type identity mismatch: expected type ${expectedTypeId}, got named type ${wireTypeId}`,
+      );
+    }
+    this.throwUnexpectedWireTypeId(expectedTypeId, wireTypeId);
+  }
+
+  private readIdentityOnlyTypeMetaForUnboundTarget(expectedWireTypeId: number) {
+    const idOrLen = this.reader.readVarUInt32();
+    if (idOrLen & 1) {
+      const typeMeta = this.readTypeMetaRef(idOrLen);
+      if (typeMeta.getTypeId() !== expectedWireTypeId) {
+        this.throwTypeMetaWireType(expectedWireTypeId, typeMeta.getTypeId());
+      }
+      return;
+    }
+    const dynamicTypeId = idOrLen >> 1;
+    this.checkNewTypeMetaIndex(dynamicTypeId);
+    const headerLow = this.reader.readUint32();
+    const headerHigh = this.reader.readUint32();
+    const headerHash = ReadContext.typeMetaHeaderHash(headerLow, headerHigh);
+    const cachedTypeMeta =
+      this.findCachedTypeMeta(headerHash) ?? this.typeMetaCache.get(headerHash);
+    if (cachedTypeMeta !== undefined && cachedTypeMeta.headerHash === headerHash) {
+      if (cachedTypeMeta.getTypeId() !== expectedWireTypeId) {
+        this.throwTypeMetaWireType(expectedWireTypeId, cachedTypeMeta.getTypeId());
+      }
+      TypeMeta.skipBodyByHeaderLow(this.reader, headerLow);
+      this.rememberTypeMeta(cachedTypeMeta);
+      this.typeMeta.push(cachedTypeMeta);
+      return;
+    }
+    const header = (BigInt(headerHigh) << 32n) | BigInt(headerLow);
+    let typeMeta = TypeMeta.fromBytesAfterHeader(
+      this.reader,
+      header,
+      this.typeResolver.config.maxTypeFields,
+      this.typeResolver.config.maxTypeMetaBytes,
+    );
+    if (typeMeta.getTypeId() !== expectedWireTypeId) {
+      this.throwTypeMetaWireType(expectedWireTypeId, typeMeta.getTypeId());
+    }
+    const localSerializer = this.serializerByTypeMeta(typeMeta);
+    const exactLocal = this.matchingLocalTypeMeta(localSerializer, headerHash);
+    if (exactLocal !== undefined) {
+      typeMeta = exactLocal;
+    } else {
+      const typeKey = this.typeMetaCacheKey(typeMeta);
+      if (localSerializer !== undefined) {
+        this.cacheTypeMeta(headerHash, typeMeta, typeKey, localSerializer, expectedWireTypeId);
+      } else if (typeKey !== undefined) {
+        this.publishToTypeMetaCache(headerHash, typeMeta, typeKey);
+      }
+    }
+    this.typeMeta.push(typeMeta);
   }
 
   private checkCompatibleTypeMetaOwner(typeMeta: TypeMeta, original?: Serializer) {
     if (original === undefined) {
       return;
     }
-    // This miss-only check binds newly validated metadata to the serializer
-    // owner declared by the current compatible read.
+    if (typeMeta.getTypeId() !== TypeId.COMPATIBLE_STRUCT) {
+      this.throwTypeMetaWireType(TypeId.COMPATIBLE_STRUCT, typeMeta.getTypeId());
+    }
+    const remoteIdentityKind = typeMeta.getIdentityKind();
     const expectedTypeInfo = original.getTypeInfo();
-    const expectedTypeId = original.getTypeId();
-    const ownerMatches = TypeId.isNamedType(expectedTypeId)
-      ? typeMeta.getNs() === expectedTypeInfo.namespace &&
-        typeMeta.getTypeName() === expectedTypeInfo.typeName
-      : typeMeta.getUserTypeId() === expectedTypeInfo.userTypeId;
-    if (typeMeta.getTypeId() !== expectedTypeId || !ownerMatches) {
-      const expectedOwner = TypeId.isNamedType(expectedTypeId)
-        ? `${expectedTypeInfo.namespace}$${expectedTypeInfo.typeName}`
-        : expectedTypeInfo.userTypeId;
-      const remoteOwner = TypeId.isNamedType(typeMeta.getTypeId())
-        ? `${typeMeta.getNs()}$${typeMeta.getTypeName()}`
-        : typeMeta.getUserTypeId();
+    const expectedIdentityKind = expectedTypeInfo.identityKind;
+    // Asymmetric binding: UNBOUND wire metadata adapts to any declared struct
+    // target, and an UNBOUND target accepts any wire COMPATIBLE_STRUCT identity.
+    if (
+      remoteIdentityKind === TypeIdentityKind.UNBOUND ||
+      expectedIdentityKind === TypeIdentityKind.UNBOUND
+    ) {
+      return;
+    }
+    const ownerMatches =
+      remoteIdentityKind === expectedIdentityKind &&
+      (expectedIdentityKind === TypeIdentityKind.BY_NAME
+        ? typeMeta.getNs() === expectedTypeInfo.namespace &&
+          typeMeta.getTypeName() === expectedTypeInfo.typeName
+        : typeMeta.getUserTypeId() === expectedTypeInfo.userTypeId);
+    if (!ownerMatches) {
+      const expectedOwner =
+        expectedIdentityKind === TypeIdentityKind.BY_NAME
+          ? `${expectedTypeInfo.namespace}$${expectedTypeInfo.typeName}`
+          : expectedTypeInfo.userTypeId;
+      const remoteOwner =
+        remoteIdentityKind === TypeIdentityKind.BY_NAME
+          ? `${typeMeta.getNs()}$${typeMeta.getTypeName()}`
+          : typeMeta.getUserTypeId();
       throw new Error(
-        `Compatible TypeMeta owner mismatch: expected type ${expectedTypeId} owner ${String(
+        `Compatible TypeMeta owner mismatch: expected identity ${expectedIdentityKind} owner ${String(
           expectedOwner,
-        )}, got type ${typeMeta.getTypeId()} owner ${String(remoteOwner)}`,
+        )}, got identity ${remoteIdentityKind} owner ${String(remoteOwner)}`,
       );
     }
   }
@@ -746,33 +900,32 @@ export class ReadContext {
     return this.readTypeMetaValue() as TypeMeta;
   }
 
-  private readTypeMetaSerializer(expectedWireTypeId: number): Serializer {
-    return this.readTypeMetaValue(expectedWireTypeId) as Serializer;
+  private readTypeMetaSerializer(expectedWireTypeId: number, allowSkipUnbound = false): Serializer {
+    return this.readTypeMetaValue(expectedWireTypeId, allowSkipUnbound) as Serializer;
   }
 
-  private readTypeMetaValue(expectedWireTypeId?: number): TypeMeta | Serializer {
+  private readTypeMetaValue(
+    expectedWireTypeId?: number,
+    allowSkipUnbound = false,
+  ): TypeMeta | Serializer {
     const idOrLen = this.reader.readVarUInt32();
     if (idOrLen & 1) {
       const typeMeta = this.readTypeMetaRef(idOrLen);
       return expectedWireTypeId === undefined
         ? typeMeta
-        : this.checkedTypeMetaSerializer(typeMeta, expectedWireTypeId);
+        : this.checkedTypeMetaSerializer(typeMeta, expectedWireTypeId, allowSkipUnbound);
     }
     const dynamicTypeId = idOrLen >> 1;
     this.checkNewTypeMetaIndex(dynamicTypeId);
     const headerLow = this.reader.readUint32();
     const headerHigh = this.reader.readUint32();
     const headerHash = ReadContext.typeMetaHeaderHash(headerLow, headerHigh);
-    if (expectedWireTypeId === undefined) {
-      return this.readTypeMetaFromHeader(headerLow, headerHigh, headerHash);
-    }
     return this.readTypeMetaFromHeader(
       headerLow,
       headerHigh,
       headerHash,
-      undefined,
-      undefined,
       expectedWireTypeId,
+      allowSkipUnbound,
     );
   }
 
@@ -892,40 +1045,307 @@ export class ReadContext {
   ): Serializer | undefined {
     const localTypeMeta = (original as LocalTypeMetaOwner)[localTypeMetaSymbol];
     if (localTypeMeta === undefined) {
-      throw new Error("compatible serializer is missing its local TypeMeta owner");
+      this.throwMissingLocalTypeMeta();
     }
     const idOrLen = this.reader.readVarUInt32();
-    let typeMeta: TypeMeta;
-    let remoteHash: number;
-    const fromRef = (idOrLen & 1) !== 0;
-    if (fromRef) {
-      typeMeta = this.typeMeta[idOrLen >> 1];
-      if (!typeMeta) {
-        throw new Error(`missing TypeMeta reference ${idOrLen >> 1}`);
+    if ((idOrLen & 1) !== 0) {
+      const refId = idOrLen >> 1;
+      const typeMeta = this.typeMeta[refId];
+      if (typeMeta === localTypeMeta) {
+        return undefined;
       }
-      remoteHash = typeMeta.headerHash!;
-    } else {
-      const dynamicTypeId = idOrLen >> 1;
-      this.checkNewTypeMetaIndex(dynamicTypeId);
-      const headerLow = this.reader.readUint32();
-      const headerHigh = this.reader.readUint32();
-      const headerHash = ReadContext.typeMetaHeaderHash(headerLow, headerHigh);
-      typeMeta = this.readTypeMetaFromHeader(
-        headerLow,
-        headerHigh,
-        headerHash,
-        localHash,
-        original,
-      );
-      remoteHash = headerHash;
+      return this.readCompatibleStructRefSlow(refId, typeMeta, localHash, original, localTypeMeta);
     }
-    if (localHash !== remoteHash) {
-      return this.checkedCompatibleReadSerializer(localHash, typeMeta, localTypeMeta);
+    const dynamicTypeId = idOrLen >> 1;
+    if (dynamicTypeId !== this.typeMeta.length) {
+      this.throwInvalidNewTypeMetaIndex(dynamicTypeId);
     }
-    if (fromRef) {
-      this.checkTypeMetaSerializer(typeMeta, original, "Compatible TypeMeta owner mismatch");
+    const headerLow = this.reader.readUint32();
+    const headerHigh = this.reader.readUint32();
+    const headerHash = headerHigh * 0x100000 + (headerLow >>> 12);
+    // L0 local fast path: concrete target TypeMeta hash matches directly.
+    if (localTypeMeta.headerHash === headerHash) {
+      TypeMeta.skipBodyByHeaderLow(this.reader, headerLow);
+      this.typeMeta.push(localTypeMeta);
+      return undefined;
+    }
+    return this.readCompatibleStructHeaderSlow(
+      headerLow,
+      headerHigh,
+      headerHash,
+      original,
+      localTypeMeta,
+    );
+  }
+
+  private readCompatibleStructRefSlow(
+    refId: number,
+    typeMeta: TypeMeta | undefined,
+    localHash: number,
+    original: Serializer,
+    localTypeMeta: TypeMeta,
+  ): Serializer | undefined {
+    if (!typeMeta) {
+      throw new Error(`missing TypeMeta reference ${refId}`);
+    }
+    const l2Hit = this.findTargetAdaptedByHash(localTypeMeta, typeMeta.headerHash!);
+    if (l2Hit !== undefined) {
+      return l2Hit.serializer;
+    }
+    const cached = this.lookupCompatibleAdaptation(typeMeta, localTypeMeta);
+    if (cached !== NOT_ADAPTED) {
+      return cached;
+    }
+    this.checkCompatibleTypeMetaOwner(typeMeta, original);
+    if (typeMeta.headerHash === localHash) {
+      return undefined;
+    }
+    const adapted = this.isIsomorphicStruct(typeMeta, original)
+      ? undefined
+      : this.generateTypeMetaSerializer(typeMeta, original);
+    this.storeCompatibleAdaptation(typeMeta, localTypeMeta, adapted);
+    if (this.typeMetaCache.get(typeMeta.headerHash!) === typeMeta) {
+      this.rememberTargetAdapted(localTypeMeta, typeMeta, adapted);
+    }
+    return adapted;
+  }
+
+  private readCompatibleStructHeaderSlow(
+    headerLow: number,
+    headerHigh: number,
+    headerHash: number,
+    original: Serializer,
+    localTypeMeta: TypeMeta,
+  ): Serializer | undefined {
+    // L2 per-target fast path: linear scan of bounded adapted entries on target TypeMeta.
+    const l2Hit = this.findTargetAdaptedByHash(localTypeMeta, headerHash);
+    if (l2Hit !== undefined) {
+      TypeMeta.skipBodyByHeaderLow(this.reader, headerLow);
+      this.typeMeta.push(l2Hit.typeMeta);
+      return l2Hit.serializer;
+    }
+    // L1 target-independent checked wire cache hit.
+    let cached = this.findCachedTypeMeta(headerHash);
+    if (cached === undefined) {
+      const fromMap = this.typeMetaCache.get(headerHash);
+      if (fromMap !== undefined && fromMap.headerHash === headerHash) {
+        cached = fromMap;
+        this.rememberTypeMeta(cached);
+      }
+    }
+    if (cached !== undefined) {
+      this.checkCompatibleTypeMetaOwner(cached, original);
+      TypeMeta.skipBodyByHeaderLow(this.reader, headerLow);
+      this.typeMeta.push(cached);
+      const existing = this.lookupCompatibleAdaptation(cached, localTypeMeta);
+      if (existing !== NOT_ADAPTED) {
+        this.rememberTargetAdapted(localTypeMeta, cached, existing);
+        return existing;
+      }
+      const adapted = this.isIsomorphicStruct(cached, original)
+        ? undefined
+        : this.generateTypeMetaSerializer(cached, original);
+      this.storeCompatibleAdaptation(cached, localTypeMeta, adapted);
+      this.rememberTargetAdapted(localTypeMeta, cached, adapted);
+      return adapted;
+    }
+    // Cold miss: validate and parse wire TypeMeta.
+    const header = (BigInt(headerHigh) << 32n) | BigInt(headerLow);
+    let typeMeta = TypeMeta.fromBytesAfterHeader(
+      this.reader,
+      header,
+      this.typeResolver.config.maxTypeFields,
+      this.typeResolver.config.maxTypeMetaBytes,
+    );
+    this.checkCompatibleTypeMetaOwner(typeMeta, original);
+    const identityKind = typeMeta.getIdentityKind();
+    const registeredSerializer =
+      identityKind === TypeIdentityKind.UNBOUND ? undefined : this.serializerByTypeMeta(typeMeta);
+    const exactLocalTypeMeta = this.matchingLocalTypeMeta(registeredSerializer, headerHash);
+    if (exactLocalTypeMeta !== undefined) {
+      typeMeta = exactLocalTypeMeta;
+      const adapted =
+        registeredSerializer === original || this.isIsomorphicStruct(typeMeta, original)
+          ? undefined
+          : this.generateTypeMetaSerializer(typeMeta, original);
+      this.storeCompatibleAdaptation(typeMeta, localTypeMeta, adapted);
+      this.rememberTargetAdapted(localTypeMeta, typeMeta, adapted);
+      this.typeMeta.push(typeMeta);
+      return adapted;
+    }
+    const adapted = this.isIsomorphicStruct(typeMeta, original)
+      ? undefined
+      : this.generateTypeMetaSerializer(typeMeta, original);
+    // Bind canonical dynamic serializer ONLY for registered BY_ID / BY_NAME wire
+    // metadata; UNBOUND metadata must never bind a dynamic serializer so Any
+    // reads always reject it.
+    if (identityKind !== TypeIdentityKind.UNBOUND) {
+      let canonicalSerializer: Serializer;
+      if (registeredSerializer === undefined) {
+        canonicalSerializer = this.typeResolver.getUnknownStructSerializer(
+          typeMeta,
+          TypeId.COMPATIBLE_STRUCT,
+          false,
+        );
+      } else if (
+        registeredSerializer === original ||
+        (registeredSerializer as LocalTypeMetaOwner)[localTypeMetaSymbol] === localTypeMeta
+      ) {
+        canonicalSerializer = adapted ?? original;
+      } else {
+        canonicalSerializer = this.isIsomorphicStruct(typeMeta, registeredSerializer)
+          ? registeredSerializer
+          : this.generateTypeMetaSerializer(typeMeta, registeredSerializer);
+      }
+      this.bindTypeMetaSerializer(typeMeta, canonicalSerializer, TypeId.COMPATIBLE_STRUCT);
+    }
+    const typeKey = this.typeMetaCacheKey(typeMeta, localTypeMeta);
+    this.storeCompatibleAdaptation(typeMeta, localTypeMeta, adapted);
+    if (typeKey !== undefined) {
+      this.publishToTypeMetaCache(headerHash, typeMeta, typeKey);
+      this.rememberTargetAdapted(localTypeMeta, typeMeta, adapted);
+    }
+    this.typeMeta.push(typeMeta);
+    return adapted;
+  }
+
+  private findTargetAdaptedByHash(
+    localTypeMeta: TypeMeta,
+    headerHash: number,
+  ): AdaptedSerializerEntry | undefined {
+    const entries = (localTypeMeta as TargetTypeMeta)[adaptedSerializersSymbol];
+    if (entries !== undefined) {
+      for (let i = 0; i < entries.length; i++) {
+        if (entries[i].typeMeta.headerHash === headerHash) {
+          return entries[i];
+        }
+      }
     }
     return undefined;
+  }
+
+  private rememberTargetAdapted(
+    localTypeMeta: TypeMeta,
+    wireTypeMeta: TypeMeta,
+    serializer: Serializer | undefined,
+  ) {
+    const target = localTypeMeta as TargetTypeMeta;
+    const entries = target[adaptedSerializersSymbol];
+    if (entries === undefined) {
+      target[adaptedSerializersSymbol] = [{ typeMeta: wireTypeMeta, serializer }];
+      return;
+    }
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].typeMeta.headerHash === wireTypeMeta.headerHash) {
+        return;
+      }
+    }
+    if (entries.length < this.typeResolver.config.maxSchemaVersionsPerType) {
+      entries.push({ typeMeta: wireTypeMeta, serializer });
+    }
+  }
+
+  private lookupCompatibleAdaptation(
+    typeMeta: TypeMeta,
+    localTypeMeta: TypeMeta,
+  ): Serializer | undefined | typeof NOT_ADAPTED {
+    const slot = this.compatibleReadSerializers.get(typeMeta);
+    if (slot === undefined) {
+      return NOT_ADAPTED;
+    }
+    if (slot.owner === localTypeMeta) {
+      return slot.serializer;
+    }
+    if (slot.extra !== undefined && slot.extra.has(localTypeMeta)) {
+      return slot.extra.get(localTypeMeta);
+    }
+    return NOT_ADAPTED;
+  }
+
+  private storeCompatibleAdaptation(
+    typeMeta: TypeMeta,
+    localTypeMeta: TypeMeta,
+    serializer: Serializer | undefined,
+  ) {
+    const slot = this.compatibleReadSerializers.get(typeMeta);
+    if (slot === undefined) {
+      this.compatibleReadSerializers.set(typeMeta, { owner: localTypeMeta, serializer });
+      return;
+    }
+    if (slot.owner === localTypeMeta) {
+      slot.serializer = serializer;
+      return;
+    }
+    if (slot.extra === undefined) {
+      slot.extra = new WeakMap();
+    }
+    slot.extra.set(localTypeMeta, serializer);
+  }
+
+  private getUnboundSkipSerializer(typeMeta: TypeMeta, wireTypeId: number): Serializer {
+    let serializer = this.unboundSkipSerializers.get(typeMeta);
+    if (serializer === undefined) {
+      serializer = this.typeResolver.getUnknownStructSerializer(typeMeta, wireTypeId, true);
+      this.unboundSkipSerializers.set(typeMeta, serializer);
+    }
+    return serializer;
+  }
+
+  private innerFieldIsomorphic(
+    remote: InnerFieldInfo | undefined,
+    local: TypeInfo | undefined,
+  ): boolean {
+    if (remote === undefined || local === undefined) {
+      return false;
+    }
+    if (remote.typeId !== stripFieldTypeId(this.typeResolver.computeTypeId(local))) {
+      return false;
+    }
+    if (
+      (remote.trackingRef === true) !== (local.trackingRef === true) ||
+      (remote.nullable === true) !== (local.nullable === true)
+    ) {
+      return false;
+    }
+    switch (remote.typeId) {
+      case TypeId.MAP:
+        return (
+          this.innerFieldIsomorphic(remote.options?.key, local.options?.key) &&
+          this.innerFieldIsomorphic(remote.options?.value, local.options?.value)
+        );
+      case TypeId.LIST:
+        return this.innerFieldIsomorphic(remote.options?.inner, local.options?.inner);
+      case TypeId.SET:
+        return this.innerFieldIsomorphic(remote.options?.key, local.options?.key);
+      default:
+        return true;
+    }
+  }
+
+  private isIsomorphicStruct(remoteTypeMeta: TypeMeta, original: Serializer): boolean {
+    const originalTypeInfo = original.getTypeInfo();
+    const localProps = originalTypeInfo?.options?.props;
+    const localTypeMeta = (original as LocalTypeMetaOwner)[localTypeMetaSymbol];
+    if (!localProps || !localTypeMeta || originalTypeInfo.options?.preserveFieldOrder) {
+      return false;
+    }
+    const localFields = localTypeMeta.getFieldInfo();
+    const remappedRemoteFields = remoteTypeMeta.remapFieldNames(localProps);
+    if (remappedRemoteFields.length !== localFields.length) {
+      return false;
+    }
+    for (let i = 0; i < localFields.length; i++) {
+      const remoteField = remappedRemoteFields[i];
+      const localField = localFields[i];
+      if (remoteField.getFieldName() !== localField.getFieldName()) {
+        return false;
+      }
+      const localPropType = localProps[localField.getFieldName()];
+      if (!this.innerFieldIsomorphic(remoteField, localPropType)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   private readTypeMetaRef(idOrLen: number): TypeMeta {
@@ -960,183 +1380,157 @@ export class ReadContext {
     headerLow: number,
     headerHigh: number,
     headerHash: number,
-    localHash?: number,
-    original?: Serializer,
-  ): TypeMeta;
-  private readTypeMetaFromHeader(
-    headerLow: number,
-    headerHigh: number,
-    headerHash: number,
-    localHash: number | undefined,
-    original: Serializer | undefined,
-    expectedWireTypeId: number,
-  ): Serializer;
-  private readTypeMetaFromHeader(
-    headerLow: number,
-    headerHigh: number,
-    headerHash: number,
-    localHash?: number,
-    original?: Serializer,
     expectedWireTypeId?: number,
+    allowSkipUnbound = false,
   ): TypeMeta | Serializer {
-    const localTypeMeta = (original as LocalTypeMetaOwner | undefined)?.[localTypeMetaSymbol];
-    // A generated compatible reader owns its concrete local TypeMeta. Its
-    // 52-bit header hash is the complete schema identity, so this hit must win
-    // even when the remote checked cache contains another object under the
-    // same identity. The current low bits only bound and skip this frame.
-    if (localTypeMeta?.headerHash === headerHash) {
-      const checkedSerializer =
-        expectedWireTypeId === undefined
-          ? undefined
-          : this.checkedTypeMetaSerializer(localTypeMeta, expectedWireTypeId);
-      TypeMeta.skipBodyByHeaderLow(this.reader, headerLow);
-      this.typeMeta.push(localTypeMeta);
-      return checkedSerializer ?? localTypeMeta;
-    }
     // Header-cache hits intentionally compare only TypeMeta.headerHash, then skip
     // the body. That hash is the protocol metadata identity and is set only after
     // body/hash validation. Do not add low-bit state, parallel header slots,
     // rehashing, limits, exact-local checks, allocation, or policy work here;
     // the miss path owns that.
-    const changedSchema = localHash !== undefined && localHash !== headerHash;
     const cachedTypeMeta = this.findCachedTypeMeta(headerHash);
     if (cachedTypeMeta !== undefined) {
       const checkedSerializer =
         expectedWireTypeId === undefined
           ? undefined
-          : this.checkedTypeMetaSerializer(cachedTypeMeta, expectedWireTypeId);
+          : this.checkedTypeMetaSerializer(cachedTypeMeta, expectedWireTypeId, allowSkipUnbound);
       TypeMeta.skipBodyByHeaderLow(this.reader, headerLow);
       this.typeMeta.push(cachedTypeMeta);
       return checkedSerializer ?? cachedTypeMeta;
     }
 
     const cached = this.typeMetaCache.get(headerHash);
-    let typeMeta: TypeMeta;
     if (cached !== undefined && cached.headerHash === headerHash) {
       const checkedSerializer =
         expectedWireTypeId === undefined
           ? undefined
-          : this.checkedTypeMetaSerializer(cached, expectedWireTypeId);
+          : this.checkedTypeMetaSerializer(cached, expectedWireTypeId, allowSkipUnbound);
       TypeMeta.skipBodyByHeaderLow(this.reader, headerLow);
-      typeMeta = cached;
-      this.rememberTypeMeta(typeMeta);
-      if (checkedSerializer !== undefined) {
+      this.rememberTypeMeta(cached);
+      this.typeMeta.push(cached);
+      return checkedSerializer ?? cached;
+    }
+
+    const header = (BigInt(headerHigh) << 32n) | BigInt(headerLow);
+    let typeMeta = TypeMeta.fromBytesAfterHeader(
+      this.reader,
+      header,
+      this.typeResolver.config.maxTypeFields,
+      this.typeResolver.config.maxTypeMetaBytes,
+    );
+    const actualWireTypeId = typeMeta.getTypeId();
+    if (expectedWireTypeId !== undefined && actualWireTypeId !== expectedWireTypeId) {
+      this.throwTypeMetaWireType(expectedWireTypeId, actualWireTypeId);
+    }
+    if (typeMeta.getIdentityKind() === TypeIdentityKind.UNBOUND) {
+      if (expectedWireTypeId === undefined) {
         this.typeMeta.push(typeMeta);
-        return checkedSerializer;
+        return typeMeta;
       }
-    } else {
-      const header = (BigInt(headerHigh) << 32n) | BigInt(headerLow);
-      typeMeta = TypeMeta.fromBytesAfterHeader(
-        this.reader,
-        header,
-        this.typeResolver.config.maxTypeFields,
-        this.typeResolver.config.maxTypeMetaBytes,
-      );
-      const actualWireTypeId = typeMeta.getTypeId();
-      if (expectedWireTypeId !== undefined && actualWireTypeId !== expectedWireTypeId) {
-        this.throwTypeMetaWireType(expectedWireTypeId, actualWireTypeId);
-      }
-      if (changedSchema) {
-        this.checkCompatibleTypeMetaOwner(typeMeta, original);
-      }
-      let localSerializer = original ?? this.serializerByTypeMeta(typeMeta);
-      const exactLocalTypeMeta = this.matchingLocalTypeMeta(localSerializer, headerHash);
-      let checkedSerializer: Serializer | undefined;
-      if (exactLocalTypeMeta !== undefined) {
-        typeMeta = exactLocalTypeMeta;
-        if (expectedWireTypeId !== undefined) {
-          checkedSerializer = this.checkedTypeMetaSerializer(typeMeta, expectedWireTypeId);
-        }
-      } else {
-        if (localSerializer === undefined) {
-          if (!TypeId.structType(typeMeta.getTypeId()) || !this.isCompatible()) {
-            throw new Error(
-              `can't find serializer for TypeMeta ${typeMeta.getNs()}$${typeMeta.getTypeName()}`,
-            );
-          }
-        }
-        const typeKey = this.typeMetaCacheKey(typeMeta);
-        let readSerializer: Serializer;
-        if (localSerializer === undefined) {
-          localSerializer = this.typeResolver.getUnknownStructSerializer(
-            typeMeta,
-            actualWireTypeId,
-          );
-          readSerializer = localSerializer;
-        } else if (TypeId.structType(typeMeta.getTypeId())) {
-          const expectedHash = localHash !== undefined ? localHash : localSerializer.getHash();
-          if (expectedHash !== typeMeta.getHash()) {
-            readSerializer = this.ensureCompatibleReadSerializer(
-              typeMeta,
-              expectedHash,
-              localSerializer,
-            );
-          } else {
-            readSerializer = localSerializer;
-          }
-        } else if (localHash !== undefined && localHash !== typeMeta.getHash()) {
-          readSerializer = this.ensureCompatibleReadSerializer(typeMeta, localHash, original!);
-        } else {
-          readSerializer = localSerializer;
-        }
-        checkedSerializer = this.cacheTypeMeta(
-          headerHash,
-          typeMeta,
-          typeKey,
-          readSerializer,
-          actualWireTypeId,
+      if (!allowSkipUnbound) {
+        throw new Error(
+          "Cannot dynamically deserialize UNBOUND TypeMeta without a declared target type",
         );
       }
+      const typeKey = this.typeMetaCacheKey(typeMeta);
+      if (typeKey !== undefined) {
+        this.publishToTypeMetaCache(headerHash, typeMeta, typeKey);
+      }
+      this.typeMeta.push(typeMeta);
+      return this.getUnboundSkipSerializer(typeMeta, actualWireTypeId);
+    }
+    const localSerializer = this.serializerByTypeMeta(typeMeta);
+    const exactLocalTypeMeta = this.matchingLocalTypeMeta(localSerializer, headerHash);
+    if (exactLocalTypeMeta !== undefined) {
+      typeMeta = exactLocalTypeMeta;
+      const checkedSerializer =
+        expectedWireTypeId === undefined
+          ? undefined
+          : this.checkedTypeMetaSerializer(typeMeta, expectedWireTypeId, allowSkipUnbound);
       this.typeMeta.push(typeMeta);
       return expectedWireTypeId === undefined ? typeMeta : checkedSerializer!;
     }
+    if (localSerializer === undefined) {
+      if (allowSkipUnbound && actualWireTypeId === TypeId.NAMED_ENUM) {
+        const typeKey = this.typeMetaCacheKey(typeMeta);
+        if (typeKey !== undefined) {
+          this.publishToTypeMetaCache(headerHash, typeMeta, typeKey);
+        }
+        this.typeMeta.push(typeMeta);
+        return this.typeResolver.getSerializerById(TypeId.ENUM)!;
+      }
+      if (!TypeId.structType(actualWireTypeId) || !this.isCompatible()) {
+        throw new Error(
+          `can't find serializer for TypeMeta ${typeMeta.getNs()}$${typeMeta.getTypeName()}`,
+        );
+      }
+    }
+    const typeKey = this.typeMetaCacheKey(typeMeta);
+    let readSerializer: Serializer;
+    if (localSerializer === undefined) {
+      readSerializer = this.typeResolver.getUnknownStructSerializer(
+        typeMeta,
+        actualWireTypeId,
+        false,
+      );
+    } else if (actualWireTypeId === TypeId.COMPATIBLE_STRUCT) {
+      readSerializer = this.isIsomorphicStruct(typeMeta, localSerializer)
+        ? localSerializer
+        : this.generateTypeMetaSerializer(typeMeta, localSerializer);
+    } else {
+      readSerializer = localSerializer;
+    }
+    const checkedSerializer = this.cacheTypeMeta(
+      headerHash,
+      typeMeta,
+      typeKey,
+      readSerializer,
+      actualWireTypeId,
+    );
+    if (localSerializer !== undefined && actualWireTypeId === TypeId.COMPATIBLE_STRUCT) {
+      const localOwnerMeta = (localSerializer as LocalTypeMetaOwner)[localTypeMetaSymbol];
+      if (localOwnerMeta !== undefined) {
+        const adapted = readSerializer === localSerializer ? undefined : readSerializer;
+        this.storeCompatibleAdaptation(typeMeta, localOwnerMeta, adapted);
+        if (typeKey !== undefined) {
+          this.rememberTargetAdapted(localOwnerMeta, typeMeta, adapted);
+        }
+      }
+    }
     this.typeMeta.push(typeMeta);
-    return typeMeta;
+    if (expectedWireTypeId === undefined) {
+      return typeMeta;
+    }
+    if (
+      allowSkipUnbound &&
+      localSerializer === undefined &&
+      actualWireTypeId === TypeId.COMPATIBLE_STRUCT
+    ) {
+      return this.getUnboundSkipSerializer(typeMeta, actualWireTypeId);
+    }
+    return checkedSerializer;
   }
 
-  private ensureCompatibleReadSerializer(
-    typeMeta: TypeMeta,
-    localHash: number,
-    original: Serializer,
-  ): Serializer {
-    const localTypeMeta = (original as LocalTypeMetaOwner)[localTypeMetaSymbol];
-    if (localTypeMeta === undefined) {
-      throw new Error("compatible serializer is missing its local TypeMeta owner");
-    }
-    const cached = this.compatibleReadSerializers.get(typeMeta);
-    if (cached !== undefined) {
-      if (cached.owner !== localTypeMeta) {
-        throw new Error("Compatible TypeMeta owner mismatch");
+  private typeMetaCacheKey(typeMeta: TypeMeta, unboundOwner?: TypeMeta) {
+    let typeKey: string | number;
+    const identityKind = typeMeta.getIdentityKind();
+    if (identityKind === TypeIdentityKind.BY_NAME) {
+      typeKey = `n:${typeMeta.getNs()}\u0000${typeMeta.getTypeName()}`;
+    } else if (identityKind === TypeIdentityKind.BY_ID) {
+      typeKey = typeMeta.getUserTypeId();
+    } else if (unboundOwner !== undefined) {
+      let targetId = this.unboundTargetIds.get(unboundOwner);
+      if (targetId === undefined) {
+        targetId = this.nextUnboundTargetId++;
+        this.unboundTargetIds.set(unboundOwner, targetId);
       }
-      if (cached.localHash === localHash) {
-        return cached.serializer;
+      typeKey = `u:${targetId}`;
+    } else {
+      if (this.anonymousUnboundSchemaVersions >= ReadContext.MAX_ANONYMOUS_SCHEMA_VERSIONS) {
+        return undefined;
       }
+      return "\u0000unbound";
     }
-    const serializer = this.generateTypeMetaSerializer(typeMeta, original);
-    this.compatibleReadSerializers.set(typeMeta, {
-      localHash,
-      owner: localTypeMeta,
-      serializer,
-    });
-    return serializer;
-  }
-
-  private checkedCompatibleReadSerializer(
-    localHash: number,
-    typeMeta: TypeMeta,
-    localTypeMeta: TypeMeta,
-  ): Serializer {
-    const cached = this.compatibleReadSerializers.get(typeMeta);
-    if (cached === undefined || cached.localHash !== localHash || cached.owner !== localTypeMeta) {
-      throw new Error("Compatible TypeMeta owner mismatch");
-    }
-    return cached.serializer;
-  }
-
-  private typeMetaCacheKey(typeMeta: TypeMeta) {
-    const typeKey = TypeId.isNamedType(typeMeta.getTypeId())
-      ? `${typeMeta.getNs()}\u0000${typeMeta.getTypeName()}`
-      : typeMeta.getUserTypeId();
     const versionsByType = this.remoteSchemaVersionsByType;
     const versionsForType = versionsByType?.get(typeKey) ?? 0;
     const acceptedTypeCount = versionsByType?.size ?? 0;
@@ -1161,6 +1555,23 @@ export class ReadContext {
     return typeKey;
   }
 
+  private publishToTypeMetaCache(headerHash: number, typeMeta: TypeMeta, typeKey: string | number) {
+    this.typeMetaCache.set(headerHash, typeMeta);
+    this.rememberTypeMeta(typeMeta);
+    if (typeKey === "\u0000unbound") {
+      this.anonymousUnboundSchemaVersions++;
+      return;
+    }
+    let versionsByType = this.remoteSchemaVersionsByType;
+    if (versionsByType === undefined) {
+      versionsByType = new Map();
+      this.remoteSchemaVersionsByType = versionsByType;
+    }
+    const versionsForType = versionsByType.get(typeKey) ?? 0;
+    versionsByType.set(typeKey, versionsForType + 1);
+    this.totalAcceptedSchemaVersions++;
+  }
+
   private cacheTypeMeta(
     headerHash: number,
     typeMeta: TypeMeta,
@@ -1170,40 +1581,24 @@ export class ReadContext {
   ) {
     const checkedSerializer = this.bindTypeMetaSerializer(typeMeta, serializer, wireTypeId);
     if (typeKey !== undefined) {
-      this.typeMetaCache.set(headerHash, typeMeta);
-      this.rememberTypeMeta(typeMeta);
-      let versionsByType = this.remoteSchemaVersionsByType;
-      if (versionsByType === undefined) {
-        versionsByType = new Map();
-        this.remoteSchemaVersionsByType = versionsByType;
-      }
-      const versionsForType = versionsByType.get(typeKey) ?? 0;
-      versionsByType.set(typeKey, versionsForType + 1);
-      this.totalAcceptedSchemaVersions++;
+      this.publishToTypeMetaCache(headerHash, typeMeta, typeKey);
     }
     return checkedSerializer;
   }
 
   private serializerByTypeMeta(typeMeta: TypeMeta) {
-    const typeId = typeMeta.getTypeId();
-    if (TypeId.isNamedType(typeId)) {
+    const identityKind = typeMeta.getIdentityKind();
+    if (identityKind === TypeIdentityKind.UNBOUND) {
+      return undefined;
+    }
+    if (identityKind === TypeIdentityKind.BY_NAME) {
       return this.typeResolver.getSerializerByName(`${typeMeta.getNs()}$${typeMeta.getTypeName()}`);
     }
-    if (TypeId.needsUserTypeId(typeId)) {
-      return this.typeResolver.getSerializerById(typeId, typeMeta.getUserTypeId());
-    }
-    return this.typeResolver.getSerializerById(typeId);
+    return this.typeResolver.getSerializerById(typeMeta.getTypeId(), typeMeta.getUserTypeId());
   }
 
   private serializerByTypeInfo(typeInfo: TypeInfo) {
-    const typeId = this.typeResolver.computeTypeId(typeInfo);
-    if (TypeId.isNamedType(typeId)) {
-      return this.typeResolver.getSerializerByName(typeInfo.named!);
-    }
-    if (TypeId.needsUserTypeId(typeId)) {
-      return this.typeResolver.getSerializerById(typeId, typeInfo.userTypeId);
-    }
-    return this.typeResolver.getSerializerById(typeId);
+    return this.typeResolver.getSerializerByTypeInfo(typeInfo);
   }
 
   private matchingLocalTypeMeta(
@@ -1229,12 +1624,42 @@ export class ReadContext {
     return checkedSerializer;
   }
 
-  private checkedTypeMetaSerializer(typeMeta: TypeMeta, expectedWireTypeId: number) {
+  private checkedTypeMetaSerializer(
+    typeMeta: TypeMeta,
+    expectedWireTypeId: number,
+    allowSkipUnbound = false,
+  ) {
+    if (typeMeta.getIdentityKind() === TypeIdentityKind.UNBOUND) {
+      if (typeMeta.getTypeId() !== expectedWireTypeId) {
+        this.throwTypeMetaWireType(expectedWireTypeId, typeMeta.getTypeId());
+      }
+      if (!allowSkipUnbound) {
+        throw new Error(
+          "Cannot dynamically deserialize UNBOUND TypeMeta without a declared target type",
+        );
+      }
+      return this.getUnboundSkipSerializer(typeMeta, expectedWireTypeId);
+    }
     const serializer = (typeMeta as CheckedTypeMeta)[checkedTypeMetaSerializerSymbol] as
       CheckedTypeMetaSerializer | undefined;
     const actualWireTypeId = serializer?.[checkedTypeMetaWireTypeIdSymbol];
     if (serializer === undefined || actualWireTypeId !== expectedWireTypeId) {
+      if (allowSkipUnbound && typeMeta.getTypeId() === expectedWireTypeId) {
+        if (expectedWireTypeId === TypeId.COMPATIBLE_STRUCT) {
+          return this.getUnboundSkipSerializer(typeMeta, expectedWireTypeId);
+        }
+        if (expectedWireTypeId === TypeId.NAMED_ENUM) {
+          return this.typeResolver.getSerializerById(TypeId.ENUM)!;
+        }
+      }
       this.throwTypeMetaWireType(expectedWireTypeId, actualWireTypeId);
+    }
+    if (
+      allowSkipUnbound &&
+      expectedWireTypeId === TypeId.COMPATIBLE_STRUCT &&
+      this.serializerByTypeMeta(typeMeta) === undefined
+    ) {
+      return this.getUnboundSkipSerializer(typeMeta, expectedWireTypeId);
     }
     return serializer;
   }
@@ -1265,11 +1690,13 @@ export class ReadContext {
 
   private canonicalTypeId(typeId: number): number {
     switch (typeId) {
+      case TypeId.TYPED_ENUM:
       case TypeId.NAMED_ENUM:
         return TypeId.ENUM;
+      case TypeId.TYPED_EXT:
       case TypeId.NAMED_EXT:
         return TypeId.EXT;
-      case TypeId.NAMED_COMPATIBLE_STRUCT:
+      case TypeId.TYPED_STRUCT:
       case TypeId.NAMED_STRUCT:
       case TypeId.COMPATIBLE_STRUCT:
       case TypeId.STRUCT:
@@ -1597,12 +2024,15 @@ export class ReadContext {
       originalTypeInfo = originalSerializer?.getTypeInfo();
     }
     if (originalSerializer === undefined) {
-      originalTypeInfo ??= TypeId.isNamedType(typeId)
-        ? Type.struct({
-            typeName: typeMeta.getTypeName(),
-            namespace: typeMeta.getNs(),
-          })
-        : Type.struct(typeMeta.getUserTypeId());
+      originalTypeInfo ??=
+        typeMeta.getIdentityKind() === TypeIdentityKind.BY_NAME
+          ? Type.struct({
+              typeName: typeMeta.getTypeName(),
+              namespace: typeMeta.getNs(),
+            })
+          : typeMeta.getIdentityKind() === TypeIdentityKind.BY_ID
+            ? Type.struct(typeMeta.getUserTypeId())
+            : Type.struct({});
       originalSerializer = this.typeResolver.generateReadSerializer(originalTypeInfo);
     }
     // This legacy direct-generation API accepts caller-owned metadata. It must
@@ -1619,12 +2049,14 @@ export class ReadContext {
     const originalTypeInfo = original.getTypeInfo();
     const typeInfo = originalTypeInfo
       ? originalTypeInfo.clone()
-      : TypeId.isNamedType(typeId)
+      : typeMeta.getIdentityKind() === TypeIdentityKind.BY_NAME
         ? Type.struct({
             typeName: typeMeta.getTypeName(),
             namespace: typeMeta.getNs(),
           })
-        : Type.struct(typeMeta.getUserTypeId());
+        : typeMeta.getIdentityKind() === TypeIdentityKind.BY_ID
+          ? Type.struct(typeMeta.getUserTypeId())
+          : Type.struct({});
     const localProps = originalTypeInfo?.options?.props;
     const fieldEntries = typeMeta.remapFieldNames(localProps).map((fieldInfo) => {
       const localFieldTypeInfo = localProps?.[fieldInfo.getFieldName()];
@@ -1633,7 +2065,7 @@ export class ReadContext {
         .setTrackingRef(fieldInfo.trackingRef);
       fieldTypeInfo.id = fieldInfo.fieldId;
       if (localFieldTypeInfo === undefined) {
-        fieldTypeInfo = markCompatibleSkipRead(fieldTypeInfo);
+        fieldTypeInfo = this.markSkipTree(fieldTypeInfo);
       }
       return { key: fieldInfo.getFieldName(), typeInfo: fieldTypeInfo };
     });
@@ -1645,6 +2077,23 @@ export class ReadContext {
       props,
     };
     return this.typeResolver.generateReadSerializer(typeInfo);
+  }
+
+  private markSkipTree(typeInfo: TypeInfo): TypeInfo {
+    markCompatibleSkipRead(typeInfo);
+    if (typeInfo.typeId === TypeId.LIST && typeInfo.options?.inner) {
+      this.markSkipTree(typeInfo.options.inner);
+    } else if (typeInfo.typeId === TypeId.SET && typeInfo.options?.key) {
+      this.markSkipTree(typeInfo.options.key);
+    } else if (typeInfo.typeId === TypeId.MAP) {
+      if (typeInfo.options?.key) {
+        this.markSkipTree(typeInfo.options.key);
+      }
+      if (typeInfo.options?.value) {
+        this.markSkipTree(typeInfo.options.value);
+      }
+    }
+    return typeInfo;
   }
 
   readNamespace() {

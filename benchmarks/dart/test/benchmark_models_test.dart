@@ -55,6 +55,7 @@ void main() {
 
   test('benchmark fory sizes stay aligned with the C++ reference payloads', () {
     final fory = newBenchmarkFory();
+    final unregisteredFory = newBenchmarkUnregisteredWriterFory();
     final definitions = buildBenchmarkDefinitions();
     final expectedSizes = <String, int>{
       'struct': 78,
@@ -63,12 +64,15 @@ void main() {
       'structlist': 255,
       'samplelist': 1978,
       'mediacontentlist': 1531,
+      'mediacontent_unregistered': 359,
+      'mediacontentlist_unregistered': 1527,
     };
 
     for (final definition in definitions) {
+      final activeFory = definition.unregistered ? unregisteredFory : fory;
       final benchmark = definition.instantiate(
-        writerFory: fory,
-        readerFory: fory,
+        writerFory: activeFory,
+        readerFory: activeFory,
         schemaMismatch: false,
       );
       expect(

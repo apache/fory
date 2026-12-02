@@ -1951,9 +1951,8 @@ final class ForyGenerator extends Generator {
     final idValue = reader?.peek('id');
     final nullableValue = reader?.peek('nullable');
     final dynamicValue = reader?.peek('dynamic');
-    final rawFieldId = idValue == null || idValue.isNull
-        ? -1
-        : idValue.intValue;
+    final rawFieldId =
+        idValue == null || idValue.isNull ? -1 : idValue.intValue;
     if (rawFieldId < -1) {
       throw InvalidGenerationSourceError(
         'Fory field id must be non-negative.',
@@ -3077,7 +3076,7 @@ final class ForyGenerator extends Generator {
       final schemaName = '_${_toCamelCase(enumSpec.name)}ForySchema';
       output
         ..writeln(
-          'final GeneratedEnumSchema $schemaName = GeneratedEnumSchema(',
+          'final GeneratedEnumSchema<${enumSpec.name}> $schemaName = GeneratedEnumSchema<${enumSpec.name}>(',
         )
         ..writeln('  type: ${enumSpec.name},')
         ..writeln('  serializerFactory: _${enumSpec.name}ForySerializer.new,')
@@ -3092,8 +3091,26 @@ final class ForyGenerator extends Generator {
       return;
     }
 
+    final enumByName = <String, _GeneratedEnumSpec>{
+      for (final enumSpec in enumSpecs) enumSpec.name: enumSpec,
+    };
+    final structByTarget = <String, _GeneratedStructSpec>{
+      for (final structSpec in structSpecs)
+        structSpec.targetTypeLiteral: structSpec,
+    };
+
     output
       ..writeln('abstract final class $generatedApiName {')
+      ..writeln('  static void registerAll(Fory fory) {');
+    for (final enumSpec in enumSpecs) {
+      output.writeln('    register(fory, ${enumSpec.name});');
+    }
+    for (final structSpec in structSpecs) {
+      output.writeln('    register(fory, ${structSpec.targetTypeLiteral});');
+    }
+    output
+      ..writeln('  }')
+      ..writeln()
       ..writeln('  static void register(')
       ..writeln('    Fory fory,')
       ..writeln('    Type type, {')
@@ -3115,12 +3132,52 @@ final class ForyGenerator extends Generator {
     }
     for (final structSpec in structSpecs) {
       final schemaName = '_${_toCamelCase(structSpec.name)}ForySchema';
+      final referencedEnums = <_GeneratedEnumSpec>[];
+      final referencedStructs = <_GeneratedStructSpec>[];
+      final visitedStructs = <String>{structSpec.targetTypeLiteral};
+      final seenEnums = <String>{};
+      final queue = <_GeneratedStructSpec>[structSpec];
+      void collectFieldType(_GeneratedFieldTypeSpec fieldType) {
+        final target = fieldType.typeLiteral;
+        final referencedEnum = enumByName[target];
+        if (referencedEnum != null && seenEnums.add(target)) {
+          referencedEnums.add(referencedEnum);
+        }
+        final referencedStruct = structByTarget[target];
+        if (referencedStruct != null && visitedStructs.add(target)) {
+          referencedStructs.add(referencedStruct);
+          queue.add(referencedStruct);
+        }
+        for (final argument in fieldType.arguments) {
+          collectFieldType(argument);
+        }
+      }
+
+      while (queue.isNotEmpty) {
+        final current = queue.removeAt(0);
+        for (final field in current.fields) {
+          collectFieldType(field.fieldType);
+        }
+      }
+
       output.writeln('  if (type == ${structSpec.targetTypeLiteral}) {');
       output.writeln('    registerGeneratedStruct(');
       output.writeln('      fory,');
       output.writeln('      $schemaName,');
       output.writeln('      id: id,');
       output.writeln('      name: name,');
+      if (referencedEnums.isNotEmpty || referencedStructs.isNotEmpty) {
+        output.writeln('      rememberLibrarySchemas: () {');
+        for (final refEnum in referencedEnums) {
+          final refSchema = '_${_toCamelCase(refEnum.name)}ForySchema';
+          output.writeln('        rememberGeneratedEnumSchema($refSchema);');
+        }
+        for (final refStruct in referencedStructs) {
+          final refSchema = '_${_toCamelCase(refStruct.name)}ForySchema';
+          output.writeln('        rememberGeneratedStructSchema($refSchema);');
+        }
+        output.writeln('      },');
+      }
       output.writeln('    );');
       output.writeln('    return;');
       output.writeln('  }');
@@ -3460,7 +3517,7 @@ GeneratedFieldType(
     return _isPrimitiveTypeId(field.fieldType.typeId) ||
         field.fieldType.typeId == TypeIds.string ||
         _isBuiltInTypeId(field.fieldType.typeId) ||
-        field.fieldType.typeId == TypeIds.enumById;
+        field.fieldType.typeId == TypeIds.enumType;
   }
 
   bool _directGeneratedBasicWriteNeedsBuffer(_GeneratedFieldSpec field) {
@@ -3530,7 +3587,9 @@ GeneratedFieldType(
       return false;
     }
     final typeId = field.fieldType.typeId;
-    return typeId == TypeIds.ext || typeId == TypeIds.namedExt;
+    return typeId == TypeIds.ext ||
+        typeId == TypeIds.typedExt ||
+        typeId == TypeIds.namedExt;
   }
 
   bool _usesDirectGeneratedStructFieldFastPath(_GeneratedFieldSpec field) {
@@ -3544,9 +3603,9 @@ GeneratedFieldType(
     }
     final typeId = field.fieldType.typeId;
     return typeId == TypeIds.struct ||
-        typeId == TypeIds.compatibleStruct ||
+        typeId == TypeIds.typedStruct ||
         typeId == TypeIds.namedStruct ||
-        typeId == TypeIds.namedCompatibleStruct;
+        typeId == TypeIds.compatibleStruct;
   }
 
   bool _usesDirectGeneratedTypedContainerReadFastPath(
@@ -4219,7 +4278,7 @@ GeneratedFieldType(
       case TypeIds.float32Array:
       case TypeIds.float64Array:
         return 'writeGeneratedFixedArrayValue(context, $valueExpression)';
-      case TypeIds.enumById:
+      case TypeIds.enumType:
         return _enumWriteExpression(field.type, valueExpression);
       default:
         throw StateError(
@@ -4322,7 +4381,7 @@ GeneratedFieldType(
         return 'readGeneratedTypedArrayValue<Float32List>(context, 4, (bytes) => bytes.buffer.asFloat32List(bytes.offsetInBytes, bytes.lengthInBytes ~/ 4))';
       case TypeIds.float64Array:
         return 'readGeneratedTypedArrayValue<Float64List>(context, 8, (bytes) => bytes.buffer.asFloat64List(bytes.offsetInBytes, bytes.lengthInBytes ~/ 8))';
-      case TypeIds.enumById:
+      case TypeIds.enumType:
         return _enumReadExpression(field.type, 'buffer');
       default:
         throw StateError(
@@ -5523,7 +5582,7 @@ GeneratedFieldType(
         return TypeIds.unknown;
       default:
         if (nonNullable.element is EnumElement) {
-          return TypeIds.enumById;
+          return TypeIds.enumType;
         }
         final element = nonNullable.element;
         if (element is ClassElement &&
@@ -5621,7 +5680,7 @@ GeneratedFieldType(
     final typeId = _typeIdFor(nonNullable);
     if (_isPrimitiveTypeId(typeId) ||
         _isBuiltInTypeId(typeId) ||
-        typeId == TypeIds.enumById) {
+        typeId == TypeIds.enumType) {
       return null;
     }
     final element = nonNullable.element;
@@ -5796,7 +5855,8 @@ GeneratedFieldType(
     return _isPrimitiveTypeId(typeId) ||
         _isBuiltInTypeId(typeId) ||
         TypeIds.isContainer(typeId) ||
-        typeId == TypeIds.enumById ||
+        typeId == TypeIds.enumType ||
+        typeId == TypeIds.typedEnum ||
         typeId == TypeIds.namedEnum ||
         typeId == TypeIds.union ||
         typeId == TypeIds.typedUnion ||

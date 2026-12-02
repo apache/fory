@@ -22,9 +22,9 @@ pub use meta_string::{
     Encoding, MetaString, MetaStringDecoder, MetaStringEncoder, FIELD_NAME_DECODER,
     FIELD_NAME_ENCODER, NAMESPACE_DECODER, NAMESPACE_ENCODER, TYPE_NAME_DECODER, TYPE_NAME_ENCODER,
 };
-pub(crate) use type_meta::compatible_scalar_field_pair;
 #[doc(hidden)]
 pub use type_meta::match_remote_fields;
+pub(crate) use type_meta::{compatible_scalar_field_pair, is_isomorphic_to_local, IdentityKind};
 pub use type_meta::{
     compute_field_hash, compute_struct_hash, sort_fields, FieldInfo, FieldType, TypeMeta,
     NAMESPACE_ENCODINGS, TYPE_NAME_ENCODINGS,

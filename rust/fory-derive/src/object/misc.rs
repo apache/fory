@@ -17,20 +17,11 @@
 
 use proc_macro2::TokenStream;
 use quote::quote;
-use std::sync::atomic::{AtomicU32, Ordering};
 use syn::Field;
 
 use super::field_codec::{build_bindings, FieldBinding};
 use super::util::get_sort_fields_ts;
 use crate::util::SourceField;
-
-// Global type ID counter that auto-grows from 0 at macro processing time
-static TYPE_ID_COUNTER: AtomicU32 = AtomicU32::new(0);
-
-/// Allocates a new unique type ID at macro processing time
-pub fn allocate_type_id() -> u32 {
-    TYPE_ID_COUNTER.fetch_add(1, Ordering::SeqCst)
-}
 
 pub fn gen_actual_type_id() -> TokenStream {
     quote! {
@@ -49,7 +40,7 @@ pub fn gen_actual_type_id_no_evolving() -> TokenStream {
         Ok(if register_by_name {
             fory_core::type_id::TypeId::NAMED_STRUCT as u32
         } else {
-            fory_core::type_id::TypeId::STRUCT as u32
+            fory_core::type_id::TypeId::TYPED_STRUCT as u32
         })
     }
 }

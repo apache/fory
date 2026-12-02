@@ -21,7 +21,7 @@ import { TypeInfo } from "../typeInfo";
 import { CodecBuilder } from "./builder";
 import { BaseSerializerGenerator, SerializerGenerator } from "./serializer";
 import { CodegenRegistry } from "./router";
-import { RefFlags, TypeId } from "../type";
+import { RefFlags, TypeId, TypeIdentityKind } from "../type";
 import { Scope } from "./scope";
 import { AnyHelper } from "./any";
 import { TypeMeta } from "../meta/TypeMeta";
@@ -50,10 +50,13 @@ class UnionSerializerGenerator extends BaseSerializerGenerator {
       const caseEntries: string[] = [];
       for (const [caseIdx, caseTypeInfo] of Object.entries(cases)) {
         const ti = caseTypeInfo as TypeInfo;
-        const isNamed = TypeId.isNamedType(ti._typeId);
+        const isUnbound =
+          TypeId.userDefinedType(ti._typeId) && ti.identityKind === TypeIdentityKind.UNBOUND;
+        const unboundSlot = isUnbound ? this.builder.resolver.getUnboundSlot(ti) : -1;
+        const isNamed = ti.identityKind === TypeIdentityKind.BY_NAME;
         const named = isNamed ? CodecBuilder.sourceString(ti.named) : "null";
         caseEntries.push(
-          `${caseIdx}: { typeId: ${ti.typeId}, userTypeId: ${ti.userTypeId ?? -1}, named: ${named} }`,
+          `${caseIdx}: { typeId: ${ti.typeId}, userTypeId: ${ti.userTypeId ?? -1}, named: ${named}, unboundSlot: ${unboundSlot} }`,
         );
         this.caseGenerators.set(
           caseIdx,
@@ -95,7 +98,11 @@ class UnionSerializerGenerator extends BaseSerializerGenerator {
   private writeDynamicCaseValue(unionValue: string, caseInfo: string) {
     return `
       if (${caseInfo}) {
-        ${this.writerSerializer} = ${caseInfo}.named ? ${this.builder.getTypeResolverName()}.getSerializerByName(${caseInfo}.named) : ${this.builder.getTypeResolverName()}.getSerializerById(${caseInfo}.typeId, ${caseInfo}.userTypeId);
+        ${this.writerSerializer} = ${caseInfo}.unboundSlot >= 0
+          ? ${this.builder.getTypeResolverName()}.getSerializerByUnboundSlot(${caseInfo}.unboundSlot)
+          : ${caseInfo}.named
+            ? ${this.builder.getTypeResolverName()}.getSerializerByName(${caseInfo}.named)
+            : ${this.builder.getTypeResolverName()}.getSerializerById(${caseInfo}.typeId, ${caseInfo}.userTypeId);
       } else {
         ${this.writerSerializer} = ${this.builder.getExternal(AnyHelper.name)}.getSerializer(${this.builder.getWriteContextName()}, ${unionValue});
       }
@@ -232,6 +239,8 @@ class UnionSerializerGenerator extends BaseSerializerGenerator {
     let writeUserTypeIdStmt = "";
     let typeMeta = "";
     switch (internalTypeId) {
+      case TypeId.UNION:
+        break;
       case TypeId.TYPED_UNION:
         writeUserTypeIdStmt = this.builder.writer.writeVarUint32Small7(this.typeInfo.userTypeId);
         break;
@@ -271,34 +280,50 @@ class UnionSerializerGenerator extends BaseSerializerGenerator {
 
   readTypeInfo(): string {
     const internalTypeId = this.typeInfo._typeId;
-    let readUserTypeIdStmt = "";
-    let namesStmt = "";
+    const wireTypeId = this.scope.uniqueName("wireTypeId");
+    const identityKind = this.typeInfo.identityKind;
+    let bodyStmt = "";
     switch (internalTypeId) {
+      case TypeId.UNION:
+        bodyStmt = `
+          if (${wireTypeId} !== ${TypeId.UNION}) {
+            ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.UNION, identityKind)};
+          }
+        `;
+        break;
       case TypeId.TYPED_UNION:
-        readUserTypeIdStmt = `${this.builder.reader.readVarUint32Small7()};`;
+        bodyStmt = `
+          if (${wireTypeId} === ${TypeId.TYPED_UNION}) {
+            ${this.builder.reader.readVarUint32Small7()};
+          } else {
+            ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.TYPED_UNION, identityKind)};
+          }
+        `;
         break;
       case TypeId.NAMED_UNION:
-        if (this.builder.resolver.isCompatible()) {
-          namesStmt = `
-            ${this.builder.typeMetaResolver.readNamedTypeMeta(
-              TypeId.NAMED_UNION,
-              this.typeInfo.namespace,
-              this.typeInfo.typeName,
-              "serializer",
-            )};
-          `;
-        } else {
-          namesStmt = `
-            ${this.builder.metaStringResolver.readNamespace()};
-            ${this.builder.metaStringResolver.readTypeName()};
-          `;
-        }
+        bodyStmt = `
+          if (${wireTypeId} === ${TypeId.NAMED_UNION}) {
+            ${
+              this.builder.resolver.isCompatible()
+                ? `${this.builder.typeMetaResolver.readNamedTypeMeta(
+                    TypeId.NAMED_UNION,
+                    this.typeInfo.namespace,
+                    this.typeInfo.typeName,
+                  )};`
+                : `
+                  ${this.builder.metaStringResolver.readNamespace()};
+                  ${this.builder.metaStringResolver.readTypeName()};
+                `
+            }
+          } else {
+            ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.NAMED_UNION, identityKind)};
+          }
+        `;
         break;
     }
     return `
-      ${this.builder.reader.readUint8()};
-      ${readUserTypeIdStmt}
-      ${namesStmt}
+      const ${wireTypeId} = ${this.builder.reader.readUint8()};
+      ${bodyStmt}
     `;
   }
 
@@ -316,5 +341,6 @@ class UnionSerializerGenerator extends BaseSerializerGenerator {
   }
 }
 
+CodegenRegistry.register(TypeId.UNION, UnionSerializerGenerator);
 CodegenRegistry.register(TypeId.TYPED_UNION, UnionSerializerGenerator);
 CodegenRegistry.register(TypeId.NAMED_UNION, UnionSerializerGenerator);

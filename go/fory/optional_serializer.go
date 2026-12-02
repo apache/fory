@@ -257,7 +257,7 @@ func (s *optionalSerializer) Read(ctx *ReadContext, refMode RefMode, readType bo
 			return
 		}
 		internalTypeID := TypeId(typeID)
-		if IsNamespacedType(internalTypeID) || internalTypeID == COMPATIBLE_STRUCT || internalTypeID == STRUCT {
+		if isUserDefinedType(internalTypeID) {
 			ctxErr := ctx.Err()
 			typeInfo := ctx.TypeResolver().readTypeInfoWithTypeID(buf, typeID, s.valueType, ctxErr)
 			if ctxErr.HasError() {
@@ -267,7 +267,7 @@ func (s *optionalSerializer) Read(ctx *ReadContext, refMode RefMode, readType bo
 			if ctxErr.HasError() {
 				return
 			}
-			if structSer, ok := serializer.(*structSerializer); ok && len(structSer.fieldDefs) > 0 {
+			if structSer, ok := serializer.(*structSerializer); ok {
 				valueField := s.valueField(value)
 				s.setHas(value, true)
 				structSer.ReadData(ctx, valueField)

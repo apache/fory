@@ -40,7 +40,7 @@ usage() {
     echo "Build and run JavaScript benchmarks"
     echo ""
     echo "Options:"
-    echo "  --data <struct|sample|mediacontent|structlist|samplelist|mediacontentlist>"
+    echo "  --data <struct|sample|mediacontent|mediacontent_unregistered|structlist|samplelist|mediacontentlist|mediacontentlist_unregistered>"
     echo "                               Filter benchmark by data type"
     echo "  --serializer <fory|protobuf|json>"
     echo "                               Filter benchmark by serializer"

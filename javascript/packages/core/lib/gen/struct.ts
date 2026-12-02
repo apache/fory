@@ -570,9 +570,7 @@ class StructSerializerGenerator extends BaseSerializerGenerator {
     // Keep the raw expression for self-references (used in read/readNoRef for
     // edge cases). The self-serializer may not be registered yet during factory
     // initialization so we cannot hoist it eagerly.
-    this.serializerExpr = TypeId.isNamedType(typeInfo.typeId)
-      ? `${this.builder.getTypeResolverName()}.getSerializerByName(${CodecBuilder.sourceString(typeInfo.named!)})`
-      : `${this.builder.getTypeResolverName()}.getSerializerById(${typeInfo.typeId}, ${typeInfo.userTypeId})`;
+    this.serializerExpr = this.builder.typeResolver.serializerExpr(typeInfo, this.builder.resolver);
     this.ownTypeInfoExpr = `${this.serializerExpr}.getTypeInfo()`;
   }
 
@@ -1172,11 +1170,8 @@ class StructSerializerGenerator extends BaseSerializerGenerator {
   ): string {
     const internalTypeId = this.getInternalTypeId();
     const localHash = this.getHash();
-    let namesStmt = "";
-    let typeMetaStmt = "";
-    let readUserTypeIdStmt = "";
     const unchangedStmt = onMetaUnchanged?.() ?? "";
-    const readCompatibleTypeMeta = () => {
+    if (internalTypeId === TypeId.COMPATIBLE_STRUCT) {
       const changedSerializer = this.scope.uniqueName("changedSerializer");
       let unchangedBranch = "";
       if (unchangedStmt && !metaChangedExits) {
@@ -1187,42 +1182,64 @@ class StructSerializerGenerator extends BaseSerializerGenerator {
       // The generated serializer owns its concrete local TypeMeta. Pass that
       // owner directly; nested fields use readEmbed's already-hoisted owner.
       return `
-          const ${changedSerializer} = ${this.builder.typeMetaResolver.readCompatibleStructSerializer(localHash, "serializer")};
-          if (${changedSerializer} !== undefined) {
-            ${onMetaChanged?.(changedSerializer) ?? `return ${changedSerializer};`}
-          }${unchangedBranch}
-          `;
-    };
+        if (${this.builder.reader.readUint8()} !== ${TypeId.COMPATIBLE_STRUCT}) {
+          ${this.builder.typeMetaResolver.throwUnexpectedWireTypeId(TypeId.COMPATIBLE_STRUCT)};
+        }
+        const ${changedSerializer} = ${this.builder.typeMetaResolver.readCompatibleStructSerializer(localHash, "serializer")};
+        if (${changedSerializer} !== undefined) {
+          ${onMetaChanged?.(changedSerializer) ?? `return ${changedSerializer};`}
+        }${unchangedBranch}
+        ${!metaChangedExits ? "" : unchangedStmt}
+      `;
+    }
+    const wireTypeId = this.scope.uniqueName("wireTypeId");
+    const identityKind = this.typeInfo.identityKind;
+    let bodyStmt = "";
     switch (internalTypeId) {
       case TypeId.STRUCT:
-        readUserTypeIdStmt = `${this.builder.reader.readVarUint32Small7()};`;
+        bodyStmt = `
+          if (${wireTypeId} !== ${TypeId.STRUCT}) {
+            ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.STRUCT, identityKind)};
+          }
+        `;
         break;
-      case TypeId.NAMED_COMPATIBLE_STRUCT:
-      case TypeId.COMPATIBLE_STRUCT:
-        typeMetaStmt = readCompatibleTypeMeta();
+      case TypeId.TYPED_STRUCT:
+        bodyStmt = `
+          if (${wireTypeId} === ${TypeId.TYPED_STRUCT}) {
+            ${this.builder.reader.readVarUint32Small7()};
+          } else {
+            ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.TYPED_STRUCT, identityKind)};
+          }
+        `;
         break;
       case TypeId.NAMED_STRUCT:
-        if (!this.builder.resolver.isCompatible()) {
-          namesStmt = `
-            ${this.builder.metaStringResolver.readNamespace()};
-            ${this.builder.metaStringResolver.readTypeName()};
-          `;
-        } else {
-          typeMetaStmt = readCompatibleTypeMeta();
-        }
+        bodyStmt = `
+          if (${wireTypeId} === ${TypeId.NAMED_STRUCT}) {
+            ${
+              this.builder.resolver.isCompatible()
+                ? `${this.builder.typeMetaResolver.readNamedTypeMeta(
+                    TypeId.NAMED_STRUCT,
+                    this.typeInfo.namespace,
+                    this.typeInfo.typeName,
+                    "serializer",
+                  )};`
+                : `
+                  ${this.builder.metaStringResolver.readNamespace()};
+                  ${this.builder.metaStringResolver.readTypeName()};
+                `
+            }
+          } else {
+            ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.NAMED_STRUCT, identityKind)};
+          }
+        `;
         break;
       default:
-        if (this.builder.resolver.isCompatible()) {
-          typeMetaStmt = readCompatibleTypeMeta();
-        }
         break;
     }
     return `
-      ${this.builder.reader.readUint8()};
-      ${readUserTypeIdStmt}
-      ${namesStmt}
-      ${typeMetaStmt}
-      ${typeMetaStmt && !metaChangedExits ? "" : unchangedStmt}
+      const ${wireTypeId} = ${this.builder.reader.readUint8()};
+      ${bodyStmt}
+      ${unchangedStmt}
     `;
   }
 
@@ -1235,10 +1252,7 @@ class StructSerializerGenerator extends BaseSerializerGenerator {
     const builder = this.builder;
     const internalTypeId = this.getInternalTypeId();
     const serializer = builder.resolver.getSerializerByTypeInfo(this.typeInfo);
-    const canInlineCompatibleTypeInfo =
-      internalTypeId === TypeId.COMPATIBLE_STRUCT ||
-      internalTypeId === TypeId.NAMED_COMPATIBLE_STRUCT ||
-      (internalTypeId === TypeId.NAMED_STRUCT && builder.resolver.isCompatible());
+    const canInlineCompatibleTypeInfo = internalTypeId === TypeId.COMPATIBLE_STRUCT;
     const canUseHeaderCacheFastPath = canInlineCompatibleTypeInfo && serializer?._initialized;
     const inlineCompatibleTypeInfo = (
       onMetaChanged: (changedSerializer: string) => string,
@@ -1258,7 +1272,9 @@ class StructSerializerGenerator extends BaseSerializerGenerator {
       const changedSerializer = scope.uniqueName("changedSerializer");
       const hoistedHash = scope.declare("serHash", `${hoisted}.getHash()`);
       return `
-              ${builder.reader.readUint8()};
+              if (${builder.reader.readUint8()} !== ${TypeId.COMPATIBLE_STRUCT}) {
+                ${builder.typeMetaResolver.throwUnexpectedWireTypeId(TypeId.COMPATIBLE_STRUCT)};
+              }
               const ${changedSerializer} = ${builder.typeMetaResolver.readCompatibleStructSerializer(hoistedHash, hoisted)};
               if (${changedSerializer} !== undefined) {
                 ${onMetaChanged(changedSerializer)}
@@ -1391,9 +1407,10 @@ class StructSerializerGenerator extends BaseSerializerGenerator {
     let writeUserTypeIdStmt = "";
     switch (internalTypeId) {
       case TypeId.STRUCT:
+        break;
+      case TypeId.TYPED_STRUCT:
         writeUserTypeIdStmt = this.builder.writer.writeVarUint32Small7(this.typeInfo.userTypeId);
         break;
-      case TypeId.NAMED_COMPATIBLE_STRUCT:
       case TypeId.COMPATIBLE_STRUCT:
         {
           const bytes = this.typeMetaBytesExpr();
@@ -1441,30 +1458,34 @@ class StructSerializerGenerator extends BaseSerializerGenerator {
     let fixedSize = 8;
     if (options!.props) {
       Object.values(options!.props).forEach((x) => {
+        if (TypeId.structType(x.typeId)) {
+          const existing = this.builder.resolver.getSerializerByTypeInfo(x);
+          fixedSize += existing?._initialized ? existing.fixedSize : 8;
+          return;
+        }
         const propGenerator = new (CodegenRegistry.get(x.typeId)!)(x, this.builder, this.scope);
         fixedSize += propGenerator.getFixedSize();
       });
     } else {
-      fixedSize += this.builder.resolver.getSerializerByName(typeInfo.named!)!.fixedSize;
+      fixedSize += this.builder.resolver.getSerializerByTypeInfo(typeInfo)?.fixedSize ?? 8;
     }
     return fixedSize;
   }
 
   getHash(): string {
-    return TypeMeta.fromTypeInfo(this.typeInfo, this.builder.resolver).getHash().toString();
+    const localTypeMeta = this.getLocalTypeMeta();
+    return localTypeMeta ? localTypeMeta.getHash().toString() : "0";
   }
 
   getTypeMetaBytes(): string {
-    return this.typeMetaBytesExpr();
+    return this.getLocalTypeMeta() ? this.typeMetaBytesExpr() : "undefined";
   }
 
   getLocalTypeMeta(): TypeMeta | undefined {
     const typeId = this.getTypeId();
     if (
       !this.builder.resolver.isCompatible() ||
-      (typeId !== TypeId.COMPATIBLE_STRUCT &&
-        typeId !== TypeId.NAMED_COMPATIBLE_STRUCT &&
-        typeId !== TypeId.NAMED_STRUCT)
+      (typeId !== TypeId.COMPATIBLE_STRUCT && typeId !== TypeId.NAMED_STRUCT)
     ) {
       return undefined;
     }
@@ -1481,6 +1502,6 @@ class StructSerializerGenerator extends BaseSerializerGenerator {
 }
 
 CodegenRegistry.register(TypeId.STRUCT, StructSerializerGenerator);
+CodegenRegistry.register(TypeId.TYPED_STRUCT, StructSerializerGenerator);
 CodegenRegistry.register(TypeId.NAMED_STRUCT, StructSerializerGenerator);
 CodegenRegistry.register(TypeId.COMPATIBLE_STRUCT, StructSerializerGenerator);
-CodegenRegistry.register(TypeId.NAMED_COMPATIBLE_STRUCT, StructSerializerGenerator);

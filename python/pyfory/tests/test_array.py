@@ -86,7 +86,7 @@ class NestedDenseArrays:
 
 
 def test_unsigned_array_typedef_type_ids():
-    fory = Fory(xlang=True, compatible=False)
+    fory = Fory(xlang=True, compatible=True)
     fory.register_type(UnsignedArrays, name="test.UnsignedArrays")
 
     typedef = encode_typedef(fory.type_resolver, UnsignedArrays)

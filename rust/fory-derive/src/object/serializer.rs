@@ -97,6 +97,8 @@ pub fn derive_serializer(
         read_with_type_info,
         read_data,
         read_type_info,
+        read_group_type_info,
+        is_evolving,
         default_value,
         reserved_space,
         static_type_id,
@@ -113,7 +115,8 @@ pub fn derive_serializer(
                         return err.into_compile_error().into();
                     }
                 };
-            let actual_type_id = if attrs.evolving == Some(false) {
+            let is_evolving = attrs.evolving != Some(false);
+            let actual_type_id = if !is_evolving {
                 misc::gen_actual_type_id_no_evolving()
             } else {
                 misc::gen_actual_type_id()
@@ -135,6 +138,23 @@ pub fn derive_serializer(
                 read::gen_read_with_type_info(),
                 read::gen_read_data(&data.fields, &source, &target_path),
                 read::gen_read_type_info(),
+                quote! {
+                    #[inline(always)]
+                    fn read_group_type_info(
+                        context: &mut fory_core::ReadContext,
+                    ) -> ::std::result::Result<
+                        ::std::option::Option<::std::rc::Rc<fory_core::TypeInfo>>,
+                        fory_core::Error,
+                    > {
+                        if context.is_compatible() {
+                            fory_core::serializer::struct_::read_compatible_group_type_info::<Self>(context)
+                        } else {
+                            <Self as fory_core::Serializer>::read_type_info(context)?;
+                            Ok(None)
+                        }
+                    }
+                },
+                is_evolving,
                 read::gen_default_value(&data.fields, &source, &target_path),
                 write::gen_reserved_space(&source),
                 quote! { fory_core::TypeId::STRUCT },
@@ -160,6 +180,8 @@ pub fn derive_serializer(
             derive_enum::gen_read_with_type_info(data),
             derive_enum::gen_read_data(data, &ast.generics, &target_path),
             derive_enum::gen_read_type_info(data),
+            quote! {},
+            true,
             derive_enum::gen_default_value(data, &target_path),
             derive_enum::gen_reserved_space(),
             derive_enum::gen_static_type_id(data),
@@ -173,7 +195,25 @@ pub fn derive_serializer(
         }
     };
 
-    let type_index = misc::allocate_type_id();
+    // P0-3: Process-unique runtime slot allocation so multi-crate types and generic
+    // instantiations (e.g. PageResult<Order> vs PageResult<User>) never collide.
+    let has_type_or_const_params =
+        ast.generics.type_params().next().is_some() || ast.generics.const_params().next().is_some();
+    let type_index_body = if has_type_or_const_params {
+        quote! {
+            fory_core::resolver::type_resolver::generic_type_slot::<Self>()
+        }
+    } else {
+        quote! {
+            static LOCAL_TYPE_SLOT: ::std::sync::atomic::AtomicU32 =
+                ::std::sync::atomic::AtomicU32::new(u32::MAX);
+            let slot = LOCAL_TYPE_SLOT.load(::std::sync::atomic::Ordering::Relaxed);
+            if slot != u32::MAX {
+                return slot;
+            }
+            fory_core::resolver::type_resolver::init_local_type_slot(&LOCAL_TYPE_SLOT)
+        }
+    };
     let serializer_arc = send_sync.serializer;
     let compatible_arc = send_sync.struct_read_compatible;
     let generated = quote! {
@@ -189,7 +229,7 @@ pub fn derive_serializer(
         impl #impl_generics fory_core::StructSerializer for #name #ty_generics #where_clause {
             #[inline(always)]
             fn type_index() -> u32 {
-                #type_index
+                #type_index_body
             }
 
             #[cold]
@@ -244,6 +284,8 @@ pub fn derive_serializer(
 
         impl #impl_generics fory_core::Serializer for #name #ty_generics #where_clause {
             type Target = #target_ty;
+
+            const IS_EVOLVING: bool = #is_evolving;
 
             const READ_DATA_ALWAYS_ADVANCES: bool = #read_data_always_advances;
 
@@ -314,6 +356,8 @@ pub fn derive_serializer(
             ) -> ::std::result::Result<(), fory_core::Error> {
                 #read_type_info
             }
+
+            #read_group_type_info
 
             #[inline(always)]
             fn static_type_id() -> fory_core::TypeId {

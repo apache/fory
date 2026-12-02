@@ -208,6 +208,18 @@ public class PythonXlangTest extends XlangTestBase {
 
   @Override
   @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
+  public void testUnregisteredSimpleStruct(boolean enableCodegen) throws IOException {
+    super.testUnregisteredSimpleStruct(enableCodegen);
+  }
+
+  @Override
+  @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
+  public void testAsymmetricSimpleStruct(boolean enableCodegen) throws IOException {
+    super.testAsymmetricSimpleStruct(enableCodegen);
+  }
+
+  @Override
+  @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
   public void testStructEvolvingOverride(boolean enableCodegen) throws IOException {
     super.testStructEvolvingOverride(enableCodegen);
   }
