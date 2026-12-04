@@ -487,9 +487,11 @@ func isInternalTypeWithoutTypeMeta(t reflect.Type) bool {
 }
 
 var (
-	unionMarkerType = reflect.TypeOf((*UnionMarker)(nil)).Elem()
-	unionGetterType = reflect.TypeOf((*UnionGetter)(nil)).Elem()
-	unionSetterType = reflect.TypeOf((*UnionSetter)(nil)).Elem()
+	enumMarkerType      = reflect.TypeOf((*EnumMarker)(nil)).Elem()
+	unionMarkerType     = reflect.TypeOf((*UnionMarker)(nil)).Elem()
+	unionGetterType     = reflect.TypeOf((*UnionGetter)(nil)).Elem()
+	unionSetterType     = reflect.TypeOf((*UnionSetter)(nil)).Elem()
+	unionDescriptorType = reflect.TypeOf((*UnionDescriptor)(nil)).Elem()
 )
 
 // isUnionType checks if a type implements the union accessors.
@@ -997,13 +999,17 @@ func isBuiltinPrimitiveElem(t reflect.Type) bool {
 	return t.PkgPath() == "" || t == float16Type || t == bfloat16Type
 }
 
-// isUnregisteredEnumType reports whether t is a user-defined named integer type
-// (the idiomatic Go enum representation) that is not a built-in numeric alias.
+// isUnregisteredEnumType reports whether t is a user-defined numeric type explicitly marked
+// as a Fory enum via EnumMarker. Ordinary named integer types such as `type Balance int64`
+// are not enums and preserve their underlying scalar integer encoding and full value range.
 func isUnregisteredEnumType(t reflect.Type) bool {
 	if t == nil || t.PkgPath() == "" || t == durationType || t == float16Type || t == bfloat16Type {
 		return false
 	}
-	return isNumericKind(t.Kind())
+	if !isNumericKind(t.Kind()) {
+		return false
+	}
+	return t.Implements(enumMarkerType) || reflect.PtrTo(t).Implements(enumMarkerType)
 }
 
 // typeIdFromKind derives a TypeId from a reflect.Type's kind

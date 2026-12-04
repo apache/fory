@@ -718,4 +718,97 @@ public class Fory20UnregisteredTest extends ForyTestBase {
         reader.deserialize(envelopeBytes, NativeSkipByNameReceiver.class);
     assertEquals(skipped.keep, 99);
   }
+
+  public static class ThreeLayerBaseV1 {
+    public int x;
+  }
+
+  public static class ThreeLayerMidV1 extends ThreeLayerBaseV1 {
+    public int z;
+  }
+
+  public static class ThreeLayerLeafV1 extends ThreeLayerMidV1 {
+    public int y;
+  }
+
+  public static class ThreeLayerBaseV2 {
+    public int x;
+  }
+
+  public static class ThreeLayerMidV2 extends ThreeLayerBaseV2 {
+    public int z;
+    public int x;
+  }
+
+  public static class ThreeLayerLeafV2 extends ThreeLayerMidV2 {
+    public int y;
+  }
+
+  public static class ShadowBase {
+    public int x;
+  }
+
+  public static class ShadowMid extends ShadowBase {
+    public int z;
+  }
+
+  public static class ShadowLeaf extends ShadowMid {
+    public int x;
+  }
+
+  @Test
+  public void testJavaNativeThreeLayerAnchorPreservesSuperFieldWithShadowing() {
+    for (boolean codegen : new boolean[] {true, false}) {
+      // V1 -> V2: Base -> Mid (registered by ID) -> Leaf, where V2 adds shadowing Mid.x.
+      Fory writer =
+          Fory.builder()
+              .withXlang(false)
+              .withCompatible(true)
+              .withCodegen(codegen)
+              .requireClassRegistration(true)
+              .build();
+      writer.register(ThreeLayerMidV1.class, 4201);
+
+      Fory reader =
+          Fory.builder()
+              .withXlang(false)
+              .withCompatible(true)
+              .withCodegen(codegen)
+              .requireClassRegistration(true)
+              .build();
+      reader.register(ThreeLayerMidV2.class, 4201);
+
+      ThreeLayerLeafV1 v1 = new ThreeLayerLeafV1();
+      ((ThreeLayerBaseV1) v1).x = 11;
+      v1.z = 22;
+      v1.y = 33;
+      byte[] v1Bytes = writer.serialize(v1);
+
+      ThreeLayerLeafV2 v2 = reader.deserialize(v1Bytes, ThreeLayerLeafV2.class);
+      assertEquals(((ThreeLayerBaseV2) v2).x, 11);
+      assertEquals(((ThreeLayerMidV2) v2).x, 0);
+      assertEquals(v2.z, 22);
+      assertEquals(v2.y, 33);
+
+      // Unchanged 3-layer hierarchy with shadowed Base.x and Leaf.x and registered Mid.
+      Fory sameSchema =
+          Fory.builder()
+              .withXlang(false)
+              .withCompatible(true)
+              .withCodegen(codegen)
+              .requireClassRegistration(true)
+              .build();
+      sameSchema.register(ShadowMid.class, 4202);
+
+      ShadowLeaf src = new ShadowLeaf();
+      ((ShadowBase) src).x = 101;
+      src.z = 202;
+      src.x = 303;
+      byte[] shadowBytes = sameSchema.serialize(src);
+      ShadowLeaf decoded = sameSchema.deserialize(shadowBytes, ShadowLeaf.class);
+      assertEquals(((ShadowBase) decoded).x, 101);
+      assertEquals(decoded.z, 202);
+      assertEquals(decoded.x, 303);
+    }
+  }
 }

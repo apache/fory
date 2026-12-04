@@ -491,7 +491,7 @@ extension ReadContext {
         return [:]
     }
 
-    private func readSkippedUnion() throws -> Any {
+    internal func readSkippedUnion() throws -> Any {
         _ = try buffer.readVarUInt32()
         // The selected TypeInfo owns the materialization depth. Route through
         // readSkippedValue so unregistered union payloads can also be skipped.

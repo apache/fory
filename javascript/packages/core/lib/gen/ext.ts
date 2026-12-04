@@ -101,23 +101,33 @@ class ExtSerializerGenerator extends BaseSerializerGenerator {
           }
         `;
         break;
-      case TypeId.TYPED_EXT:
+      case TypeId.TYPED_EXT: {
+        const wireUserTypeId = this.scope.uniqueName("wireUserTypeId");
         bodyStmt = `
           if (${wireTypeId} === ${TypeId.TYPED_EXT}) {
-            ${this.builder.reader.readVarUint32Small7()};
+            const ${wireUserTypeId} = ${this.builder.reader.readVarUint32Small7()};
+            if (${wireUserTypeId} !== ${this.typeInfo.userTypeId}) {
+              ${this.builder.typeMetaResolver.throwUserTypeIdMismatch(TypeId.TYPED_EXT, this.typeInfo.userTypeId, wireUserTypeId)};
+            }
           } else {
             ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.TYPED_EXT, identityKind)};
           }
         `;
         break;
-      case TypeId.NAMED_EXT:
+      }
+      case TypeId.NAMED_EXT: {
+        const wireNs = this.scope.uniqueName("wireNs");
+        const wireName = this.scope.uniqueName("wireName");
         bodyStmt = `
           if (${wireTypeId} === ${TypeId.NAMED_EXT}) {
             ${
               !this.builder.resolver.isCompatible()
                 ? `
-                  ${this.builder.metaStringResolver.readNamespace()};
-                  ${this.builder.metaStringResolver.readTypeName()};
+                  const ${wireNs} = ${this.builder.metaStringResolver.readNamespace()};
+                  const ${wireName} = ${this.builder.metaStringResolver.readTypeName()};
+                  if (${wireNs} !== ${CodecBuilder.sourceString(this.typeInfo.namespace)} || ${wireName} !== ${CodecBuilder.sourceString(this.typeInfo.typeName)}) {
+                    ${this.builder.typeMetaResolver.throwNamedTypeMismatch(TypeId.NAMED_EXT, this.typeInfo.namespace, this.typeInfo.typeName, wireNs, wireName)};
+                  }
                 `
                 : `${this.builder.typeMetaResolver.readNamedTypeMeta(
                     TypeId.NAMED_EXT,
@@ -131,6 +141,7 @@ class ExtSerializerGenerator extends BaseSerializerGenerator {
           }
         `;
         break;
+      }
     }
     return `
       const ${wireTypeId} = ${this.builder.reader.readUint8()};

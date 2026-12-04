@@ -764,10 +764,60 @@ export class ReadContext {
     );
   }
 
+  throwUserTypeIdMismatch(
+    expectedTypeId: number,
+    expectedUserTypeId: number,
+    actualUserTypeId: number,
+  ): never {
+    throw new Error(
+      `Type identity mismatch: expected type ${expectedTypeId} userTypeId ${expectedUserTypeId}, got userTypeId ${actualUserTypeId}`,
+    );
+  }
+
+  throwNamedTypeMismatch(
+    expectedTypeId: number,
+    expectedNamespace: string,
+    expectedTypeName: string,
+    actualNamespace: string,
+    actualTypeName: string,
+  ): never {
+    throw new Error(
+      `Type identity mismatch: expected named type ${expectedTypeId} ${expectedNamespace}$${expectedTypeName}, got ${actualNamespace}$${actualTypeName}`,
+    );
+  }
+
+  private isSameUnboundTarget(resolved: Serializer | undefined, expectedTypeInfo?: TypeInfo) {
+    if (resolved === undefined || expectedTypeInfo === undefined) {
+      return false;
+    }
+    const resolvedTypeInfo = resolved.getTypeInfo();
+    if (resolvedTypeInfo.schemaOwner === expectedTypeInfo.schemaOwner) {
+      return true;
+    }
+    if (
+      TypeId.enumType(resolvedTypeInfo.typeId) &&
+      TypeId.enumType(expectedTypeInfo.typeId) &&
+      resolvedTypeInfo.options?.enumProps !== undefined &&
+      resolvedTypeInfo.options.enumProps === expectedTypeInfo.options?.enumProps
+    ) {
+      return true;
+    }
+    if (
+      TypeId.extType(resolvedTypeInfo.typeId) &&
+      TypeId.extType(expectedTypeInfo.typeId) &&
+      resolvedTypeInfo.options?.creator !== undefined &&
+      resolvedTypeInfo.options.creator === expectedTypeInfo.options?.creator
+    ) {
+      return true;
+    }
+    return false;
+  }
+
   readAsymmetricNonEvolvingTypeInfo(
     wireTypeId: number,
     expectedTypeId: number,
     expectedIdentityKind: number,
+    expectedTypeInfo?: TypeInfo,
   ) {
     if (
       wireTypeId === TypeId.COMPATIBLE_STRUCT ||
@@ -782,6 +832,12 @@ export class ReadContext {
     if (TypeId.needsUserTypeId(wireTypeId)) {
       const wireUserTypeId = this.reader.readVarUint32Small7();
       if (expectedIdentityKind === TypeIdentityKind.UNBOUND) {
+        const resolved = this.typeResolver.getSerializerById(wireTypeId, wireUserTypeId);
+        if (resolved !== undefined && !this.isSameUnboundTarget(resolved, expectedTypeInfo)) {
+          throw new Error(
+            `Type identity mismatch: wire type ${wireTypeId} userTypeId ${wireUserTypeId} resolves to a different registered type`,
+          );
+        }
         return;
       }
       throw new Error(
@@ -791,10 +847,16 @@ export class ReadContext {
     if (TypeId.isNamedType(wireTypeId)) {
       if (expectedIdentityKind === TypeIdentityKind.UNBOUND) {
         if (this.isCompatible()) {
-          this.readIdentityOnlyTypeMetaForUnboundTarget(wireTypeId);
+          this.readIdentityOnlyTypeMetaForUnboundTarget(wireTypeId, expectedTypeInfo);
         } else {
-          this.readNamespace();
-          this.readTypeName();
+          const wireNs = this.readNamespace();
+          const wireName = this.readTypeName();
+          const resolved = this.typeResolver.getSerializerByName(`${wireNs}$${wireName}`);
+          if (resolved !== undefined && !this.isSameUnboundTarget(resolved, expectedTypeInfo)) {
+            throw new Error(
+              `Type identity mismatch: wire named type ${wireNs}$${wireName} resolves to a different registered type`,
+            );
+          }
         }
         return;
       }
@@ -805,12 +867,21 @@ export class ReadContext {
     this.throwUnexpectedWireTypeId(expectedTypeId, wireTypeId);
   }
 
-  private readIdentityOnlyTypeMetaForUnboundTarget(expectedWireTypeId: number) {
+  private readIdentityOnlyTypeMetaForUnboundTarget(
+    expectedWireTypeId: number,
+    expectedTypeInfo?: TypeInfo,
+  ) {
     const idOrLen = this.reader.readVarUInt32();
     if (idOrLen & 1) {
       const typeMeta = this.readTypeMetaRef(idOrLen);
       if (typeMeta.getTypeId() !== expectedWireTypeId) {
         this.throwTypeMetaWireType(expectedWireTypeId, typeMeta.getTypeId());
+      }
+      const resolved = this.serializerByTypeMeta(typeMeta);
+      if (resolved !== undefined && !this.isSameUnboundTarget(resolved, expectedTypeInfo)) {
+        throw new Error(
+          `Type identity mismatch: wire named type ${typeMeta.getNs()}$${typeMeta.getTypeName()} resolves to a different registered type`,
+        );
       }
       return;
     }
@@ -828,6 +899,12 @@ export class ReadContext {
       TypeMeta.skipBodyByHeaderLow(this.reader, headerLow);
       this.rememberTypeMeta(cachedTypeMeta);
       this.typeMeta.push(cachedTypeMeta);
+      const resolved = this.serializerByTypeMeta(cachedTypeMeta);
+      if (resolved !== undefined && !this.isSameUnboundTarget(resolved, expectedTypeInfo)) {
+        throw new Error(
+          `Type identity mismatch: wire named type ${cachedTypeMeta.getNs()}$${cachedTypeMeta.getTypeName()} resolves to a different registered type`,
+        );
+      }
       return;
     }
     const header = (BigInt(headerHigh) << 32n) | BigInt(headerLow);
@@ -853,6 +930,14 @@ export class ReadContext {
       }
     }
     this.typeMeta.push(typeMeta);
+    if (
+      localSerializer !== undefined &&
+      !this.isSameUnboundTarget(localSerializer, expectedTypeInfo)
+    ) {
+      throw new Error(
+        `Type identity mismatch: wire named type ${typeMeta.getNs()}$${typeMeta.getTypeName()} resolves to a different registered type`,
+      );
+    }
   }
 
   private checkCompatibleTypeMetaOwner(typeMeta: TypeMeta, original?: Serializer) {

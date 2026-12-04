@@ -408,8 +408,27 @@ class TypeMetaContextBuilder {
     wireTypeId: string,
     expectedTypeId: number,
     expectedIdentityKind: number,
+    expectedTypeInfo = "typeInfo",
   ) {
-    return `${this.readHolder}.readAsymmetricNonEvolvingTypeInfo(${wireTypeId}, ${expectedTypeId}, ${expectedIdentityKind})`;
+    return `${this.readHolder}.readAsymmetricNonEvolvingTypeInfo(${wireTypeId}, ${expectedTypeId}, ${expectedIdentityKind}, ${expectedTypeInfo})`;
+  }
+
+  throwUserTypeIdMismatch(
+    expectedTypeId: number,
+    expectedUserTypeId: number,
+    actualUserTypeId: string,
+  ) {
+    return `${this.readHolder}.throwUserTypeIdMismatch(${expectedTypeId}, ${expectedUserTypeId}, ${actualUserTypeId})`;
+  }
+
+  throwNamedTypeMismatch(
+    expectedTypeId: number,
+    expectedNamespace: string,
+    expectedTypeName: string,
+    actualNamespace: string,
+    actualTypeName: string,
+  ) {
+    return `${this.readHolder}.throwNamedTypeMismatch(${expectedTypeId}, ${CodecBuilder.sourceString(expectedNamespace)}, ${CodecBuilder.sourceString(expectedTypeName)}, ${actualNamespace}, ${actualTypeName})`;
   }
 
   throwUnexpectedWireTypeId(expectedTypeId: number, wireTypeId?: string) {

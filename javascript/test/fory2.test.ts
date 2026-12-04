@@ -484,4 +484,91 @@ describe("fory 2.0", () => {
     // Unregistered BY_ID type passed to serialize/deserialize must also fail after freeze.
     expect(() => f2.serialize({ y: 2 }, B)).toThrow(/must be registered before first use/);
   });
+
+  test("rejects conflicting registered identities for enum, ext, union, and non-evolving struct", () => {
+    for (const compatible of [true, false]) {
+      const fory = new Fory({ compatible });
+
+      const EnumA = { RED: "red", GREEN: "green" } as const;
+      const EnumB = { BLUE: "blue", YELLOW: "yellow" } as const;
+      const enumASchema = Type.enum(41, EnumA);
+      const enumBSchema = Type.enum(42, EnumB);
+      const enumUnboundSchema = Type.enum(EnumB);
+      const namedEnumASchema = Type.enum("test.EnumA", EnumA);
+      const namedEnumBSchema = Type.enum("test.EnumB", EnumB);
+
+      class ExtA {
+        n = 0;
+      }
+      class ExtB {
+        n = 0;
+      }
+      Type.ext(51)(ExtA);
+      Type.ext(52)(ExtB);
+      const extImpl = {
+        write(ctx: WriteContext, v: { n: number }) {
+          ctx.writeInt32(v.n);
+        },
+        read(ctx: ReadContext, result: { n: number }) {
+          result.n = ctx.readInt32();
+        },
+      };
+
+      const unionASchema = Type.union(61, { 0: Type.int32(), 1: Type.string() });
+      const unionBSchema = Type.union(62, { 0: Type.int32(), 1: Type.string() });
+
+      const structASchema = Type.struct(71, { x: Type.int32() });
+      const structBSchema = Type.struct(72, { x: Type.int32() });
+
+      const regEnumA = fory.register(enumASchema);
+      const regEnumB = fory.register(enumBSchema);
+      const regUnboundEnum = fory.register(enumUnboundSchema);
+      const regNamedEnumA = fory.register(namedEnumASchema);
+      const regNamedEnumB = fory.register(namedEnumBSchema);
+      const regExtA = fory.register(ExtA, extImpl);
+      const regExtB = fory.register(ExtB, extImpl);
+      const regUnionA = fory.register(unionASchema);
+      const regUnionB = fory.register(unionBSchema);
+      const regStructA = fory.register(structASchema);
+      const regStructB = fory.register(structBSchema);
+
+      // Matching IDs succeed.
+      const enumABytes = regEnumA.serialize(EnumA.RED);
+      expect(fory.deserialize(enumABytes, enumASchema)).toBe(EnumA.RED);
+      expect(regEnumA.deserialize(enumABytes)).toBe(EnumA.RED);
+      // Conflicting known numeric enum ID must fail on both registered and unbound targets.
+      expect(() => fory.deserialize(enumABytes, enumBSchema)).toThrow(/identity mismatch/i);
+      expect(() => regEnumB.deserialize(enumABytes)).toThrow(/identity mismatch/i);
+      expect(() => regUnboundEnum.deserialize(enumABytes)).toThrow(/identity mismatch/i);
+
+      // Matching named enums succeed; conflicting named enums fail.
+      const namedEnumABytes = regNamedEnumA.serialize(EnumA.RED);
+      expect(regNamedEnumA.deserialize(namedEnumABytes)).toBe(EnumA.RED);
+      expect(() => regNamedEnumB.deserialize(namedEnumABytes)).toThrow(/mismatch/i);
+      expect(() => regUnboundEnum.deserialize(namedEnumABytes)).toThrow(/identity mismatch/i);
+
+      // Asymmetric unknown wire enum ID still adapts to an unbound enum target.
+      const separateWriter = new Fory({ compatible });
+      const unknownEnumBytes = separateWriter.register(Type.enum(999, EnumA)).serialize(EnumA.RED);
+      expect(regUnboundEnum.deserialize(unknownEnumBytes)).toBe(EnumB.BLUE);
+
+      // EXT conflicts fail; matching succeeds.
+      const extABytes = regExtA.serialize({ n: 123 });
+      expect((regExtA.deserialize(extABytes) as ExtA).n).toBe(123);
+      expect(() => regExtB.deserialize(extABytes)).toThrow(/identity mismatch/i);
+      expect(() => fory.deserialize(extABytes, ExtB)).toThrow(/identity mismatch/i);
+
+      // Union conflicts fail; matching succeeds.
+      const unionABytes = regUnionA.serialize({ case: 0, value: 7 });
+      expect(regUnionA.deserialize(unionABytes)).toEqual({ case: 0, value: 7 });
+      expect(() => regUnionB.deserialize(unionABytes)).toThrow(/identity mismatch/i);
+      expect(() => fory.deserialize(unionABytes, unionBSchema)).toThrow(/identity mismatch/i);
+
+      // Struct conflicts fail; matching succeeds.
+      const structABytes = regStructA.serialize({ x: 9 });
+      expect(regStructA.deserialize(structABytes)).toEqual({ x: 9 });
+      expect(() => regStructB.deserialize(structABytes)).toThrow(/mismatch/i);
+      expect(() => fory.deserialize(structABytes, structBSchema)).toThrow(/mismatch/i);
+    }
+  });
 });

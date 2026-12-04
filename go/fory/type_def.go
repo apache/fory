@@ -387,6 +387,9 @@ func (td *TypeDef) buildTypeInfoForTarget(resolver *TypeResolver, targetType ref
 				localInfo.Serializer != nil && isUnionTypeId(TypeId(localInfo.TypeID)) {
 				return localInfo, nil
 			}
+			if localInfo, unionErr := resolver.getOrCreateLocalUnionTypeInfo(targetType); unionErr == nil && localInfo != nil {
+				return localInfo, nil
+			}
 		}
 		return nil, DeserializationErrorf("wire type NAMED_UNION cannot be materialized as %v", targetType)
 	default:

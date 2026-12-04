@@ -232,6 +232,8 @@ func assertEqualFloat64(expected, actual float64, name string) {
 
 type Color int32
 
+func (Color) ForyEnumMarker() {}
+
 const (
 	GREEN Color = 0
 	RED   Color = 1
@@ -263,6 +265,8 @@ type TwoStringFieldStruct struct {
 
 // Enum field structs for testing
 type TestEnum int32
+
+func (TestEnum) ForyEnumMarker() {}
 
 const (
 	VALUE_A TestEnum = 0
