@@ -19,6 +19,8 @@
 
 package org.apache.fory.type;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import org.apache.fory.annotation.Internal;
@@ -139,7 +141,16 @@ public class ScalaTypes {
   }
 
   public static boolean isScalaEnumType(Class<?> cls) {
-    return resolveScalaEnumClass(cls) != null;
+    Class<?> enumClass = resolveScalaEnumClass(cls);
+    if (enumClass == null) {
+      return false;
+    }
+    try {
+      Method values = enumClass.getMethod("values");
+      return Modifier.isStatic(values.getModifiers());
+    } catch (NoSuchMethodException e) {
+      return false;
+    }
   }
 
   public static Class<?> resolveScalaEnumClass(Class<?> cls) {

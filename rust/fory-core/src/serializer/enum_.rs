@@ -16,11 +16,10 @@
 // under the License.
 
 use crate::context::{ReadContext, WriteContext};
-use crate::ensure;
 use crate::error::Error;
 use crate::meta::FieldInfo;
 use crate::resolver::{RefFlag, RefMode, TypeResolver};
-use crate::serializer::Serializer;
+use crate::serializer::{Serializer, StructSerializer};
 use crate::type_id::TypeId;
 
 #[inline(always)]
@@ -28,7 +27,7 @@ pub fn actual_type_id(_type_id: u32, register_by_name: bool, _compatible: bool) 
     if register_by_name {
         TypeId::NAMED_ENUM as u32
     } else {
-        TypeId::ENUM as u32
+        TypeId::TYPED_ENUM as u32
     }
 }
 
@@ -49,27 +48,8 @@ pub fn write<S: Serializer>(
 }
 
 #[inline(always)]
-pub fn write_type_info<S: Serializer>(context: &mut WriteContext) -> Result<(), Error> {
-    let provider_type_id = std::any::TypeId::of::<S>();
-    let type_info = context
-        .get_type_resolver()
-        .get_provider_type_info(&provider_type_id)?;
-    let type_id = type_info.get_type_id();
-    context.writer.write_u8(type_id as u8);
-    if type_id == TypeId::ENUM {
-        context.writer.write_var_u32(type_info.get_user_type_id());
-        return Ok(());
-    }
-    if context.is_share_meta() {
-        // Write type meta inline using streaming protocol
-        context.write_type_meta(provider_type_id)?;
-    } else {
-        let namespace = type_info.get_namespace();
-        let type_name = type_info.get_type_name();
-        context.write_meta_string_bytes(namespace)?;
-        context.write_meta_string_bytes(type_name)?;
-    }
-    Ok(())
+pub fn write_type_info<S: StructSerializer>(context: &mut WriteContext) -> Result<(), Error> {
+    context.write_struct_type_info::<S>()
 }
 
 #[inline(always)]
@@ -101,18 +81,8 @@ pub fn read<S: Serializer>(
 }
 
 #[inline(always)]
-pub fn read_type_info<S: Serializer>(context: &mut ReadContext) -> Result<(), Error> {
-    let local_type_id = context
-        .get_type_resolver()
-        .get_provider_type_info(&std::any::TypeId::of::<S>())?
-        .get_type_id();
-    let type_info = context.read_type_info_for(S::metadata_target_type_id())?;
-    let remote_type_id = type_info.get_type_id();
-    ensure!(
-        local_type_id == remote_type_id,
-        Error::type_mismatch(local_type_id as u32, remote_type_id as u32)
-    );
-    Ok(())
+pub fn read_type_info<S: StructSerializer>(context: &mut ReadContext) -> Result<(), Error> {
+    context.read_enum_type_info_for::<S>()
 }
 
 pub trait NamedEnumVariantMetaTrait: 'static {

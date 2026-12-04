@@ -473,6 +473,8 @@ class ReadContext:
         "peer_out_of_band_enabled",
         "context_objects",
         "depth",
+        "_last_root_target",
+        "_last_root_target_info",
     )
 
     def __init__(self, config: Config, type_resolver):
@@ -497,6 +499,8 @@ class ReadContext:
         self.peer_out_of_band_enabled = False
         self.context_objects = {}
         self.depth = 0
+        self._last_root_target = None
+        self._last_root_target_info = None
 
     def __getattr__(self, name):
         buffer = object.__getattribute__(self, "buffer")
@@ -650,6 +654,40 @@ class ReadContext:
         if head_flag == NULL_FLAG:
             return None
         return self.read_non_ref(serializer=serializer)
+
+    def read_ref_expected(self, expected_typeinfo):
+        if expected_typeinfo is None:
+            return self.read_ref()
+        ref_id = self.ref_reader.try_preserve_ref_id(self.buffer)
+        if ref_id >= NOT_NULL_VALUE_FLAG:
+            obj = self._read_non_ref_expected(expected_typeinfo)
+            self.ref_reader.set_read_ref(ref_id, obj)
+            return obj
+        return self.ref_reader.get_read_ref()
+
+    def read_no_ref_expected(self, expected_typeinfo):
+        if expected_typeinfo is None:
+            return self.read_no_ref()
+        if self.track_ref:
+            self.ref_reader.preserve_ref_id(-1)
+        return self._read_non_ref_expected(expected_typeinfo)
+
+    def _read_non_ref_expected(self, expected_typeinfo):
+        typeinfo = self.type_resolver.read_type_info(self, expected_typeinfo)
+        type_id = typeinfo.type_id
+        if type_id == STRING_TYPE_ID:
+            return self.buffer.read_string()
+        if type_id == INT64_TYPE_ID:
+            return self.buffer.read_varint64()
+        if type_id == BOOL_TYPE_ID:
+            return self.buffer.read_bool()
+        if type_id == FLOAT64_TYPE_ID:
+            return self.buffer.read_double()
+        serializer = typeinfo.serializer
+        self.increase_depth()
+        obj = serializer.read(self)
+        self.decrease_depth()
+        return obj
 
     def _read_non_ref_internal(self, serializer=None):
         if serializer is None:

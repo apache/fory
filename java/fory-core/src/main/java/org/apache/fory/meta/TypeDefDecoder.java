@@ -26,13 +26,14 @@ import static org.apache.fory.meta.NativeTypeDefDecoder.readPkgName;
 import static org.apache.fory.meta.NativeTypeDefDecoder.readTypeName;
 import static org.apache.fory.meta.NativeTypeDefDecoder.validateParsedTypeDefHash;
 import static org.apache.fory.meta.TypeDef.COMPRESS_META_FLAG;
-import static org.apache.fory.meta.TypeDefEncoder.COMPATIBLE_FLAG;
+import static org.apache.fory.meta.TypeDefEncoder.EVOLVING_STRUCT_FLAG;
 import static org.apache.fory.meta.TypeDefEncoder.FIELD_NAME_SIZE_THRESHOLD;
-import static org.apache.fory.meta.TypeDefEncoder.REGISTER_BY_NAME_FLAG;
+import static org.apache.fory.meta.TypeDefEncoder.IDENTITY_KIND_MASK;
+import static org.apache.fory.meta.TypeDefEncoder.IDENTITY_KIND_SHIFT;
 import static org.apache.fory.meta.TypeDefEncoder.SMALL_NUM_FIELDS_THRESHOLD;
-import static org.apache.fory.meta.TypeDefEncoder.STRUCT_FLAG;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -66,18 +67,15 @@ class TypeDefDecoder {
     Tuple2<byte[], byte[]> decoded = decodeTypeDefBuf(inputBuffer, resolver, id);
     MemoryBuffer buffer = MemoryBuffer.fromByteArray(decoded.f0);
     int header = buffer.readByte() & 0xff;
-    boolean isStruct = (header & STRUCT_FLAG) != 0;
+    boolean isEvolvingStruct = (header & EVOLVING_STRUCT_FLAG) != 0;
     int numFields = 0;
     ClassSpec classSpec;
-    if (isStruct) {
-      boolean named = (header & REGISTER_BY_NAME_FLAG) != 0;
-      boolean compatible = (header & COMPATIBLE_FLAG) != 0;
-      int typeId;
-      if (named) {
-        typeId = compatible ? Types.NAMED_COMPATIBLE_STRUCT : Types.NAMED_STRUCT;
-      } else {
-        typeId = compatible ? Types.COMPATIBLE_STRUCT : Types.STRUCT;
+    if (isEvolvingStruct) {
+      int identityKind = (header & IDENTITY_KIND_MASK) >>> IDENTITY_KIND_SHIFT;
+      if (identityKind == 3) {
+        throw new DeserializationException("Invalid TypeDef identity kind 3");
       }
+      int typeId = Types.COMPATIBLE_STRUCT;
       numFields = header & SMALL_NUM_FIELDS_THRESHOLD;
       if (numFields == SMALL_NUM_FIELDS_THRESHOLD) {
         int extraFields = buffer.readVarUInt32Small7();
@@ -87,7 +85,18 @@ class TypeDefDecoder {
         numFields += extraFields;
       }
       checkTypeMetaFieldCount(numFields, resolver.getConfig().maxTypeFields());
-      if (named) {
+      if (identityKind == Types.IDENTITY_UNBOUND) {
+        classSpec =
+            new ClassSpec(
+                TypeDef.UNBOUND_CLASS_NAME,
+                false,
+                false,
+                0,
+                typeId,
+                Types.INVALID_USER_TYPE_ID,
+                Types.IDENTITY_UNBOUND);
+        classSpec.type = UnknownClass.UnknownStruct.class;
+      } else if (identityKind == Types.IDENTITY_BY_NAME) {
         String namespace = readPkgName(buffer);
         String typeName = readTypeName(buffer);
         if (Utils.DEBUG_OUTPUT_ENABLED) {
@@ -97,51 +106,48 @@ class TypeDefDecoder {
         if (userTypeInfo == null) {
           classSpec = unknownNamedClassSpec(namespace, typeName, typeId);
         } else {
-          validateRegisteredTypeDefKind(userTypeInfo, typeId);
-          classSpec = new ClassSpec(userTypeInfo.getType(), typeId, userTypeInfo.getUserTypeId());
+          validateRegisteredTypeDefKind(userTypeInfo, typeId, Types.IDENTITY_BY_NAME);
+          classSpec =
+              new ClassSpec(
+                  userTypeInfo.getType(),
+                  typeId,
+                  Types.INVALID_USER_TYPE_ID,
+                  Types.IDENTITY_BY_NAME);
         }
       } else {
         int userTypeId = buffer.readVarUInt32();
         TypeInfo userTypeInfo = resolver.getUserTypeInfo(userTypeId);
         if (userTypeInfo == null) {
-          classSpec = new ClassSpec(UnknownClass.UnknownStruct.class, typeId, userTypeId);
+          classSpec =
+              new ClassSpec(
+                  UnknownClass.UnknownStruct.class, typeId, userTypeId, Types.IDENTITY_BY_ID);
         } else {
-          validateRegisteredTypeDefKind(userTypeInfo, typeId);
-          classSpec = new ClassSpec(userTypeInfo.getType(), typeId, userTypeId);
+          validateRegisteredTypeDefKind(userTypeInfo, typeId, Types.IDENTITY_BY_ID);
+          classSpec =
+              new ClassSpec(userTypeInfo.getType(), typeId, userTypeId, Types.IDENTITY_BY_ID);
         }
       }
     } else {
       if ((header & 0b0111_0000) != 0) {
         throw new DeserializationException("Invalid TypeDef kind header");
       }
-      int typeId = nonStructTypeId(header & 0b1111);
-      boolean named = Types.isNamedType(typeId);
-      if (named) {
-        String namespace = readPkgName(buffer);
-        String typeName = readTypeName(buffer);
-        TypeInfo userTypeInfo = resolver.getUserTypeInfo(namespace, typeName);
-        if (userTypeInfo == null) {
-          classSpec = unknownNamedClassSpec(namespace, typeName, typeId);
-        } else {
-          validateRegisteredTypeDefKind(userTypeInfo, typeId);
-          classSpec = new ClassSpec(userTypeInfo.getType(), typeId, userTypeInfo.getUserTypeId());
-        }
+      int typeId = identityOnlyTypeId(header & 0b1111);
+      String namespace = readPkgName(buffer);
+      String typeName = readTypeName(buffer);
+      TypeInfo userTypeInfo = resolver.getUserTypeInfo(namespace, typeName);
+      if (userTypeInfo == null) {
+        classSpec = unknownNamedClassSpec(namespace, typeName, typeId);
       } else {
-        int userTypeId = buffer.readVarUInt32();
-        TypeInfo userTypeInfo = resolver.getUserTypeInfo(userTypeId);
-        if (userTypeInfo == null) {
-          classSpec = new ClassSpec(UnknownClass.UnknownStruct.class, typeId, userTypeId);
-        } else {
-          validateRegisteredTypeDefKind(userTypeInfo, typeId);
-          classSpec = new ClassSpec(userTypeInfo.getType(), typeId, userTypeId);
-        }
+        validateRegisteredTypeDefKind(userTypeInfo, typeId, Types.IDENTITY_BY_NAME);
+        classSpec =
+            new ClassSpec(
+                userTypeInfo.getType(), typeId, Types.INVALID_USER_TYPE_ID, Types.IDENTITY_BY_NAME);
       }
     }
     List<FieldInfo> classFields =
-        readFieldsInfo(buffer, resolver, classSpec.entireClassName, numFields);
-    if (!isStruct && !classFields.isEmpty()) {
-      throw new DeserializationException("Non-struct TypeDef cannot carry field metadata");
-    }
+        isEvolvingStruct
+            ? readFieldsInfo(buffer, resolver, classSpec.entireClassName, numFields)
+            : Collections.emptyList();
     if (buffer.remaining() != 0) {
       throw new DeserializationException("Invalid TypeDef metadata size");
     }
@@ -164,9 +170,12 @@ class TypeDefDecoder {
     return typeDef;
   }
 
-  private static void validateRegisteredTypeDefKind(TypeInfo userTypeInfo, int typeId) {
+  private static void validateRegisteredTypeDefKind(
+      TypeInfo userTypeInfo, int typeId, byte identityKind) {
     int registeredTypeId = userTypeInfo.getTypeId();
-    if (registeredTypeId != typeId && !isStructCompatibilityVariant(registeredTypeId, typeId)) {
+    if (registeredTypeId != typeId
+        && !isStructCompatibilityVariant(
+            registeredTypeId, typeId, userTypeInfo.getIdentityKind(), identityKind)) {
       throw new DeserializationException(
           String.format(
               "TypeDef kind %s does not match registered kind %s for %s",
@@ -176,38 +185,44 @@ class TypeDefDecoder {
 
   private static ClassSpec unknownNamedClassSpec(String namespace, String typeName, int typeId) {
     String className = namespace.isEmpty() ? typeName : namespace + "." + typeName;
-    ClassSpec classSpec = new ClassSpec(className, Types.isEnumType(typeId), false, 0, typeId, -1);
+    ClassSpec classSpec =
+        new ClassSpec(
+            className,
+            Types.isEnumType(typeId),
+            false,
+            0,
+            typeId,
+            Types.INVALID_USER_TYPE_ID,
+            Types.IDENTITY_BY_NAME);
     classSpec.type = UnknownClass.UnknownStruct.class;
     return classSpec;
   }
 
-  private static boolean isStructCompatibilityVariant(int registeredTypeId, int typeId) {
-    boolean registeredIdStruct =
-        registeredTypeId == Types.STRUCT || registeredTypeId == Types.COMPATIBLE_STRUCT;
-    boolean typeIdStruct = typeId == Types.STRUCT || typeId == Types.COMPATIBLE_STRUCT;
-    if (registeredIdStruct || typeIdStruct) {
-      return registeredIdStruct && typeIdStruct;
+  private static boolean isStructCompatibilityVariant(
+      int registeredTypeId, int typeId, byte registeredIdentityKind, byte wireIdentityKind) {
+    if (registeredIdentityKind != wireIdentityKind) {
+      return false;
     }
-    boolean registeredNamedStruct =
-        registeredTypeId == Types.NAMED_STRUCT || registeredTypeId == Types.NAMED_COMPATIBLE_STRUCT;
-    boolean typeIdNamedStruct =
-        typeId == Types.NAMED_STRUCT || typeId == Types.NAMED_COMPATIBLE_STRUCT;
-    return registeredNamedStruct && typeIdNamedStruct;
+    if (wireIdentityKind == Types.IDENTITY_BY_ID) {
+      return (registeredTypeId == Types.TYPED_STRUCT || registeredTypeId == Types.COMPATIBLE_STRUCT)
+          && (typeId == Types.TYPED_STRUCT || typeId == Types.COMPATIBLE_STRUCT);
+    }
+    if (wireIdentityKind == Types.IDENTITY_BY_NAME) {
+      return (registeredTypeId == Types.NAMED_STRUCT || registeredTypeId == Types.COMPATIBLE_STRUCT)
+          && (typeId == Types.NAMED_STRUCT || typeId == Types.COMPATIBLE_STRUCT);
+    }
+    return false;
   }
 
-  static int nonStructTypeId(int kindCode) {
+  static int identityOnlyTypeId(int kindCode) {
     switch (kindCode) {
       case 0:
-        return Types.ENUM;
-      case 1:
         return Types.NAMED_ENUM;
+      case 1:
+        return Types.NAMED_STRUCT;
       case 2:
-        return Types.EXT;
-      case 3:
         return Types.NAMED_EXT;
-      case 4:
-        return Types.TYPED_UNION;
-      case 5:
+      case 3:
         return Types.NAMED_UNION;
       default:
         throw new DeserializationException("Unsupported TypeDef kind code " + kindCode);

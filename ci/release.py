@@ -2160,9 +2160,11 @@ def bump_cpp_version(new_version):
 
 
 def bump_go_version(new_version):
+    _bump_version("go/fory", "go.mod", new_version, _update_go_mod_module_path)
     for p in [
         "benchmarks/go",
         "integration_tests/idl_tests/go",
+        "integration_tests/grpc_tests/go",
     ]:
         _bump_version(p, "go.mod", new_version, _update_go_mod_version)
 
@@ -2483,16 +2485,54 @@ def _update_bazel_module_version(lines, v: str):
     raise ValueError("No MODULE.bazel module version found")
 
 
+GO_MODULE_BASE = "github.com/apache/fory/go/fory"
+
+
+def _go_major_version(v: str) -> int:
+    normalized = _strip_version_prefix(v)
+    match = re.match(r"^(\d+)\.", normalized)
+    if not match:
+        raise ValueError(f"Invalid Go version: {v}")
+    return int(match.group(1))
+
+
+def _go_module_path(v: str) -> str:
+    major = _go_major_version(v)
+    if major >= 2:
+        return f"{GO_MODULE_BASE}/v{major}"
+    return GO_MODULE_BASE
+
+
+def _update_go_mod_module_path(lines, v: str):
+    module_path = _go_module_path(v)
+    module_re = re.compile(
+        r"^(\s*module\s+)" + re.escape(GO_MODULE_BASE) + r"(?:/v\d+)?(\s*)$"
+    )
+    for index, line in enumerate(lines):
+        if module_re.match(line):
+            lines[index] = module_re.sub(
+                r"\g<1>" + module_path + r"\g<2>",
+                line,
+            )
+            return lines
+    raise ValueError(f"No {GO_MODULE_BASE} module declaration found in go.mod")
+
+
 def _update_go_mod_version(lines, v: str):
     go_version = _normalize_go_version(v)
+    module_path = _go_module_path(go_version)
+    require_re = re.compile(
+        r"(" + re.escape(GO_MODULE_BASE) + r"(?:/v\d+)?)(\s+)(v[^\s]+)"
+    )
+    replace_re = re.compile(
+        r"(replace\s+)" + re.escape(GO_MODULE_BASE) + r"(?:/v\d+)?(\s*=>)"
+    )
     for index, line in enumerate(lines):
-        if "github.com/apache/fory/go/fory" not in line:
+        if GO_MODULE_BASE not in line:
             continue
-        lines[index] = re.sub(
-            r"(github.com/apache/fory/go/fory\s+)(v[^\s]+)",
-            r"\g<1>" + go_version,
-            line,
-        )
+        updated = require_re.sub(module_path + r"\g<2>" + go_version, line)
+        updated = replace_re.sub(r"\g<1>" + module_path + r"\g<2>", updated)
+        lines[index] = updated
     return lines
 
 
@@ -2713,17 +2753,27 @@ def _update_release_doc_lines(lines, release_version):
 
 
 def _update_release_doc_line(line, release_version):
+    go_module_path = _go_module_path(release_version)
     scoped_patterns = (
-        r"(\bpyfory(?:\[[^\]]+\])?==)" + VERSION_PATTERN,
-        r"(\bgithub\.com/apache/fory/go/fory@v)" + VERSION_PATTERN,
-        r"(@apache-fory/(?:core|hps)@)" + VERSION_PATTERN,
+        (
+            r"(\bpyfory(?:\[[^\]]+\])?==)" + VERSION_PATTERN,
+            r"\g<1>" + release_version,
+        ),
+        (
+            r"\b" + re.escape(GO_MODULE_BASE) + r"(?:/v\d+)?@v" + VERSION_PATTERN,
+            f"{go_module_path}@v{release_version}",
+        ),
+        (
+            r"(@apache-fory/(?:core|hps)@)" + VERSION_PATTERN,
+            r"\g<1>" + release_version,
+        ),
     )
     scoped_update = line
     has_scoped_dependency = False
-    for pattern in scoped_patterns:
+    for pattern, replacement in scoped_patterns:
         if re.search(pattern, scoped_update):
             has_scoped_dependency = True
-        scoped_update = re.sub(pattern, r"\g<1>" + release_version, scoped_update)
+        scoped_update = re.sub(pattern, replacement, scoped_update)
     if has_scoped_dependency:
         return scoped_update
     if not _is_release_doc_line(line):

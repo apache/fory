@@ -16,25 +16,22 @@
 // under the License.
 
 use crate::context::{ReadContext, WriteContext};
-use crate::ensure;
 use crate::error::Error;
+use crate::resolver::TypeInfo;
 use crate::serializer::StructSerializer;
 use crate::type_id::TypeId;
 use crate::util::ENABLE_FORY_DEBUG_OUTPUT;
 use std::any::Any;
+use std::rc::Rc;
 
 #[inline(always)]
 pub fn actual_type_id(_type_id: u32, register_by_name: bool, compatible: bool) -> u32 {
     if compatible {
-        if register_by_name {
-            TypeId::NAMED_COMPATIBLE_STRUCT as u32
-        } else {
-            TypeId::COMPATIBLE_STRUCT as u32
-        }
+        TypeId::COMPATIBLE_STRUCT as u32
     } else if register_by_name {
         TypeId::NAMED_STRUCT as u32
     } else {
-        TypeId::STRUCT as u32
+        TypeId::TYPED_STRUCT as u32
     }
 }
 
@@ -49,48 +46,56 @@ pub fn read_type_info(context: &mut ReadContext) -> Result<(), Error> {
     Ok(())
 }
 
-/// Resolve compatible Struct metadata before generated code reads its fields.
+/// Resolve compatible Struct metadata for a homogeneous group (collection/map/array/field).
 ///
-/// This is public only because derive output runs in downstream crates. A registered remote
-/// harness must match `T`; only an unregistered structural stub may reach field remapping.
+/// Returns `Ok(None)` on L0 local hash hit, L2 isomorphic promotion, or non-evolving wire struct,
+/// so the caller invokes `T::read_data` directly with zero `Rc::clone`.
 #[doc(hidden)]
 #[inline(always)]
-pub fn read_compatible_type_info<T: StructSerializer>(
+pub fn read_compatible_group_type_info<T: StructSerializer>(
     context: &mut ReadContext,
-) -> Result<std::rc::Rc<crate::resolver::TypeInfo>, Error> {
-    context.read_struct_type_info_for(T::metadata_target_type_id())
+) -> Result<Option<Rc<TypeInfo>>, Error> {
+    context.read_compatible_struct_meta_for::<T>()
+}
+
+/// Read a compatible struct value using L0/L1/L2 decoupled metadata resolution.
+#[doc(hidden)]
+#[inline(always)]
+pub fn read_compatible_struct<T: StructSerializer>(
+    context: &mut ReadContext,
+) -> Result<T::Target, Error> {
+    match context.read_compatible_struct_meta_for::<T>()? {
+        None => T::read_data(context),
+        Some(type_info) => T::read_compatible(context, &type_info),
+    }
+}
+
+/// Read a compatible struct value using a pre-read wire `TypeInfo` (from homogeneous groups or tuples).
+#[doc(hidden)]
+#[inline(always)]
+pub fn read_compatible_with_type_info<T: StructSerializer>(
+    context: &mut ReadContext,
+    type_info: &Rc<TypeInfo>,
+) -> Result<T::Target, Error> {
+    if type_info.get_harness().target_type_id() == Some(T::metadata_target_type_id()) {
+        if type_info.has_exact_local_schema() {
+            return T::read_data(context);
+        }
+        return T::read_compatible(context, type_info);
+    }
+    match context.adapt_struct_meta_for::<T>(type_info)? {
+        None => T::read_data(context),
+        Some(adapted) => T::read_compatible(context, &adapted),
+    }
 }
 
 #[inline(always)]
 pub fn read_type_info_fast<T: StructSerializer>(context: &mut ReadContext) -> Result<(), Error> {
-    if context.is_compatible() || context.is_xlang() {
-        context.read_type_info_for(T::metadata_target_type_id())?;
+    if context.is_compatible() {
+        let _ = context.read_compatible_struct_meta_for::<T>()?;
         return Ok(());
     }
-    let local_type_id = context
-        .get_type_resolver()
-        .get_type_id_by_index(T::type_index())?;
-    let local_type_id_u32 = local_type_id as u32;
-    if !crate::type_id::needs_user_type_id(local_type_id_u32) {
-        context.read_type_info_for(T::metadata_target_type_id())?;
-        return Ok(());
-    }
-    let remote_type_id = context.reader.read_u8()? as u32;
-    ensure!(
-        local_type_id_u32 == remote_type_id,
-        Error::type_mismatch(local_type_id_u32, remote_type_id)
-    );
-    let remote_user_type_id = context.reader.read_var_u32()?;
-    let local_user_type_id = context
-        .get_type_resolver()
-        .get_user_type_id_by_index(&std::any::TypeId::of::<T>(), T::type_index())?;
-    if remote_user_type_id != local_user_type_id {
-        return Err(Error::type_error(format!(
-            "User type id mismatch: local {} vs remote {}",
-            local_user_type_id, remote_user_type_id
-        )));
-    }
-    Ok(())
+    context.read_non_compatible_struct_type_info_for::<T>()
 }
 
 #[doc(hidden)]

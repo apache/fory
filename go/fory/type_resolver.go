@@ -26,9 +26,9 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/apache/fory/go/fory/bfloat16"
-	"github.com/apache/fory/go/fory/float16"
-	"github.com/apache/fory/go/fory/meta"
+	"github.com/apache/fory/go/fory/v2/bfloat16"
+	"github.com/apache/fory/go/fory/v2/float16"
+	"github.com/apache/fory/go/fory/v2/meta"
 )
 
 // typePointer extracts the underlying pointer from a reflect.Type for fast cache lookup
@@ -121,22 +121,37 @@ func joinRegisteredName(namespace, typeName string) string {
 	return namespace + "." + typeName
 }
 
+type adaptedTypeEntry struct {
+	headerHash uint64
+	typeInfo   *TypeInfo
+}
+
+type unboundTargetQuotaKey struct {
+	targetPtr uintptr
+}
+
 type TypeInfo struct {
 	Type          reflect.Type
 	FullNameBytes []byte
 	PkgPathBytes  *MetaStringBytes
 	NameBytes     *MetaStringBytes
 	IsDynamic     bool
+	IsRegistered  bool
+	IdentityKind  IdentityKind
 	TypeID        uint32
 	// User type ID is stored as unsigned uint32; 0xffffffff means unset.
-	UserTypeID   uint32
-	DispatchId   DispatchId
-	Serializer   Serializer
-	ValueBytes   int // Cached Type.Size for dynamic pointer materialization owners.
-	NeedWriteDef bool
-	NeedWriteRef bool // Whether this type needs reference tracking
-	hashValue    uint64
-	TypeDef      *TypeDef
+	UserTypeID      uint32
+	DispatchId      DispatchId
+	Serializer      Serializer
+	ValueBytes      int // Cached Type.Size for dynamic pointer materialization owners.
+	NeedWriteDef    bool
+	NeedWriteRef    bool // Whether this type needs reference tracking
+	hashValue       uint64
+	localHeaderHash uint64
+	adapted         []adaptedTypeEntry
+	lastAdaptedHash uint64
+	lastAdaptedInfo *TypeInfo
+	TypeDef         *TypeDef
 }
 type (
 	namedTypeKey [2]string
@@ -422,7 +437,7 @@ func (r *TypeResolver) initialize() {
 		}},
 	}
 	for _, elem := range serializers {
-		_, err := r.registerType(elem.Type, uint32(elem.TypeId), invalidUserTypeID, "", "", elem.Serializer, true)
+		_, err := r.registerType(elem.Type, uint32(elem.TypeId), IdentityUnbound, invalidUserTypeID, "", "", elem.Serializer, true, false)
 		if err != nil {
 			panic(fmt.Errorf("init type error: %v", err))
 		}
@@ -555,13 +570,13 @@ func (r *TypeResolver) RegisterStruct(type_ reflect.Type, typeID TypeId, userTyp
 		r.typeToTypeInfo[ptrType] = "*@" + tag
 
 		// Register value type with fullTypeID
-		_, err := r.registerType(type_, uint32(typeID), userTypeID, "", "", serializer, false)
+		_, err := r.registerType(type_, uint32(typeID), IdentityByID, userTypeID, "", "", serializer, false, true)
 		if err != nil {
 			return fmt.Errorf("failed to register type by ID: %w", err)
 		}
 
 		// Register pointer type with same fullTypeID (Java treats value and pointer types the same)
-		_, err = r.registerType(ptrType, uint32(typeID), userTypeID, "", "", ptrSerializer, false)
+		_, err = r.registerType(ptrType, uint32(typeID), IdentityByID, userTypeID, "", "", ptrSerializer, false, true)
 		if err != nil {
 			return fmt.Errorf("failed to register pointer type by ID: %w", err)
 		}
@@ -600,11 +615,11 @@ func (r *TypeResolver) RegisterUnion(type_ reflect.Type, userTypeID uint32, seri
 	r.typeToSerializers[ptrType] = ptrSerializer
 	r.typeToTypeInfo[ptrType] = "*@" + tag
 
-	_, err := r.registerType(type_, uint32(TYPED_UNION), userTypeID, "", "", serializer, false)
+	_, err := r.registerType(type_, uint32(TYPED_UNION), IdentityByID, userTypeID, "", "", serializer, false, true)
 	if err != nil {
 		return fmt.Errorf("failed to register union by ID: %w", err)
 	}
-	_, err = r.registerType(ptrType, uint32(TYPED_UNION), userTypeID, "", "", ptrSerializer, false)
+	_, err = r.registerType(ptrType, uint32(TYPED_UNION), IdentityByID, userTypeID, "", "", ptrSerializer, false, true)
 	if err != nil {
 		return fmt.Errorf("failed to register pointer union by ID: %w", err)
 	}
@@ -631,7 +646,7 @@ func (r *TypeResolver) RegisterEnum(type_ reflect.Type, userTypeID uint32) error
 	}
 
 	// Create enum serializer
-	serializer := &enumSerializer{type_: type_, typeID: uint32(ENUM)}
+	serializer := &enumSerializer{type_: type_, typeID: uint32(TYPED_ENUM)}
 	tag := type_.Name()
 
 	r.typeToSerializers[type_] = serializer
@@ -639,14 +654,16 @@ func (r *TypeResolver) RegisterEnum(type_ reflect.Type, userTypeID uint32) error
 
 	// Create TypeInfo with serializer
 	typeInfo := &TypeInfo{
-		Type:       type_,
-		TypeID:     uint32(ENUM),
-		UserTypeID: userTypeID,
-		Serializer: serializer,
-		ValueBytes: int(type_.Size()),
-		IsDynamic:  isDynamicType(type_),
-		DispatchId: GetDispatchId(type_),
-		hashValue:  calcTypeHash(type_),
+		Type:         type_,
+		TypeID:       uint32(TYPED_ENUM),
+		UserTypeID:   userTypeID,
+		IdentityKind: IdentityByID,
+		IsRegistered: true,
+		Serializer:   serializer,
+		ValueBytes:   int(type_.Size()),
+		IsDynamic:    isDynamicType(type_),
+		DispatchId:   GetDispatchId(type_),
+		hashValue:    calcTypeHash(type_),
 	}
 	r.userTypeIdToTypeInfo[userTypeID] = typeInfo
 	r.typesInfo[type_] = typeInfo
@@ -687,7 +704,7 @@ func (r *TypeResolver) registerEnumByName(type_ reflect.Type, namespace, typeNam
 	r.typeToTypeInfo[type_] = "@" + tag
 
 	// Register the type
-	_, err := r.registerType(type_, typeId, invalidUserTypeID, namespace, typeName, serializer, false)
+	_, err := r.registerType(type_, typeId, IdentityByName, invalidUserTypeID, namespace, typeName, serializer, false, true)
 	if err != nil {
 		return fmt.Errorf("failed to register enum by name: %w", err)
 	}
@@ -721,14 +738,14 @@ func (r *TypeResolver) registerStructByName(type_ reflect.Type, namespace, typeN
 	r.typeToSerializers[ptrType] = ptrSerializer
 	// use `ptrToValueSerializer` as default deserializer when deserializing data from other languages.
 	r.typeToTypeInfo[ptrType] = "*@" + tag
-	internalTypeID := r.structTypeID(type_, true)
+	internalTypeID := r.structTypeID(type_, IdentityByName)
 	userTypeID := invalidUserTypeID
 	// For structs registered by name, directly register both their value and pointer types.
-	_, err := r.registerType(type_, uint32(internalTypeID), userTypeID, namespace, typeName, nil, false)
+	_, err := r.registerType(type_, uint32(internalTypeID), IdentityByName, userTypeID, namespace, typeName, nil, false, true)
 	if err != nil {
 		return fmt.Errorf("failed to register struct by name: %w", err)
 	}
-	_, err = r.registerType(ptrType, uint32(internalTypeID), userTypeID, namespace, typeName, nil, false)
+	_, err = r.registerType(ptrType, uint32(internalTypeID), IdentityByName, userTypeID, namespace, typeName, nil, false, true)
 	if err != nil {
 		return fmt.Errorf("failed to register struct by name: %w", err)
 	}
@@ -766,11 +783,11 @@ func (r *TypeResolver) registerUnionByName(
 	r.typeToTypeInfo[ptrType] = "*@" + tag
 
 	typeId := uint32(NAMED_UNION)
-	_, err := r.registerType(type_, typeId, invalidUserTypeID, namespace, typeName, serializer, false)
+	_, err := r.registerType(type_, typeId, IdentityByName, invalidUserTypeID, namespace, typeName, serializer, false, true)
 	if err != nil {
 		return fmt.Errorf("failed to register union by name: %w", err)
 	}
-	_, err = r.registerType(ptrType, typeId, invalidUserTypeID, namespace, typeName, ptrSerializer, false)
+	_, err = r.registerType(ptrType, typeId, IdentityByName, invalidUserTypeID, namespace, typeName, ptrSerializer, false, true)
 	if err != nil {
 		return fmt.Errorf("failed to register pointer union by name: %w", err)
 	}
@@ -811,11 +828,11 @@ func (r *TypeResolver) registerExtensionByName(
 	typeId := uint32(NAMED_EXT)
 
 	// Register both value and pointer types
-	_, err := r.registerType(type_, typeId, invalidUserTypeID, namespace, typeName, nil, false)
+	_, err := r.registerType(type_, typeId, IdentityByName, invalidUserTypeID, namespace, typeName, nil, false, true)
 	if err != nil {
 		return fmt.Errorf("failed to register extension type: %w", err)
 	}
-	_, err = r.registerType(ptrType, typeId, invalidUserTypeID, namespace, typeName, nil, false)
+	_, err = r.registerType(ptrType, typeId, IdentityByName, invalidUserTypeID, namespace, typeName, nil, false, true)
 	if err != nil {
 		return fmt.Errorf("failed to register extension type: %w", err)
 	}
@@ -834,6 +851,9 @@ func (r *TypeResolver) RegisterExtension(
 	if userTypeID > maxUserTypeID {
 		return fmt.Errorf("typeID must be in range [0, 0xfffffffe], got %d", userTypeID)
 	}
+	if info, ok := r.userTypeIdToTypeInfo[userTypeID]; ok {
+		return fmt.Errorf("type %s with id %d has been registered", info.Type, userTypeID)
+	}
 	if userSerializer == nil {
 		return fmt.Errorf("serializer cannot be nil for extension type %s", type_)
 	}
@@ -851,15 +871,28 @@ func (r *TypeResolver) RegisterExtension(
 
 	// Register type info for both value and pointer types
 	typeInfo := &TypeInfo{
-		Type:       type_,
-		TypeID:     uint32(EXT),
-		UserTypeID: userTypeID,
-		Serializer: serializer,
-		ValueBytes: int(type_.Size()),
+		Type:         type_,
+		TypeID:       uint32(TYPED_EXT),
+		UserTypeID:   userTypeID,
+		IdentityKind: IdentityByID,
+		IsRegistered: true,
+		Serializer:   serializer,
+		ValueBytes:   int(type_.Size()),
+		NeedWriteRef: NeedWriteRef(TYPED_EXT),
+	}
+	ptrInfo := &TypeInfo{
+		Type:         ptrType,
+		TypeID:       uint32(TYPED_EXT),
+		UserTypeID:   userTypeID,
+		IdentityKind: IdentityByID,
+		IsRegistered: true,
+		Serializer:   ptrSerializer,
+		ValueBytes:   int(type_.Size()),
+		NeedWriteRef: NeedWriteRef(TYPED_EXT),
 	}
 	r.userTypeIdToTypeInfo[userTypeID] = typeInfo
 	r.typesInfo[type_] = typeInfo
-	r.typesInfo[ptrType] = typeInfo
+	r.typesInfo[ptrType] = ptrInfo
 
 	return nil
 }
@@ -911,293 +944,662 @@ func (r *TypeResolver) getSerializerByTypeID(typeID uint32) Serializer {
 	return nil
 }
 
-// GetTypeInfo returns the TypeInfo for value, creating serializer metadata when create is true.
+// GetTypeInfo returns the TypeInfo for value, creating local serializer metadata when needed.
 func (r *TypeResolver) GetTypeInfo(value reflect.Value, create bool) (*TypeInfo, error) {
-	// First check if type info exists in cache
 	if value.Kind() == reflect.Interface {
-		// make sure the concrete value don't miss its real typeInfo
 		value = value.Elem()
 	}
-
-	// Fast path: check type pointer cache for O(1) lookup
-	typeString := value.Type()
-	typePtr := typePointer(typeString)
+	if !value.IsValid() {
+		return nil, fmt.Errorf("invalid reflect.Value")
+	}
+	type_ := value.Type()
+	typePtr := typePointer(type_)
 	if cachedInfo, ok := r.typePointerCache[typePtr]; ok {
 		return cachedInfo, nil
 	}
+	return r.getOrCreateTypeInfoByType(type_)
+}
 
-	// Slow path: map lookup by reflect.Type
-	if info, ok := r.typesInfo[typeString]; ok {
+func (r *TypeResolver) getOrCreateLocalStructTypeInfo(type_ reflect.Type) (*TypeInfo, error) {
+	if type_ == nil {
+		return nil, fmt.Errorf("nil struct type")
+	}
+	typePtr := typePointer(type_)
+	if cachedInfo, ok := r.typePointerCache[typePtr]; ok {
+		return cachedInfo, nil
+	}
+	if info, ok := r.typesInfo[type_]; ok && info.Serializer != nil {
+		r.typePointerCache[typePtr] = info
+		return info, nil
+	}
+
+	isPtr := type_.Kind() == reflect.Ptr
+	baseType := type_
+	if isPtr {
+		baseType = type_.Elem()
+	}
+	if baseType.Kind() != reflect.Struct || isUnionType(baseType) ||
+		baseType == dateType || baseType == timestampType || baseType == decimalType {
+		return nil, fmt.Errorf("type %s is not a user struct", type_)
+	}
+
+	// If base struct is already registered or cached, create matching pointer TypeInfo if needed.
+	if baseInfo, ok := r.typesInfo[baseType]; ok {
+		if baseInfo.Serializer == nil {
+			ser, err := r.createSerializer(baseType, false)
+			if err != nil {
+				return nil, err
+			}
+			baseInfo.Serializer = ser
+		}
+		r.typePointerCache[typePointer(baseType)] = baseInfo
+		if !isPtr {
+			return baseInfo, nil
+		}
+		ptrSer, ok := r.typeToSerializers[type_]
+		if !ok {
+			ptrSer = &ptrToValueSerializer{valueSerializer: baseInfo.Serializer, valueBytes: int(baseType.Size())}
+			r.typeToSerializers[type_] = ptrSer
+		}
+		ptrInfo := &TypeInfo{
+			Type:            type_,
+			FullNameBytes:   baseInfo.FullNameBytes,
+			PkgPathBytes:    baseInfo.PkgPathBytes,
+			NameBytes:       baseInfo.NameBytes,
+			IsDynamic:       baseInfo.IsDynamic,
+			IsRegistered:    baseInfo.IsRegistered,
+			IdentityKind:    baseInfo.IdentityKind,
+			TypeID:          baseInfo.TypeID,
+			UserTypeID:      baseInfo.UserTypeID,
+			DispatchId:      baseInfo.DispatchId,
+			Serializer:      ptrSer,
+			ValueBytes:      baseInfo.ValueBytes,
+			NeedWriteDef:    baseInfo.NeedWriteDef,
+			NeedWriteRef:    baseInfo.NeedWriteRef,
+			hashValue:       baseInfo.hashValue,
+			localHeaderHash: baseInfo.localHeaderHash,
+			TypeDef:         baseInfo.TypeDef,
+		}
+		r.typesInfo[type_] = ptrInfo
+		r.typePointerCache[typePtr] = ptrInfo
+		return ptrInfo, nil
+	}
+
+	// Lazily materialize local UNBOUND metadata for an unregistered struct.
+	// This does NOT mutate dynamic registries (userTypeIdToTypeInfo, namedTypeToTypeInfo,
+	// nsTypeToTypeInfo) and is therefore valid even after registration is frozen.
+	if err := validateForyTags(baseType); err != nil {
+		return nil, err
+	}
+	if err := validateOptionalFields(baseType); err != nil {
+		return nil, err
+	}
+
+	typeID := uint32(r.structTypeID(baseType, IdentityUnbound))
+	structSer := newStructSerializer(baseType, baseType.Name())
+	structSer.typeID = typeID
+	structSer.userTypeID = invalidUserTypeID
+
+	ptrType := reflect.PtrTo(baseType)
+	ptrSer := &ptrToValueSerializer{valueSerializer: structSer, valueBytes: structSer.valueBytes}
+
+	valInfo := &TypeInfo{
+		Type:         baseType,
+		TypeID:       typeID,
+		UserTypeID:   invalidUserTypeID,
+		IdentityKind: IdentityUnbound,
+		IsRegistered: false,
+		Serializer:   structSer,
+		ValueBytes:   int(baseType.Size()),
+		IsDynamic:    false,
+		DispatchId:   GetDispatchId(baseType),
+		hashValue:    calcTypeHash(baseType),
+		NeedWriteRef: NeedWriteRef(TypeId(typeID)),
+	}
+	ptrInfo := &TypeInfo{
+		Type:         ptrType,
+		TypeID:       typeID,
+		UserTypeID:   invalidUserTypeID,
+		IdentityKind: IdentityUnbound,
+		IsRegistered: false,
+		Serializer:   ptrSer,
+		ValueBytes:   int(baseType.Size()),
+		IsDynamic:    false,
+		DispatchId:   GetDispatchId(ptrType),
+		hashValue:    calcTypeHash(ptrType),
+		NeedWriteRef: NeedWriteRef(TypeId(typeID)),
+	}
+
+	// Publish value and pointer entries before any recursive field resolution can occur.
+	r.typeToSerializers[baseType] = structSer
+	r.typeToSerializers[ptrType] = ptrSer
+	r.typesInfo[baseType] = valInfo
+	r.typesInfo[ptrType] = ptrInfo
+	r.typePointerCache[typePointer(baseType)] = valInfo
+	r.typePointerCache[typePointer(ptrType)] = ptrInfo
+
+	if isPtr {
+		return ptrInfo, nil
+	}
+	return valInfo, nil
+}
+
+func (r *TypeResolver) getOrCreateLocalUnionTypeInfo(type_ reflect.Type) (*TypeInfo, error) {
+	if type_ == nil {
+		return nil, fmt.Errorf("nil type")
+	}
+	typePtr := typePointer(type_)
+	if cachedInfo, ok := r.typePointerCache[typePtr]; ok && cachedInfo.Serializer != nil {
+		return cachedInfo, nil
+	}
+	if info, ok := r.typesInfo[type_]; ok && info.Serializer != nil {
+		r.typePointerCache[typePtr] = info
+		return info, nil
+	}
+
+	isPtr := type_.Kind() == reflect.Ptr
+	baseType := type_
+	if isPtr {
+		baseType = type_.Elem()
+	}
+	if baseType.Kind() != reflect.Struct || !isUnionType(baseType) {
+		return nil, fmt.Errorf("type %s is not a union type", type_)
+	}
+
+	// If base union is already registered or cached, create matching pointer TypeInfo if needed.
+	if baseInfo, ok := r.typesInfo[baseType]; ok && baseInfo.Serializer != nil {
+		r.typePointerCache[typePointer(baseType)] = baseInfo
+		if !isPtr {
+			return baseInfo, nil
+		}
+		ptrSer, ok := r.typeToSerializers[type_]
+		if !ok {
+			ptrSer = &ptrToValueSerializer{valueSerializer: baseInfo.Serializer, valueBytes: int(baseType.Size())}
+			r.typeToSerializers[type_] = ptrSer
+		}
+		ptrInfo := &TypeInfo{
+			Type:            type_,
+			FullNameBytes:   baseInfo.FullNameBytes,
+			PkgPathBytes:    baseInfo.PkgPathBytes,
+			NameBytes:       baseInfo.NameBytes,
+			IsDynamic:       baseInfo.IsDynamic,
+			IsRegistered:    baseInfo.IsRegistered,
+			IdentityKind:    baseInfo.IdentityKind,
+			TypeID:          baseInfo.TypeID,
+			UserTypeID:      baseInfo.UserTypeID,
+			DispatchId:      baseInfo.DispatchId,
+			Serializer:      ptrSer,
+			ValueBytes:      baseInfo.ValueBytes,
+			NeedWriteDef:    baseInfo.NeedWriteDef,
+			NeedWriteRef:    baseInfo.NeedWriteRef,
+			hashValue:       baseInfo.hashValue,
+			localHeaderHash: baseInfo.localHeaderHash,
+			TypeDef:         baseInfo.TypeDef,
+		}
+		r.typesInfo[type_] = ptrInfo
+		r.typePointerCache[typePtr] = ptrInfo
+		return ptrInfo, nil
+	}
+
+	// Lazily materialize local UNBOUND metadata for an unregistered union that describes its cases.
+	// This does NOT mutate dynamic registries (userTypeIdToTypeInfo, namedTypeToTypeInfo,
+	// nsTypeToTypeInfo) and is therefore valid even after registration is frozen.
+	ptrType := reflect.PtrTo(baseType)
+	var desc UnionDescriptor
+	if baseType.Implements(unionDescriptorType) {
+		desc = reflect.Zero(baseType).Interface().(UnionDescriptor)
+	} else if ptrType.Implements(unionDescriptorType) {
+		desc = reflect.New(baseType).Interface().(UnionDescriptor)
+	} else {
+		return nil, fmt.Errorf("union type %s must implement UnionDescriptor or be registered explicitly", baseType)
+	}
+	unionSer := NewUnionSerializer(desc.ForyUnionCases()...)
+	if unionSer.initErr != nil {
+		return nil, unionSer.initErr
+	}
+	ptrSer := &ptrToValueSerializer{valueSerializer: unionSer, valueBytes: int(baseType.Size())}
+
+	valInfo := &TypeInfo{
+		Type:         baseType,
+		TypeID:       uint32(UNION),
+		UserTypeID:   invalidUserTypeID,
+		IdentityKind: IdentityUnbound,
+		IsRegistered: false,
+		Serializer:   unionSer,
+		ValueBytes:   int(baseType.Size()),
+		IsDynamic:    false,
+		DispatchId:   GetDispatchId(baseType),
+		hashValue:    calcTypeHash(baseType),
+		NeedWriteRef: NeedWriteRef(UNION),
+	}
+	ptrInfo := &TypeInfo{
+		Type:         ptrType,
+		TypeID:       uint32(UNION),
+		UserTypeID:   invalidUserTypeID,
+		IdentityKind: IdentityUnbound,
+		IsRegistered: false,
+		Serializer:   ptrSer,
+		ValueBytes:   int(baseType.Size()),
+		IsDynamic:    false,
+		DispatchId:   GetDispatchId(ptrType),
+		hashValue:    calcTypeHash(ptrType),
+		NeedWriteRef: NeedWriteRef(UNION),
+	}
+
+	// Publish value and pointer entries before lazy case initialization can recurse.
+	r.typeToSerializers[baseType] = unionSer
+	r.typeToSerializers[ptrType] = ptrSer
+	r.typesInfo[baseType] = valInfo
+	r.typesInfo[ptrType] = ptrInfo
+	r.typePointerCache[typePointer(baseType)] = valInfo
+	r.typePointerCache[typePointer(ptrType)] = ptrInfo
+
+	if isPtr {
+		return ptrInfo, nil
+	}
+	return valInfo, nil
+}
+
+func primitiveSerializerForType(t reflect.Type) (Serializer, TypeId, bool) {
+	if t == durationType {
+		return durationSerializer{}, DURATION, true
+	}
+	if isUnregisteredEnumType(t) {
+		return &enumSerializer{type_: t, typeID: uint32(ENUM)}, ENUM, true
+	}
+	switch t.Kind() {
+	case reflect.Bool:
+		return boolSerializer{}, BOOL, true
+	case reflect.Int8:
+		return int8Serializer{}, INT8, true
+	case reflect.Int16:
+		return int16Serializer{}, INT16, true
+	case reflect.Int32:
+		return int32Serializer{}, VARINT32, true
+	case reflect.Int64:
+		return int64Serializer{}, VARINT64, true
+	case reflect.Int:
+		return intSerializer{}, VARINT64, true
+	case reflect.Uint8:
+		return byteSerializer{}, UINT8, true
+	case reflect.Uint16:
+		if t == float16Type {
+			return float16Serializer{}, FLOAT16, true
+		}
+		if t == bfloat16Type {
+			return bfloat16Serializer{}, BFLOAT16, true
+		}
+		return uint16Serializer{}, UINT16, true
+	case reflect.Uint32:
+		return uint32Serializer{}, VAR_UINT32, true
+	case reflect.Uint64:
+		return uint64Serializer{}, VAR_UINT64, true
+	case reflect.Uint:
+		return uintSerializer{}, VAR_UINT64, true
+	case reflect.Float32:
+		return float32Serializer{}, FLOAT32, true
+	case reflect.Float64:
+		return float64Serializer{}, FLOAT64, true
+	case reflect.String:
+		return stringSerializer{}, STRING, true
+	default:
+		return nil, UNKNOWN, false
+	}
+}
+
+func (r *TypeResolver) getOrCreateTypeInfoByType(type_ reflect.Type) (*TypeInfo, error) {
+	if type_ == nil {
+		return nil, fmt.Errorf("nil type")
+	}
+	typePtr := typePointer(type_)
+	if cachedInfo, ok := r.typePointerCache[typePtr]; ok {
+		return cachedInfo, nil
+	}
+	if info, ok := r.typesInfo[type_]; ok {
 		if info.Serializer == nil {
-			/*
-			   Lazy initialize serializer if not created yet
-			   mapInStruct equals false because this path isn't taken when extracting field info from structs;
-			   for all other map cases, it remains false
-			*/
-			serializer, err := r.createSerializer(value.Type(), false)
+			serializer, err := r.createSerializer(type_, false)
 			if err != nil {
 				return nil, fmt.Errorf("failed to create serializer: %w", err)
 			}
 			info.Serializer = serializer
 		}
-		// Cache for future fast lookups
 		r.typePointerCache[typePtr] = info
 		return info, nil
 	}
 
-	var internal = false
-	type_ := value.Type()
-	// Get package path and type name for registration
-	var typeName string
-	var pkgPath string
-	rawInfo, ok := r.typeToTypeInfo[type_]
-	if !ok {
-		// Type not explicitly registered - extract from reflect.Type
-		pkgPath = type_.PkgPath()
-		typeName = type_.Name()
-	} else {
-		clean := strings.TrimPrefix(rawInfo, "*@")
-		clean = strings.TrimPrefix(clean, "@")
-		typeName = clean
-		if idx := strings.LastIndex(clean, "."); idx != -1 {
-			pkgPath = clean[:idx]
-			typeName = clean[idx+1:]
+	if optInfo, ok := getOptionalInfo(type_); ok {
+		elemInfo, err := r.getOrCreateTypeInfoByType(optInfo.valueType)
+		if err != nil {
+			return nil, err
 		}
+		ser, err := r.createSerializer(type_, false)
+		if err != nil {
+			return nil, err
+		}
+		info := &TypeInfo{
+			Type:         type_,
+			TypeID:       elemInfo.TypeID,
+			UserTypeID:   elemInfo.UserTypeID,
+			IdentityKind: elemInfo.IdentityKind,
+			IsRegistered: elemInfo.IsRegistered,
+			Serializer:   ser,
+			ValueBytes:   int(type_.Size()),
+			NeedWriteRef: elemInfo.NeedWriteRef,
+			DispatchId:   GetDispatchId(type_),
+			hashValue:    calcTypeHash(type_),
+		}
+		r.typesInfo[type_] = info
+		r.typePointerCache[typePtr] = info
+		return info, nil
 	}
 
-	// Handle special types that require explicit registration
-	switch {
-	case type_.Kind() == reflect.Ptr:
+	switch type_.Kind() {
+	case reflect.Interface:
+		return nil, fmt.Errorf("interface types must be registered explicitly")
+	case reflect.Struct:
+		if isUnionType(type_) {
+			return r.getOrCreateLocalUnionTypeInfo(type_)
+		}
+		return r.getOrCreateLocalStructTypeInfo(type_)
+	case reflect.Ptr:
 		elemType := type_.Elem()
-
-		// Check if the element type is already registered
+		if elemType.Kind() == reflect.Struct && isUnionType(elemType) {
+			return r.getOrCreateLocalUnionTypeInfo(type_)
+		}
+		if elemType.Kind() == reflect.Struct && !isUnionType(elemType) &&
+			elemType != dateType && elemType != timestampType && elemType != decimalType {
+			return r.getOrCreateLocalStructTypeInfo(type_)
+		}
 		if elemInfo, ok := r.typesInfo[elemType]; ok {
-			// Element type is registered, create pointer serializer using the same type info
-			var ptrSerializer Serializer
-
-			// Get the serializer for the element type
 			elemSerializer := elemInfo.Serializer
 			if elemSerializer == nil {
-				elemSerializer, _ = r.getSerializerByType(elemType, false)
+				var err error
+				elemSerializer, err = r.getSerializerByType(elemType, false)
+				if err != nil {
+					return nil, err
+				}
 			}
-
+			var ptrSerializer Serializer
 			if elemType.Kind() == reflect.Interface {
-				// Pointer to interface
 				ptrSerializer = &ptrToInterfaceSerializer{}
 			} else {
-				// Pointer to concrete value
 				ptrSerializer = &ptrToValueSerializer{valueSerializer: elemSerializer, valueBytes: int(elemType.Size())}
 			}
-
-			// Create TypeInfo for pointer using element's namespace/typename
 			ptrInfo := &TypeInfo{
-				Type:          type_,
-				FullNameBytes: elemInfo.FullNameBytes,
-				PkgPathBytes:  elemInfo.PkgPathBytes,
-				NameBytes:     elemInfo.NameBytes,
-				IsDynamic:     elemInfo.IsDynamic,
-				TypeID:        elemInfo.TypeID,
-				UserTypeID:    elemInfo.UserTypeID,
-				DispatchId:    elemInfo.DispatchId,
-				Serializer:    ptrSerializer,
-				ValueBytes:    elemInfo.ValueBytes,
-				NeedWriteDef:  elemInfo.NeedWriteDef,
-				hashValue:     elemInfo.hashValue,
+				Type:            type_,
+				FullNameBytes:   elemInfo.FullNameBytes,
+				PkgPathBytes:    elemInfo.PkgPathBytes,
+				NameBytes:       elemInfo.NameBytes,
+				IsDynamic:       elemInfo.IsDynamic,
+				IsRegistered:    elemInfo.IsRegistered,
+				IdentityKind:    elemInfo.IdentityKind,
+				TypeID:          elemInfo.TypeID,
+				UserTypeID:      elemInfo.UserTypeID,
+				DispatchId:      elemInfo.DispatchId,
+				Serializer:      ptrSerializer,
+				ValueBytes:      elemInfo.ValueBytes,
+				NeedWriteDef:    elemInfo.NeedWriteDef,
+				NeedWriteRef:    elemInfo.NeedWriteRef,
+				hashValue:       elemInfo.hashValue,
+				localHeaderHash: elemInfo.localHeaderHash,
+				TypeDef:         elemInfo.TypeDef,
 			}
-
-			// Cache the pointer type info
 			r.typesInfo[type_] = ptrInfo
+			r.typePointerCache[typePtr] = ptrInfo
 			return ptrInfo, nil
 		}
-
-		if elemType.Kind() == reflect.Struct {
-			return nil, fmt.Errorf("struct type %s must be registered explicitly before serializing %s", elemType, type_)
-		}
-
-		// For primitive types and other types, we can auto-create pointer serializer
-		elemSerializer, err := r.getSerializerByType(elemType, false)
-		if err == nil && elemSerializer != nil {
-			// Create pointer serializer for primitive/basic types
-			ptrSerializer := &ptrToValueSerializer{valueSerializer: elemSerializer, valueBytes: int(elemType.Size())}
-
-			// Create minimal TypeInfo for pointer (no cross-language type info for primitives)
+		if elemType.Kind() == reflect.Interface {
 			ptrInfo := &TypeInfo{
 				Type:       type_,
-				TypeID:     0, // Dynamic type
-				Serializer: ptrSerializer,
+				TypeID:     0,
+				UserTypeID: invalidUserTypeID,
+				Serializer: &ptrToInterfaceSerializer{},
+				ValueBytes: int(type_.Size()),
+				IsDynamic:  true,
 			}
-
 			r.typesInfo[type_] = ptrInfo
+			r.typePointerCache[typePtr] = ptrInfo
 			return ptrInfo, nil
 		}
-
-		return nil, fmt.Errorf("pointer element type %v must be registered", elemType)
-	case type_.Kind() == reflect.Interface:
-		return nil, fmt.Errorf("interface types must be registered explicitly")
-	case type_.Kind() == reflect.Struct:
-		return nil, fmt.Errorf("struct type %s must be registered explicitly", type_)
-	case pkgPath == "" && typeName == "":
-		// Allow anonymous collection types (maps, slices, arrays) without registration
-		kind := type_.Kind()
-		if kind != reflect.Map && kind != reflect.Slice && kind != reflect.Array {
-			return nil, fmt.Errorf("anonymous types must be registered explicitly")
+		elemInfo, err := r.getOrCreateTypeInfoByType(elemType)
+		if err != nil {
+			return nil, fmt.Errorf("pointer element type %v: %w", elemType, err)
 		}
-		// For collections, continue with auto-registration below
-	}
-
-	// Determine type ID and registration strategy
-	var typeID uint32
-	switch {
-	case r.isXlang && !r.requireRegistration:
-		// Auto-assign IDs
-		typeID = 0
-	case type_.Kind() == reflect.Array || type_.Kind() == reflect.Slice || type_.Kind() == reflect.Map:
-		// Allow anonymous collection types to use dynamic type ID 0
-		typeID = 0
-	default:
-		panic(fmt.Errorf("type %v must be registered explicitly", type_))
-	}
-
-	/*
-	   There are still some issues to address when adapting structs:
-	   Named structs need both value and pointer types registered using the negative ID system
-	   to assign the correct typeID.
-	   Multidimensional slices should use typeID = 21 for recursive serialization; on
-	   deserialization, users receive []any and must apply conversion function.
-	   Array types aren’t tracked separately in fory-go’s type system; semantically,
-	   arrays reuse their corresponding slice serializer/deserializer. We serialize arrays
-	   via their slice metadata and convert back to arrays by conversion function.
-	   All other slice types are treated as lists (typeID 21).
-	*/
-	if value.Kind() == reflect.Struct {
-		typeID = uint32(r.structTypeID(value.Type(), true))
-	} else if value.IsValid() && value.Kind() == reflect.Interface && value.Elem().Kind() == reflect.Struct {
-		typeID = uint32(r.structTypeID(value.Elem().Type(), true))
-	} else if value.IsValid() && value.Kind() == reflect.Ptr && value.Elem().Kind() == reflect.Struct {
-		typeID = uint32(r.structTypeID(value.Elem().Type(), true))
-	} else if value.Kind() == reflect.Map {
-		typeID = MAP
-	} else if value.Kind() == reflect.Array {
-		// Handle primitive arrays with specific type IDs
-		elemKind := type_.Elem().Kind()
+		ptrSerializer := &ptrToValueSerializer{valueSerializer: elemInfo.Serializer, valueBytes: int(elemType.Size())}
+		ptrInfo := &TypeInfo{
+			Type:         type_,
+			TypeID:       elemInfo.TypeID,
+			UserTypeID:   elemInfo.UserTypeID,
+			IdentityKind: elemInfo.IdentityKind,
+			IsRegistered: elemInfo.IsRegistered,
+			Serializer:   ptrSerializer,
+			ValueBytes:   int(elemType.Size()),
+			NeedWriteRef: elemInfo.NeedWriteRef,
+		}
+		r.typesInfo[type_] = ptrInfo
+		r.typePointerCache[typePtr] = ptrInfo
+		return ptrInfo, nil
+	case reflect.Array:
+		elem := type_.Elem()
 		var arrayTypeID uint32
 		var serializer Serializer
-		switch elemKind {
-		case reflect.Bool:
-			arrayTypeID = BOOL_ARRAY
-			serializer = boolArraySerializer{arrayType: type_}
-		case reflect.Int8:
-			arrayTypeID = INT8_ARRAY
-			serializer = int8ArraySerializer{arrayType: type_}
-		case reflect.Int16:
-			arrayTypeID = INT16_ARRAY
-			serializer = int16ArraySerializer{arrayType: type_}
-		case reflect.Int32:
-			arrayTypeID = INT32_ARRAY
-			serializer = int32ArraySerializer{arrayType: type_}
-		case reflect.Int64:
-			arrayTypeID = INT64_ARRAY
-			serializer = int64ArraySerializer{arrayType: type_}
-		case reflect.Uint8:
-			arrayTypeID = BINARY
-			serializer = uint8ArraySerializer{arrayType: type_}
-		case reflect.Float32:
-			arrayTypeID = FLOAT32_ARRAY
-			serializer = float32ArraySerializer{arrayType: type_}
-		case reflect.Float64:
-			arrayTypeID = FLOAT64_ARRAY
-			serializer = float64ArraySerializer{arrayType: type_}
-		case reflect.Int:
-			if intSize == 8 {
-				arrayTypeID = INT64_ARRAY
-				serializer = int64ArraySerializer{arrayType: type_}
-			} else {
+		if isBuiltinPrimitiveElem(elem) {
+			switch elem.Kind() {
+			case reflect.Bool:
+				arrayTypeID = BOOL_ARRAY
+				serializer = boolArraySerializer{arrayType: type_}
+			case reflect.Int8:
+				arrayTypeID = INT8_ARRAY
+				serializer = int8ArraySerializer{arrayType: type_}
+			case reflect.Int16:
+				arrayTypeID = INT16_ARRAY
+				serializer = int16ArraySerializer{arrayType: type_}
+			case reflect.Int32:
 				arrayTypeID = INT32_ARRAY
 				serializer = int32ArraySerializer{arrayType: type_}
-			}
-		case reflect.Uint16:
-			if type_.Elem() == float16Type {
-				arrayTypeID = FLOAT16_ARRAY
-				serializer = float16ArraySerializer{arrayType: type_}
-			} else if type_.Elem() == bfloat16Type {
-				arrayTypeID = BFLOAT16_ARRAY
-				serializer = bfloat16ArraySerializer{arrayType: type_}
-			} else {
-				arrayTypeID = UINT16_ARRAY
-				serializer = uint16ArraySerializer{arrayType: type_}
-			}
-		case reflect.Uint32:
-			arrayTypeID = UINT32_ARRAY
-			serializer = uint32ArraySerializer{arrayType: type_}
-		case reflect.Uint64:
-			arrayTypeID = UINT64_ARRAY
-			serializer = uint64ArraySerializer{arrayType: type_}
-		case reflect.Uint:
-			if intSize == 8 {
-				arrayTypeID = UINT64_ARRAY
-				serializer = uint64ArraySerializer{arrayType: type_}
-			} else {
+			case reflect.Int64:
+				arrayTypeID = INT64_ARRAY
+				serializer = int64ArraySerializer{arrayType: type_}
+			case reflect.Uint8:
+				arrayTypeID = BINARY
+				serializer = uint8ArraySerializer{arrayType: type_}
+			case reflect.Float32:
+				arrayTypeID = FLOAT32_ARRAY
+				serializer = float32ArraySerializer{arrayType: type_}
+			case reflect.Float64:
+				arrayTypeID = FLOAT64_ARRAY
+				serializer = float64ArraySerializer{arrayType: type_}
+			case reflect.Int:
+				if intSize == 8 {
+					arrayTypeID = INT64_ARRAY
+					serializer = int64ArraySerializer{arrayType: type_}
+				} else {
+					arrayTypeID = INT32_ARRAY
+					serializer = int32ArraySerializer{arrayType: type_}
+				}
+			case reflect.Uint16:
+				if elem == float16Type {
+					arrayTypeID = FLOAT16_ARRAY
+					serializer = float16ArraySerializer{arrayType: type_}
+				} else if elem == bfloat16Type {
+					arrayTypeID = BFLOAT16_ARRAY
+					serializer = bfloat16ArraySerializer{arrayType: type_}
+				} else {
+					arrayTypeID = UINT16_ARRAY
+					serializer = uint16ArraySerializer{arrayType: type_}
+				}
+			case reflect.Uint32:
 				arrayTypeID = UINT32_ARRAY
 				serializer = uint32ArraySerializer{arrayType: type_}
-			}
-		default:
-			// Generic array - use LIST type ID
-			arrayTypeID = LIST
-			// Create arrayConcreteValueSerializer for non-primitive arrays
-			elemSerializer, err := r.getSerializerByType(type_.Elem(), false)
-			if err == nil && elemSerializer != nil {
-				serializer = &arrayConcreteValueSerializer{
-					type_:          type_,
-					elemSerializer: elemSerializer,
-					referencable:   isRefType(type_.Elem(), r.isXlang),
+			case reflect.Uint64:
+				arrayTypeID = UINT64_ARRAY
+				serializer = uint64ArraySerializer{arrayType: type_}
+			case reflect.Uint:
+				if intSize == 8 {
+					arrayTypeID = UINT64_ARRAY
+					serializer = uint64ArraySerializer{arrayType: type_}
+				} else {
+					arrayTypeID = UINT32_ARRAY
+					serializer = uint32ArraySerializer{arrayType: type_}
 				}
 			}
 		}
-		// Create and cache type info for the array
+		if serializer == nil {
+			arrayTypeID = LIST
+			var err error
+			serializer, err = r.createSerializer(type_, false)
+			if err != nil {
+				return nil, err
+			}
+		}
 		arrayInfo := &TypeInfo{
-			Type:       type_,
-			TypeID:     arrayTypeID,
-			Serializer: serializer,
+			Type:         type_,
+			TypeID:       arrayTypeID,
+			UserTypeID:   invalidUserTypeID,
+			Serializer:   serializer,
+			ValueBytes:   int(type_.Size()),
+			NeedWriteRef: NeedWriteRef(TypeId(arrayTypeID)),
 		}
 		r.typesInfo[type_] = arrayInfo
+		r.typePointerCache[typePtr] = arrayInfo
 		return arrayInfo, nil
-	} else if isMultiDimensionaSlice(value) {
-		typeID = LIST
-		info := r.typeIDToTypeInfo[typeID]
+	case reflect.Slice:
+		ser, err := r.createSerializer(type_, false)
+		if err != nil {
+			return nil, err
+		}
+		typeID := uint32(LIST)
+		elem := type_.Elem()
+		if isBuiltinPrimitiveElem(elem) {
+			switch elem.Kind() {
+			case reflect.Bool:
+				typeID = BOOL_ARRAY
+			case reflect.Int8:
+				typeID = INT8_ARRAY
+			case reflect.Int16:
+				typeID = INT16_ARRAY
+			case reflect.Int32:
+				typeID = INT32_ARRAY
+			case reflect.Int64, reflect.Int:
+				typeID = INT64_ARRAY
+			case reflect.Uint8:
+				typeID = BINARY
+			case reflect.Uint16:
+				if elem == float16Type {
+					typeID = FLOAT16_ARRAY
+				} else if elem == bfloat16Type {
+					typeID = BFLOAT16_ARRAY
+				} else {
+					typeID = UINT16_ARRAY
+				}
+			case reflect.Uint32:
+				typeID = UINT32_ARRAY
+			case reflect.Uint64, reflect.Uint:
+				typeID = UINT64_ARRAY
+			case reflect.Float32:
+				typeID = FLOAT32_ARRAY
+			case reflect.Float64:
+				typeID = FLOAT64_ARRAY
+			}
+		}
+		info := &TypeInfo{
+			Type:         type_,
+			TypeID:       typeID,
+			UserTypeID:   invalidUserTypeID,
+			Serializer:   ser,
+			ValueBytes:   int(type_.Size()),
+			DispatchId:   GetDispatchId(type_),
+			hashValue:    calcTypeHash(type_),
+			NeedWriteRef: NeedWriteRef(TypeId(typeID)),
+		}
+		r.typeToSerializers[type_] = ser
+		r.typesInfo[type_] = info
+		r.typePointerCache[typePtr] = info
 		return info, nil
-	} else if value.Kind() == reflect.Slice {
-		// Regular slices are treated as LIST
-		typeID = LIST
+	case reflect.Map:
+		ser, err := r.createSerializer(type_, false)
+		if err != nil {
+			return nil, err
+		}
+		typeID := uint32(MAP)
+		if isSetReflectType(type_) {
+			typeID = uint32(SET)
+		}
+		info := &TypeInfo{
+			Type:         type_,
+			TypeID:       typeID,
+			UserTypeID:   invalidUserTypeID,
+			Serializer:   ser,
+			ValueBytes:   int(type_.Size()),
+			DispatchId:   GetDispatchId(type_),
+			hashValue:    calcTypeHash(type_),
+			NeedWriteRef: NeedWriteRef(TypeId(typeID)),
+		}
+		r.typeToSerializers[type_] = ser
+		r.typesInfo[type_] = info
+		r.typePointerCache[typePtr] = info
+		return info, nil
+	default:
+		if ser, typeID, ok := primitiveSerializerForType(type_); ok {
+			info := &TypeInfo{
+				Type:         type_,
+				TypeID:       uint32(typeID),
+				UserTypeID:   invalidUserTypeID,
+				Serializer:   ser,
+				ValueBytes:   int(type_.Size()),
+				DispatchId:   GetDispatchId(type_),
+				hashValue:    calcTypeHash(type_),
+				NeedWriteRef: NeedWriteRef(typeID),
+			}
+			r.typeToSerializers[type_] = ser
+			r.typesInfo[type_] = info
+			r.typePointerCache[typePtr] = info
+			return info, nil
+		}
+		return nil, fmt.Errorf("type %v not supported", type_)
 	}
-
-	// Register the type with full metadata
-	return r.registerType(
-		type_,
-		typeID,
-		invalidUserTypeID,
-		pkgPath,
-		typeName,
-		nil, // serializer will be created during registration
-		internal)
 }
 
-// Check if the slice is multidimensional
-func isMultiDimensionaSlice(v reflect.Value) bool {
-	t := v.Type()
-	if t.Kind() != reflect.Slice {
-		return false
+// getOrCreateLocalTargetTypeInfo returns local target metadata (registered or lazy UNBOUND struct)
+// without failing on non-struct/non-user types.
+func (r *TypeResolver) getOrCreateLocalTargetTypeInfo(baseType reflect.Type) *TypeInfo {
+	if baseType == nil {
+		return nil
 	}
-	return t.Elem().Kind() == reflect.Slice
+	typePtr := typePointer(baseType)
+	if cachedInfo, ok := r.typePointerCache[typePtr]; ok {
+		return cachedInfo
+	}
+	if info := r.getTypeInfoByType(baseType); info != nil {
+		return info
+	}
+	if baseType.Kind() == reflect.Struct && isUnionType(baseType) {
+		info, err := r.getOrCreateLocalUnionTypeInfo(baseType)
+		if err == nil {
+			return info
+		}
+		return nil
+	}
+	if baseType.Kind() == reflect.Struct && !isUnionType(baseType) &&
+		baseType != dateType && baseType != timestampType && baseType != decimalType {
+		info, err := r.getOrCreateLocalStructTypeInfo(baseType)
+		if err == nil {
+			return info
+		}
+	}
+	return nil
 }
 
 func (r *TypeResolver) registerType(
 	type_ reflect.Type,
 	typeID uint32,
+	identityKind IdentityKind,
 	userTypeID uint32,
 	namespace string,
 	typeName string,
 	serializer Serializer,
 	internal bool,
+	isRegistered bool,
 ) (*TypeInfo, error) {
 	// Input validation
 	if type_ == nil {
@@ -1257,6 +1659,8 @@ func (r *TypeResolver) registerType(
 		Type:         type_,
 		TypeID:       typeID,
 		UserTypeID:   userTypeID,
+		IdentityKind: identityKind,
+		IsRegistered: isRegistered,
 		Serializer:   serializer,
 		ValueBytes:   valueBytes,
 		PkgPathBytes: nsBytes,   // Encoded namespace bytes
@@ -1271,15 +1675,14 @@ func (r *TypeResolver) registerType(
 		structSer.userTypeID = userTypeID
 	}
 	// Update resolver caches:
-	r.typesInfo[type_] = typeInfo // Cache by type string
-	if typeName != "" {
+	r.typesInfo[type_] = typeInfo
+	if isRegistered && typeName != "" {
 		nameKey := [2]string{namespace, typeName}
 		// For struct types, prefer value type over pointer type in namedTypeToTypeInfo
 		// This prevents pointer type from overwriting value type registration
 		if existing, exists := r.namedTypeToTypeInfo[nameKey]; !exists {
 			r.namedTypeToTypeInfo[nameKey] = typeInfo
 		} else if type_.Kind() != reflect.Ptr && existing.Type.Kind() == reflect.Ptr {
-			// If existing is pointer but we're registering value type, prefer value type
 			r.namedTypeToTypeInfo[nameKey] = typeInfo
 		}
 		// Cache by hashed namespace/name bytes
@@ -1287,31 +1690,13 @@ func (r *TypeResolver) registerType(
 	}
 
 	// Cache by type ID (for cross-language support)
-	if (TypeId(typeID) == ENUM || TypeId(typeID) == STRUCT ||
-		TypeId(typeID) == COMPATIBLE_STRUCT || TypeId(typeID) == EXT ||
-		TypeId(typeID) == TYPED_UNION) &&
+	if isRegistered &&
+		(isTypedUserType(TypeId(typeID)) || (TypeId(typeID) == COMPATIBLE_STRUCT && identityKind == IdentityByID)) &&
 		userTypeID != invalidUserTypeID {
 		if _, ok := r.userTypeIdToTypeInfo[userTypeID]; !ok {
 			r.userTypeIdToTypeInfo[userTypeID] = typeInfo
 		}
-	} else if TypeId(typeID) != ENUM && TypeId(typeID) != STRUCT &&
-		TypeId(typeID) != COMPATIBLE_STRUCT && TypeId(typeID) != EXT &&
-		TypeId(typeID) != TYPED_UNION &&
-		!IsNamespacedType(TypeId(typeID)) {
-		/*
-		   This function is required to maintain the typeID registry: all types
-		   are registered at startup, and we keep this table updated.
-		   We only insert into this map if the entry does not already exist
-		   to avoid overwriting correct entries.
-		   After removing allocate ID, for map[x]y cases we uniformly use
-		   the serializer for typeID 23.
-		   Overwriting here would replace info.Type with incorrect data,
-		   causing map deserialization to load the wrong type.
-		   Therefore, we always keep the initial record for map[any]any.
-		   For standalone maps, we use this generic type loader.
-		   For maps inside named structs, the map serializer
-		   will be supplied with the correct element type at serialization time.
-		*/
+	} else if !isUserDefinedType(TypeId(typeID)) {
 		if _, ok := r.typeIDToTypeInfo[typeID]; !ok {
 			r.typeIDToTypeInfo[typeID] = typeInfo
 		}
@@ -1332,18 +1717,32 @@ func (r *TypeResolver) metaShareEnabled() bool {
 	return r.fory != nil && r.fory.metaContext != nil && r.fory.config.Compatible
 }
 
-func (r *TypeResolver) structTypeID(type_ reflect.Type, named bool) TypeId {
+func (r *TypeResolver) structTypeID(type_ reflect.Type, identityKind IdentityKind) TypeId {
 	useCompatible := r.metaShareEnabled()
 	if useCompatible {
 		if evolving, ok := structEvolvingOverride(type_); ok && !evolving {
 			useCompatible = false
 		}
 	}
-	if named {
-		if useCompatible {
-			return NAMED_COMPATIBLE_STRUCT
-		}
+	if useCompatible {
+		return COMPATIBLE_STRUCT
+	}
+	switch identityKind {
+	case IdentityByID:
+		return TYPED_STRUCT
+	case IdentityByName:
 		return NAMED_STRUCT
+	default:
+		return STRUCT
+	}
+}
+
+func (r *TypeResolver) structFieldTypeID(type_ reflect.Type) TypeId {
+	useCompatible := r.metaShareEnabled()
+	if useCompatible {
+		if evolving, ok := structEvolvingOverride(type_); ok && !evolving {
+			useCompatible = false
+		}
 	}
 	if useCompatible {
 		return COMPATIBLE_STRUCT
@@ -1359,20 +1758,22 @@ func (r *TypeResolver) WriteTypeInfo(buffer *ByteBuffer, typeInfo *TypeInfo, err
 	typeID := typeInfo.TypeID
 	buffer.WriteUint8(uint8(typeID))
 
-	// Handle type meta based on internal type ID (matching Java XtypeResolver.writeTypeInfo)
+	// Fory 2.0 orthogonal wire TypeId framing:
+	// - ENUM/STRUCT/EXT/UNION (UNBOUND): 1-byte type ID only
+	// - TYPED_ENUM/TYPED_STRUCT/TYPED_EXT/TYPED_UNION: 1-byte type ID + varuint32 userTypeID
+	// - COMPATIBLE_STRUCT: 1-byte type ID + shared TypeDef (UNBOUND, BY_ID, or BY_NAME)
+	// - NAMED_ENUM/NAMED_STRUCT/NAMED_EXT/NAMED_UNION: shared identity-only TypeDef or MetaStrings
 	switch TypeId(typeID) {
-	case ENUM, STRUCT, EXT, TYPED_UNION:
+	case TYPED_ENUM, TYPED_STRUCT, TYPED_EXT, TYPED_UNION:
 		buffer.WriteVarUint32(typeInfo.UserTypeID)
-	case COMPATIBLE_STRUCT, NAMED_COMPATIBLE_STRUCT:
+	case COMPATIBLE_STRUCT:
 		r.writeSharedTypeMeta(buffer, typeInfo, err)
 	case NAMED_ENUM, NAMED_STRUCT, NAMED_EXT, NAMED_UNION:
 		if r.metaShareEnabled() {
 			r.writeSharedTypeMeta(buffer, typeInfo, err)
 			return
 		}
-		// WriteData package path (namespace) metadata
 		r.metaStringResolver.WriteMetaStringBytes(buffer, typeInfo.PkgPathBytes, err)
-		// WriteData type name metadata
 		r.metaStringResolver.WriteMetaStringBytes(buffer, typeInfo.NameBytes, err)
 	default:
 		break
@@ -1481,9 +1882,10 @@ func (r *TypeResolver) getTypeDef(typ reflect.Type, create bool) (*TypeDef, erro
 }
 
 //go:noinline
-func (r *TypeResolver) remoteTypeDefCacheKey(td *TypeDef) (any, error) {
+func (r *TypeResolver) remoteTypeDefCacheKey(td *TypeDef, targetType reflect.Type) (any, error) {
 	var typeKey any
-	if td.registerByName {
+	switch td.identityKind {
+	case IdentityByName:
 		if td.nsName == nil || td.typeName == nil {
 			return nil, fmt.Errorf("named remote metadata is missing namespace or type name")
 		}
@@ -1496,8 +1898,16 @@ func (r *TypeResolver) remoteTypeDefCacheKey(td *TypeDef) (any, error) {
 			return nil, err
 		}
 		typeKey = namespace + "\x00" + typeName
-	} else {
+	case IdentityByID:
 		typeKey = td.userTypeId
+	case IdentityUnbound:
+		if targetType != nil {
+			typeKey = unboundTargetQuotaKey{targetPtr: typePointer(targetType)}
+		} else {
+			typeKey = unboundTargetQuotaKey{targetPtr: 0}
+		}
+	default:
+		return nil, fmt.Errorf("invalid TypeDef identity kind %d", td.identityKind)
 	}
 	versionsForType := r.remoteSchemaVersionsByType[typeKey]
 	if versionsForType == 0 && len(r.remoteSchemaVersionsByType) >= maxRemoteTypeKeys {
@@ -1524,8 +1934,198 @@ func (r *TypeResolver) recordRemoteTypeDef(typeKey any) {
 	r.totalAcceptedSchemaVersions++
 }
 
+func (r *TypeResolver) ensureLocalHeaderHash(localInfo *TypeInfo) (uint64, bool) {
+	if localInfo == nil {
+		return 0, false
+	}
+	if localInfo.localHeaderHash != 0 {
+		return localInfo.localHeaderHash, true
+	}
+	localTd, err := r.localTypeDef(localInfo)
+	if err != nil || localTd == nil {
+		return 0, false
+	}
+	if localTd.headerHash == 0 {
+		h, ok := encodedTypeDefIdentity(localTd.encoded)
+		if !ok {
+			return 0, false
+		}
+		localTd.headerHash = h
+	}
+	localInfo.localHeaderHash = localTd.headerHash
+	return localInfo.localHeaderHash, true
+}
+
+func (r *TypeResolver) cacheAdaptedTypeInfo(localInfo *TypeInfo, identity uint64, adapted *TypeInfo) {
+	if localInfo == nil || adapted == nil {
+		return
+	}
+	for i := range localInfo.adapted {
+		if localInfo.adapted[i].headerHash == identity {
+			localInfo.adapted[i].typeInfo = adapted
+			localInfo.lastAdaptedHash = identity
+			localInfo.lastAdaptedInfo = adapted
+			return
+		}
+	}
+	if len(localInfo.adapted) < r.fory.config.MaxSchemaVersionsPerType {
+		localInfo.adapted = append(localInfo.adapted, adaptedTypeEntry{
+			headerHash: identity,
+			typeInfo:   adapted,
+		})
+	}
+	localInfo.lastAdaptedHash = identity
+	localInfo.lastAdaptedInfo = adapted
+}
+
+//go:noinline
+func (r *TypeResolver) resolveMetaBackRefSlow(
+	info *TypeInfo,
+	wireTypeID TypeId,
+	expectedType reflect.Type,
+	forSkip bool,
+	err *Error,
+) *TypeInfo {
+	if info == nil {
+		err.SetError(DeserializationError("missing TypeInfo for metadata back-reference"))
+		return nil
+	}
+	if TypeId(info.TypeID) != wireTypeID {
+		err.SetError(DeserializationErrorf(
+			"metadata back-reference kind %d does not match wire type ID %d", info.TypeID, wireTypeID))
+		return nil
+	}
+	if expectedType == nil {
+		// Untargeted dynamic read or skip: never leak a target-bound TypeInfo for an UNBOUND
+		// or unregistered wire TypeDef into dynamic any!
+		if info.IdentityKind == IdentityUnbound ||
+			(info.TypeDef != nil && info.TypeDef.identityKind == IdentityUnbound) {
+			if forSkip && info.TypeDef != nil {
+				return info.TypeDef.getSkipTypeInfo()
+			}
+			err.SetError(DeserializationErrorf("cannot materialize UNBOUND metadata back-reference without target type"))
+			return nil
+		}
+		if info.TypeDef != nil && info.TypeDef.type_ == nil {
+			if forSkip {
+				return info.TypeDef.getSkipTypeInfo()
+			}
+			ti, buildErr := info.TypeDef.getOrBuildTypeInfo(r)
+			if buildErr != nil {
+				err.SetError(buildErr)
+				return nil
+			}
+			return ti
+		}
+		if info.Serializer == nil && !forSkip {
+			err.SetError(fmt.Errorf("TypeInfo has nil Serializer (type=%v, typeID=%d)", info.Type, info.TypeID))
+			return nil
+		}
+		return info
+	}
+
+	baseExpected := expectedType
+	for baseExpected.Kind() == reflect.Ptr {
+		baseExpected = baseExpected.Elem()
+	}
+	if info.Type == baseExpected && info.Serializer != nil {
+		return info
+	}
+	// If the wire metadata carried a registered local identity that resolves to a different
+	// concrete type, reject the mismatch.
+	if info.IsRegistered && info.Type != nil {
+		actualBase := info.Type
+		for actualBase.Kind() == reflect.Ptr {
+			actualBase = actualBase.Elem()
+		}
+		if actualBase != baseExpected {
+			err.SetError(DeserializationErrorf(
+				"wire concrete type %v does not match declared type %v", info.Type, baseExpected))
+			return nil
+		}
+		return info
+	}
+	// UNBOUND or unregistered remote TypeDef shared across distinct structural targets
+	// (e.g., Point2D and Vector2D sharing an UNBOUND TypeDef back-ref).
+	td := info.TypeDef
+	if td == nil && info.Type != nil {
+		td, _ = r.localTypeDef(info)
+	}
+	if td == nil {
+		err.SetError(DeserializationErrorf("wire type cannot be materialized as %v", expectedType))
+		return nil
+	}
+	if td.identityKind != IdentityUnbound && td.type_ != nil && td.type_ != baseExpected {
+		err.SetError(DeserializationErrorf(
+			"wire concrete type %v does not match declared type %v", td.type_, baseExpected))
+		return nil
+	}
+	return r.resolveCachedTypeDef(td, baseExpected, forSkip, err)
+}
+
+func (r *TypeResolver) resolveCachedTypeDef(
+	td *TypeDef,
+	baseExpected reflect.Type,
+	forSkip bool,
+	err *Error,
+) *TypeInfo {
+	if baseExpected == nil {
+		if td.identityKind == IdentityUnbound {
+			if forSkip {
+				return td.getSkipTypeInfo()
+			}
+			err.SetError(DeserializationErrorf("cannot materialize UNBOUND wire type without target type"))
+			return nil
+		}
+		if forSkip && td.type_ == nil {
+			return td.getSkipTypeInfo()
+		}
+		ti, buildErr := td.getOrBuildTypeInfo(r)
+		if buildErr != nil {
+			err.SetError(buildErr)
+			return nil
+		}
+		return ti
+	}
+	if td.identityKind != IdentityUnbound && td.type_ != nil && td.type_ != baseExpected {
+		err.SetError(DeserializationErrorf(
+			"wire concrete type %v does not match declared type %v", td.type_, baseExpected))
+		return nil
+	}
+	localInfo := r.getOrCreateLocalTargetTypeInfo(baseExpected)
+	if localInfo != nil && td.headerHash != 0 {
+		if TypeId(localInfo.TypeID) == TypeId(td.typeId) {
+			if localHash, ok := r.ensureLocalHeaderHash(localInfo); ok && localHash == td.headerHash {
+				return localInfo
+			}
+		}
+		if localInfo.lastAdaptedHash == td.headerHash && localInfo.lastAdaptedInfo != nil &&
+			TypeId(localInfo.lastAdaptedInfo.TypeID) == TypeId(td.typeId) {
+			return localInfo.lastAdaptedInfo
+		}
+		for i := range localInfo.adapted {
+			if localInfo.adapted[i].headerHash == td.headerHash &&
+				TypeId(localInfo.adapted[i].typeInfo.TypeID) == TypeId(td.typeId) {
+				adapted := localInfo.adapted[i].typeInfo
+				localInfo.lastAdaptedHash = td.headerHash
+				localInfo.lastAdaptedInfo = adapted
+				return adapted
+			}
+		}
+	}
+	adapted, buildErr := td.buildTypeInfoForTarget(r, baseExpected)
+	if buildErr != nil {
+		err.SetError(buildErr)
+		return nil
+	}
+	if localInfo != nil && td.headerHash != 0 {
+		r.cacheAdaptedTypeInfo(localInfo, td.headerHash, adapted)
+	}
+	return adapted
+}
+
 func (r *TypeResolver) readSharedTypeMeta(
-	buffer *ByteBuffer, expectedType reflect.Type, err *Error,
+	buffer *ByteBuffer, wireTypeID TypeId, expectedType reflect.Type, forSkip bool, err *Error,
 ) *TypeInfo {
 	context := r.fory.MetaContext()
 	if context == nil {
@@ -1549,71 +2149,85 @@ func (r *TypeResolver) readSharedTypeMeta(
 			return nil
 		}
 		info := context.readTypeInfos[index]
-
-		// Validate that we got a valid TypeInfo
-		if info.Serializer == nil {
-			err.SetError(fmt.Errorf("TypeInfo at index %d has nil Serializer (type=%v, typeID=%d)", index, info.Type, info.TypeID))
-			return nil
+		// Fast path: exact target match with matching wire kind.
+		if expectedType != nil && info.Type == expectedType && info.Serializer != nil && TypeId(info.TypeID) == wireTypeID {
+			return info
 		}
-		if expectedType != nil {
-			serializerForConcreteType(expectedType, info, err)
-			if err.HasError() {
-				return nil
-			}
-		}
-
-		return info
+		return r.resolveMetaBackRefSlow(info, wireTypeID, expectedType, forSkip, err)
 	}
 
-	// New type - read TypeDef inline
+	// New type - read TypeDef header inline
 	id := buffer.ReadInt64(err)
 	if err.HasError() {
 		return nil
 	}
 	identity := typeDefIdentity(id)
 
-	var td *TypeDef
+	var baseExpected reflect.Type
 	if expectedType != nil {
-		// The selected concrete type owns its local checked TypeDef identity. Resolve that owner
-		// before the remote cache so a colliding remote identity cannot replace a typed local read.
-		localTd, localErr := r.getTypeDef(expectedType, true)
-		if localErr != nil {
-			err.SetError(localErr)
-			return nil
+		baseExpected = expectedType
+		for baseExpected.Kind() == reflect.Ptr {
+			baseExpected = baseExpected.Elem()
 		}
-		localIdentity, hasLocalIdentity := encodedTypeDefIdentity(localTd.encoded)
-		if hasLocalIdentity && localIdentity == identity {
-			skipTypeDef(buffer, id, err)
-			if err.HasError() {
-				return nil
+		if localInfo := r.getOrCreateLocalTargetTypeInfo(baseExpected); localInfo != nil {
+			// L0: exact local schema identity match (1 integer compare, skips body, no remote cache).
+			if TypeId(localInfo.TypeID) == wireTypeID {
+				if localHash, ok := r.ensureLocalHeaderHash(localInfo); ok && localHash == identity {
+					skipTypeDef(buffer, id, err)
+					if err.HasError() {
+						return nil
+					}
+					context.readTypeInfos = append(context.readTypeInfos, localInfo)
+					return localInfo
+				}
 			}
-			td = localTd
+			// L2 1-slot hot hit: previously validated & adapted non-local schema for this target.
+			if localInfo.lastAdaptedHash == identity && localInfo.lastAdaptedInfo != nil &&
+				TypeId(localInfo.lastAdaptedInfo.TypeID) == wireTypeID {
+				skipTypeDef(buffer, id, err)
+				if err.HasError() {
+					return nil
+				}
+				context.readTypeInfos = append(context.readTypeInfos, localInfo.lastAdaptedInfo)
+				return localInfo.lastAdaptedInfo
+			}
+			// L2 linear scan over primitive uint64 hashes on this local target.
+			for i := range localInfo.adapted {
+				if localInfo.adapted[i].headerHash == identity &&
+					TypeId(localInfo.adapted[i].typeInfo.TypeID) == wireTypeID {
+					skipTypeDef(buffer, id, err)
+					if err.HasError() {
+						return nil
+					}
+					adapted := localInfo.adapted[i].typeInfo
+					localInfo.lastAdaptedHash = identity
+					localInfo.lastAdaptedInfo = adapted
+					context.readTypeInfos = append(context.readTypeInfos, adapted)
+					return adapted
+				}
+			}
 		}
-	}
-	if td == nil {
-		existingTd, exists := r.defIdToTypeDef[identity]
-		if !exists {
-			return r.readTypeDefInfo(buffer, id, context, expectedType, err)
-		}
-		// The top 52 header bits are the checked TypeDef identity. Low header bits describe only
-		// the current frame; skipTypeDef consumes its current size form without revalidation.
-		skipTypeDef(buffer, id, err)
-		if err.HasError() {
-			return nil
-		}
-		td = existingTd
 	}
 
-	typeInfo, typeInfoErr := td.getOrBuildTypeInfo(r)
-	if typeInfoErr != nil {
-		err.SetError(typeInfoErr)
+	// L1: target-independent checked wire TypeDef cache.
+	existingTd, exists := r.defIdToTypeDef[identity]
+	if !exists {
+		return r.readTypeDefInfo(buffer, id, wireTypeID, context, baseExpected, forSkip, err)
+	}
+	if TypeId(existingTd.typeId) != wireTypeID {
+		err.SetError(DeserializationErrorf(
+			"TypeDef kind %d does not match wire type ID %d", existingTd.typeId, wireTypeID))
 		return nil
 	}
-	if expectedType != nil {
-		serializerForConcreteType(expectedType, typeInfo, err)
-		if err.HasError() {
-			return nil
-		}
+	// The top 52 header bits are the checked TypeDef identity. Low header bits describe only
+	// the current frame; skipTypeDef consumes its current size form without revalidation.
+	skipTypeDef(buffer, id, err)
+	if err.HasError() {
+		return nil
+	}
+	typeInfo := r.resolveCachedTypeDef(existingTd, baseExpected, forSkip, err)
+	if err.HasError() {
+		return nil
 	}
 	context.readTypeInfos = append(context.readTypeInfos, typeInfo)
 	return typeInfo
@@ -1623,54 +2237,63 @@ func (r *TypeResolver) readSharedTypeMeta(
 func (r *TypeResolver) readTypeDefInfo(
 	buffer *ByteBuffer,
 	id int64,
+	wireTypeID TypeId,
 	context *MetaContext,
-	expectedType reflect.Type,
+	baseExpected reflect.Type,
+	forSkip bool,
 	err *Error,
 ) *TypeInfo {
 	td := readTypeDef(r.fory, buffer, id, err)
 	if err.HasError() {
 		return nil
 	}
+	if TypeId(td.typeId) != wireTypeID {
+		err.SetError(DeserializationErrorf(
+			"TypeDef kind %d does not match wire type ID %d", td.typeId, wireTypeID))
+		return nil
+	}
+	if baseExpected != nil && td.type_ != nil && td.type_ != baseExpected {
+		// Reject a resolved concrete-owner mismatch before publishing any persistent or
+		// root-local remote metadata state.
+		err.SetError(DeserializationErrorf(
+			"wire concrete type %v does not match declared type %v", td.type_, baseExpected))
+		return nil
+	}
 	identity := typeDefIdentity(id)
-	if typeInfo := r.localTypeInfoForTypeDef(td); typeInfo != nil {
-		localTd, localErr := r.localTypeDef(typeInfo)
-		if localErr != nil {
-			err.SetError(localErr)
-			return nil
-		}
-		if localTd != nil {
-			localIdentity, hasLocalIdentity := encodedTypeDefIdentity(localTd.encoded)
-			// The remote body is already parsed and hash-validated. Top 52 identity equality is
-			// sufficient; low header bits and encoded body bytes are not a second local identity.
-			if hasLocalIdentity && localIdentity == identity {
-				if expectedType != nil {
-					serializerForConcreteType(expectedType, typeInfo, err)
-					if err.HasError() {
-						return nil
-					}
+	if localOwner := r.localTypeInfoForTypeDef(td); localOwner != nil {
+		if localHash, ok := r.ensureLocalHeaderHash(localOwner); ok && localHash == identity {
+			if baseExpected != nil {
+				serializerForConcreteType(baseExpected, localOwner, err)
+				if err.HasError() {
+					return nil
 				}
-				// Exact local metadata is a root-local owner. Only a validated non-local TypeDef
-				// may enter the persistent remote checked cache or schema-version accounting.
-				context.readTypeInfos = append(context.readTypeInfos, typeInfo)
-				return typeInfo
 			}
+			// Exact local metadata is a root-local owner. Only a validated non-local TypeDef
+			// may enter the persistent remote checked cache or schema-version accounting.
+			context.readTypeInfos = append(context.readTypeInfos, localOwner)
+			return localOwner
 		}
 	}
-	typeKey, limitErr := r.remoteTypeDefCacheKey(td)
+	typeKey, limitErr := r.remoteTypeDefCacheKey(td, baseExpected)
 	if limitErr != nil {
 		err.SetError(limitErr)
 		return nil
 	}
-	typeInfo, typeInfoErr := td.getOrBuildTypeInfo(r)
-	if typeInfoErr != nil {
-		err.SetError(typeInfoErr)
-		return nil
-	}
-	if expectedType != nil {
-		// Reject a resolved concrete-owner mismatch before publishing any persistent or
-		// root-local remote metadata state.
-		serializerForConcreteType(expectedType, typeInfo, err)
-		if err.HasError() {
+	var typeInfo *TypeInfo
+	if baseExpected != nil {
+		var buildErr error
+		typeInfo, buildErr = td.buildTypeInfoForTarget(r, baseExpected)
+		if buildErr != nil {
+			err.SetError(buildErr)
+			return nil
+		}
+	} else if forSkip && td.type_ == nil {
+		typeInfo = td.getSkipTypeInfo()
+	} else {
+		var buildErr error
+		typeInfo, buildErr = td.getOrBuildTypeInfo(r)
+		if buildErr != nil {
+			err.SetError(buildErr)
 			return nil
 		}
 	}
@@ -1678,6 +2301,11 @@ func (r *TypeResolver) readTypeDefInfo(
 	if typeKey != nil {
 		r.defIdToTypeDef[identity] = td
 		r.recordRemoteTypeDef(typeKey)
+		if baseExpected != nil {
+			if localTarget := r.getOrCreateLocalTargetTypeInfo(baseExpected); localTarget != nil {
+				r.cacheAdaptedTypeInfo(localTarget, identity, typeInfo)
+			}
+		}
 	}
 	context.readTypeInfos = append(context.readTypeInfos, typeInfo)
 	return typeInfo
@@ -1685,7 +2313,8 @@ func (r *TypeResolver) readTypeDefInfo(
 
 func (r *TypeResolver) localTypeInfoForTypeDef(td *TypeDef) *TypeInfo {
 	var typeInfo *TypeInfo
-	if td.registerByName {
+	switch td.identityKind {
+	case IdentityByName:
 		if td.nsName == nil || td.typeName == nil {
 			return nil
 		}
@@ -1697,8 +2326,12 @@ func (r *TypeResolver) localTypeInfoForTypeDef(td *TypeDef) *TypeInfo {
 				typeInfo = r.namedTypeToTypeInfo[[2]string{namespace, typeName}]
 			}
 		}
-	} else if td.userTypeId != invalidUserTypeID {
-		typeInfo = r.userTypeIdToTypeInfo[td.userTypeId]
+	case IdentityByID:
+		if td.userTypeId != invalidUserTypeID {
+			typeInfo = r.userTypeIdToTypeInfo[td.userTypeId]
+		}
+	default:
+		return nil
 	}
 	if typeInfo == nil {
 		return nil
@@ -1716,6 +2349,9 @@ func (r *TypeResolver) localTypeDef(typeInfo *TypeInfo) (*TypeDef, error) {
 		return nil, nil
 	}
 	if typeInfo.TypeDef != nil {
+		if typeInfo.localHeaderHash == 0 && typeInfo.TypeDef.headerHash != 0 {
+			typeInfo.localHeaderHash = typeInfo.TypeDef.headerHash
+		}
 		return typeInfo.TypeDef, nil
 	}
 	type_ := typeInfo.Type
@@ -1725,6 +2361,9 @@ func (r *TypeResolver) localTypeDef(typeInfo *TypeInfo) (*TypeDef, error) {
 	typeDef, err := r.getTypeDef(type_, true)
 	if err == nil {
 		typeInfo.TypeDef = typeDef
+		if typeDef != nil && typeDef.headerHash != 0 {
+			typeInfo.localHeaderHash = typeDef.headerHash
+		}
 	}
 	return typeDef, err
 }
@@ -1780,46 +2419,48 @@ func (r *TypeResolver) createSerializer(type_ reflect.Type, mapInStruct bool) (s
 		return &ptrToValueSerializer{valueSerializer: valueSerializer, valueBytes: int(elemType.Size())}, nil
 	case reflect.Slice:
 		elem := type_.Elem()
-		// Use optimized primitive slice serializers for all primitive numeric types
-		// These use direct memory copy on little-endian systems for maximum performance
-		switch elem.Kind() {
-		case reflect.Bool:
-			return boolSliceSerializer{}, nil
-		case reflect.Int8:
-			return int8SliceSerializer{}, nil
-		case reflect.Int16:
-			return int16SliceSerializer{}, nil
-		case reflect.Int32:
-			return int32SliceSerializer{}, nil
-		case reflect.Int64:
-			return int64SliceSerializer{}, nil
-		case reflect.Float32:
-			return float32SliceSerializer{}, nil
-		case reflect.Float64:
-			return float64SliceSerializer{}, nil
-		case reflect.Int:
-			return intSliceSerializer{}, nil
-		case reflect.Uint:
-			return uintSliceSerializer{}, nil
-		case reflect.Uint8:
-			// []byte uses byteSliceSerializer
-			return byteSliceSerializer{}, nil
-		case reflect.Uint16:
-			// Check for fory.Float16 (aliased to uint16)
-			if elem == float16Type {
-				return float16SliceSerializer{}, nil
+		// Use optimized primitive slice serializers only for built-in primitive types
+		// (not user-defined named numeric/string types such as enums).
+		if isBuiltinPrimitiveElem(elem) {
+			switch elem.Kind() {
+			case reflect.Bool:
+				return boolSliceSerializer{}, nil
+			case reflect.Int8:
+				return int8SliceSerializer{}, nil
+			case reflect.Int16:
+				return int16SliceSerializer{}, nil
+			case reflect.Int32:
+				return int32SliceSerializer{}, nil
+			case reflect.Int64:
+				return int64SliceSerializer{}, nil
+			case reflect.Float32:
+				return float32SliceSerializer{}, nil
+			case reflect.Float64:
+				return float64SliceSerializer{}, nil
+			case reflect.Int:
+				return intSliceSerializer{}, nil
+			case reflect.Uint:
+				return uintSliceSerializer{}, nil
+			case reflect.Uint8:
+				// []byte uses byteSliceSerializer
+				return byteSliceSerializer{}, nil
+			case reflect.Uint16:
+				// Check for fory.Float16 (aliased to uint16)
+				if elem == float16Type {
+					return float16SliceSerializer{}, nil
+				}
+				// Check for fory.BFloat16 (aliased to uint16)
+				if elem == bfloat16Type {
+					return bfloat16SliceSerializer{}, nil
+				}
+				return uint16SliceSerializer{}, nil
+			case reflect.Uint32:
+				return uint32SliceSerializer{}, nil
+			case reflect.Uint64:
+				return uint64SliceSerializer{}, nil
+			case reflect.String:
+				return stringSliceSerializer{}, nil
 			}
-			// Check for fory.BFloat16 (aliased to uint16)
-			if elem == bfloat16Type {
-				return bfloat16SliceSerializer{}, nil
-			}
-			return uint16SliceSerializer{}, nil
-		case reflect.Uint32:
-			return uint32SliceSerializer{}, nil
-		case reflect.Uint64:
-			return uint64SliceSerializer{}, nil
-		case reflect.String:
-			return stringSliceSerializer{}, nil
 		}
 		// For dynamic types, use dynamic slice serializer
 		if isDynamicType(elem) {
@@ -1834,52 +2475,54 @@ func (r *TypeResolver) createSerializer(type_ reflect.Type, mapInStruct bool) (s
 		}
 	case reflect.Array:
 		elem := type_.Elem()
-		// For primitive arrays, use the array serializers from array_primitive.go
-		elemKind := elem.Kind()
-		switch elemKind {
-		case reflect.Bool:
-			return boolArraySerializer{arrayType: type_}, nil
-		case reflect.Int8:
-			return int8ArraySerializer{arrayType: type_}, nil
-		case reflect.Int16:
-			return int16ArraySerializer{arrayType: type_}, nil
-		case reflect.Int32:
-			return int32ArraySerializer{arrayType: type_}, nil
-		case reflect.Int64:
-			return int64ArraySerializer{arrayType: type_}, nil
-		case reflect.Uint8:
-			return uint8ArraySerializer{arrayType: type_}, nil
-		case reflect.Float32:
-			return float32ArraySerializer{arrayType: type_}, nil
-		case reflect.Float64:
-			return float64ArraySerializer{arrayType: type_}, nil
-		case reflect.Int:
-			// Platform-dependent int type - use int32 or int64 array serializer
-			if reflect.TypeOf(int(0)).Size() == 8 {
+		// For built-in primitive arrays, use the array serializers from array_primitive.go
+		if isBuiltinPrimitiveElem(elem) {
+			elemKind := elem.Kind()
+			switch elemKind {
+			case reflect.Bool:
+				return boolArraySerializer{arrayType: type_}, nil
+			case reflect.Int8:
+				return int8ArraySerializer{arrayType: type_}, nil
+			case reflect.Int16:
+				return int16ArraySerializer{arrayType: type_}, nil
+			case reflect.Int32:
+				return int32ArraySerializer{arrayType: type_}, nil
+			case reflect.Int64:
 				return int64ArraySerializer{arrayType: type_}, nil
-			}
-			return int32ArraySerializer{arrayType: type_}, nil
-		case reflect.Uint16:
-			// Check for fory.Float16 (aliased to uint16)
-			if elem == float16Type {
-				return float16ArraySerializer{arrayType: type_}, nil
-			}
-			// Check for fory.BFloat16 (aliased to uint16)
-			if elem == bfloat16Type {
-				return bfloat16ArraySerializer{arrayType: type_}, nil
-			}
-			return uint16ArraySerializer{arrayType: type_}, nil
-		case reflect.Uint32:
-			return uint32ArraySerializer{arrayType: type_}, nil
-		case reflect.Uint64:
-			return uint64ArraySerializer{arrayType: type_}, nil
-		case reflect.Uint:
-			// Platform-dependent uint type - use uint32 or uint64 array serializer
-			// Wire format uses INT32_ARRAY or INT64_ARRAY respectively
-			if reflect.TypeOf(uint(0)).Size() == 8 {
+			case reflect.Uint8:
+				return uint8ArraySerializer{arrayType: type_}, nil
+			case reflect.Float32:
+				return float32ArraySerializer{arrayType: type_}, nil
+			case reflect.Float64:
+				return float64ArraySerializer{arrayType: type_}, nil
+			case reflect.Int:
+				// Platform-dependent int type - use int32 or int64 array serializer
+				if reflect.TypeOf(int(0)).Size() == 8 {
+					return int64ArraySerializer{arrayType: type_}, nil
+				}
+				return int32ArraySerializer{arrayType: type_}, nil
+			case reflect.Uint16:
+				// Check for fory.Float16 (aliased to uint16)
+				if elem == float16Type {
+					return float16ArraySerializer{arrayType: type_}, nil
+				}
+				// Check for fory.BFloat16 (aliased to uint16)
+				if elem == bfloat16Type {
+					return bfloat16ArraySerializer{arrayType: type_}, nil
+				}
+				return uint16ArraySerializer{arrayType: type_}, nil
+			case reflect.Uint32:
+				return uint32ArraySerializer{arrayType: type_}, nil
+			case reflect.Uint64:
 				return uint64ArraySerializer{arrayType: type_}, nil
+			case reflect.Uint:
+				// Platform-dependent uint type - use uint32 or uint64 array serializer
+				// Wire format uses INT32_ARRAY or INT64_ARRAY respectively
+				if reflect.TypeOf(uint(0)).Size() == 8 {
+					return uint64ArraySerializer{arrayType: type_}, nil
+				}
+				return uint32ArraySerializer{arrayType: type_}, nil
 			}
-			return uint32ArraySerializer{arrayType: type_}, nil
 		}
 
 		if elem.Kind() == reflect.Interface || (elem.Kind() == reflect.Ptr && elem.Elem().Kind() == reflect.Interface) {
@@ -1916,22 +2559,29 @@ func (r *TypeResolver) createSerializer(type_ reflect.Type, mapInStruct bool) (s
 		valueReferencable := isRefType(type_.Elem(), r.isXlang)
 		if hasKeySerializer || hasValueSerializer {
 			var keySerializer, valueSerializer Serializer
-			/*
-			   Current tests do not cover scenarios where a map’s value is itself a map.
-			   It’s undecided whether to use a type-specific map serializer or a generic one.
-			   mapInStruct is currently set to false.
-			*/
+			keyDeclType := false
+			valueDeclType := false
 			if hasKeySerializer {
 				keySerializer, err = r.getSerializerByType(type_.Key(), false)
 				if err != nil {
 					return nil, err
 				}
+				keyTypeID := r.getTypeIdByType(type_.Key())
+				if keyTypeID == 0 {
+					keyTypeID = typeIdFromKind(type_.Key())
+				}
+				keyDeclType = !needsElemTypeInfo(keyTypeID)
 			}
 			if hasValueSerializer {
 				valueSerializer, err = r.getSerializerByType(type_.Elem(), false)
 				if err != nil {
 					return nil, err
 				}
+				valTypeID := r.getTypeIdByType(type_.Elem())
+				if valTypeID == 0 {
+					valTypeID = typeIdFromKind(type_.Elem())
+				}
+				valueDeclType = !needsElemTypeInfo(valTypeID)
 			}
 			return &mapSerializer{
 				type_:              type_,
@@ -1941,6 +2591,8 @@ func (r *TypeResolver) createSerializer(type_ reflect.Type, mapInStruct bool) (s
 				declaredValueBytes: int(type_.Elem().Size()),
 				keySerializer:      keySerializer,
 				valueSerializer:    valueSerializer,
+				keyDeclType:        keyDeclType,
+				valueDeclType:      valueDeclType,
 				keyReferencable:    keyReferencable,
 				valueReferencable:  valueReferencable,
 				hasGenerics:        mapInStruct,
@@ -1964,16 +2616,30 @@ func (r *TypeResolver) createSerializer(type_ reflect.Type, mapInStruct bool) (s
 		}, nil
 	case reflect.Struct:
 		serializer := r.typeToSerializers[type_]
-		if serializer == nil {
-			return nil, fmt.Errorf("struct type %s must be registered explicitly", type_.String())
+		if serializer != nil {
+			return serializer, nil
 		}
-		return serializer, nil
+		if isUnionType(type_) {
+			info, unionErr := r.getOrCreateLocalUnionTypeInfo(type_)
+			if unionErr != nil {
+				return nil, unionErr
+			}
+			return info.Serializer, nil
+		}
+		info, structErr := r.getOrCreateLocalStructTypeInfo(type_)
+		if structErr != nil {
+			return nil, structErr
+		}
+		return info.Serializer, nil
+	}
+	if ser, _, ok := primitiveSerializerForType(type_); ok {
+		return ser, nil
 	}
 	return nil, fmt.Errorf("type %s not supported", type_.String())
 }
 
 // getSliceSerializer returns the appropriate serializer for a slice type.
-// For primitive element types, it returns the dedicated primitive slice serializer
+// For built-in primitive element types, it returns the dedicated primitive slice serializer
 // that uses ARRAY protocol.
 // For non-primitive element types, it returns sliceSerializer (LIST protocol).
 func (r *TypeResolver) getSliceSerializer(sliceType reflect.Type) (Serializer, error) {
@@ -1981,40 +2647,42 @@ func (r *TypeResolver) getSliceSerializer(sliceType reflect.Type) (Serializer, e
 		return nil, fmt.Errorf("expected slice type but got %s", sliceType.Kind())
 	}
 	elemType := sliceType.Elem()
-	// For primitive element types, use dedicated primitive slice serializers (ARRAY protocol)
-	switch elemType.Kind() {
-	case reflect.Bool:
-		return boolSliceSerializer{}, nil
-	case reflect.Int8:
-		return int8SliceSerializer{}, nil
-	case reflect.Int16:
-		return int16SliceSerializer{}, nil
-	case reflect.Int32:
-		return int32SliceSerializer{}, nil
-	case reflect.Int64:
-		return int64SliceSerializer{}, nil
-	case reflect.Uint8:
-		return byteSliceSerializer{}, nil
-	case reflect.Uint16:
-		if elemType == float16Type {
-			return float16SliceSerializer{}, nil
+	// For built-in primitive element types, use dedicated primitive slice serializers (ARRAY protocol)
+	if isBuiltinPrimitiveElem(elemType) {
+		switch elemType.Kind() {
+		case reflect.Bool:
+			return boolSliceSerializer{}, nil
+		case reflect.Int8:
+			return int8SliceSerializer{}, nil
+		case reflect.Int16:
+			return int16SliceSerializer{}, nil
+		case reflect.Int32:
+			return int32SliceSerializer{}, nil
+		case reflect.Int64:
+			return int64SliceSerializer{}, nil
+		case reflect.Uint8:
+			return byteSliceSerializer{}, nil
+		case reflect.Uint16:
+			if elemType == float16Type {
+				return float16SliceSerializer{}, nil
+			}
+			if elemType == bfloat16Type {
+				return bfloat16SliceSerializer{}, nil
+			}
+			return uint16SliceSerializer{}, nil
+		case reflect.Uint32:
+			return uint32SliceSerializer{}, nil
+		case reflect.Uint64:
+			return uint64SliceSerializer{}, nil
+		case reflect.Float32:
+			return float32SliceSerializer{}, nil
+		case reflect.Float64:
+			return float64SliceSerializer{}, nil
+		case reflect.Int:
+			return intSliceSerializer{}, nil
+		case reflect.Uint:
+			return uintSliceSerializer{}, nil
 		}
-		if elemType == bfloat16Type {
-			return bfloat16SliceSerializer{}, nil
-		}
-		return uint16SliceSerializer{}, nil
-	case reflect.Uint32:
-		return uint32SliceSerializer{}, nil
-	case reflect.Uint64:
-		return uint64SliceSerializer{}, nil
-	case reflect.Float32:
-		return float32SliceSerializer{}, nil
-	case reflect.Float64:
-		return float64SliceSerializer{}, nil
-	case reflect.Int:
-		return intSliceSerializer{}, nil
-	case reflect.Uint:
-		return uintSliceSerializer{}, nil
 	}
 	if isDynamicType(elemType) {
 		return mustNewSliceDynSerializer(elemType), nil
@@ -2028,54 +2696,56 @@ func (r *TypeResolver) getSliceSerializer(sliceType reflect.Type) (Serializer, e
 }
 
 // getArraySerializer returns the appropriate serializer for an array type.
-// For primitive element types, it returns the dedicated primitive array serializer (ARRAY protocol).
+// For built-in primitive element types, it returns the dedicated primitive array serializer (ARRAY protocol).
 // For non-primitive element types, it returns sliceSerializer (LIST protocol).
 func (r *TypeResolver) getArraySerializer(arrayType reflect.Type) (Serializer, error) {
 	if arrayType.Kind() != reflect.Array {
 		return nil, fmt.Errorf("expected array type but got %s", arrayType.Kind())
 	}
 	elemType := arrayType.Elem()
-	// For primitive element types, use dedicated primitive array serializers (ARRAY protocol)
-	switch elemType.Kind() {
-	case reflect.Bool:
-		return boolArraySerializer{arrayType: arrayType}, nil
-	case reflect.Int8:
-		return int8ArraySerializer{arrayType: arrayType}, nil
-	case reflect.Int16:
-		return int16ArraySerializer{arrayType: arrayType}, nil
-	case reflect.Int32:
-		return int32ArraySerializer{arrayType: arrayType}, nil
-	case reflect.Int64:
-		return int64ArraySerializer{arrayType: arrayType}, nil
-	case reflect.Uint8:
-		return uint8ArraySerializer{arrayType: arrayType}, nil
-	case reflect.Uint16:
-		if elemType == float16Type {
-			return float16ArraySerializer{arrayType: arrayType}, nil
-		}
-		if elemType == bfloat16Type {
-			return bfloat16ArraySerializer{arrayType: arrayType}, nil
-		}
-		return uint16ArraySerializer{arrayType: arrayType}, nil
-	case reflect.Uint32:
-		return uint32ArraySerializer{arrayType: arrayType}, nil
-	case reflect.Uint64:
-		return uint64ArraySerializer{arrayType: arrayType}, nil
-	case reflect.Float32:
-		return float32ArraySerializer{arrayType: arrayType}, nil
-	case reflect.Float64:
-		return float64ArraySerializer{arrayType: arrayType}, nil
-	case reflect.Int:
-		// Platform-dependent int type
-		if reflect.TypeOf(int(0)).Size() == 8 {
+	// For built-in primitive element types, use dedicated primitive array serializers (ARRAY protocol)
+	if isBuiltinPrimitiveElem(elemType) {
+		switch elemType.Kind() {
+		case reflect.Bool:
+			return boolArraySerializer{arrayType: arrayType}, nil
+		case reflect.Int8:
+			return int8ArraySerializer{arrayType: arrayType}, nil
+		case reflect.Int16:
+			return int16ArraySerializer{arrayType: arrayType}, nil
+		case reflect.Int32:
+			return int32ArraySerializer{arrayType: arrayType}, nil
+		case reflect.Int64:
 			return int64ArraySerializer{arrayType: arrayType}, nil
-		}
-		return int32ArraySerializer{arrayType: arrayType}, nil
-	case reflect.Uint:
-		if reflect.TypeOf(uint(0)).Size() == 8 {
+		case reflect.Uint8:
+			return uint8ArraySerializer{arrayType: arrayType}, nil
+		case reflect.Uint16:
+			if elemType == float16Type {
+				return float16ArraySerializer{arrayType: arrayType}, nil
+			}
+			if elemType == bfloat16Type {
+				return bfloat16ArraySerializer{arrayType: arrayType}, nil
+			}
+			return uint16ArraySerializer{arrayType: arrayType}, nil
+		case reflect.Uint32:
+			return uint32ArraySerializer{arrayType: arrayType}, nil
+		case reflect.Uint64:
 			return uint64ArraySerializer{arrayType: arrayType}, nil
+		case reflect.Float32:
+			return float32ArraySerializer{arrayType: arrayType}, nil
+		case reflect.Float64:
+			return float64ArraySerializer{arrayType: arrayType}, nil
+		case reflect.Int:
+			// Platform-dependent int type
+			if reflect.TypeOf(int(0)).Size() == 8 {
+				return int64ArraySerializer{arrayType: arrayType}, nil
+			}
+			return int32ArraySerializer{arrayType: arrayType}, nil
+		case reflect.Uint:
+			if reflect.TypeOf(uint(0)).Size() == 8 {
+				return uint64ArraySerializer{arrayType: arrayType}, nil
+			}
+			return uint32ArraySerializer{arrayType: arrayType}, nil
 		}
-		return uint32ArraySerializer{arrayType: arrayType}, nil
 	}
 	if elemType.Kind() == reflect.Interface || (elemType.Kind() == reflect.Ptr && elemType.Elem().Kind() == reflect.Interface) {
 		return newArrayDynSerializer(elemType)
@@ -2093,61 +2763,182 @@ func isDynamicType(type_ reflect.Type) bool {
 		type_.Elem().Kind() == reflect.Interface))
 }
 
-func (r *TypeResolver) resolveTypeInfoByMetaBytes(nsBytes, typeBytes *MetaStringBytes,
-	compositeKey nsTypeKey, typeID uint32, err *Error) *TypeInfo {
+func (r *TypeResolver) lookupTypeInfoByMetaBytes(
+	nsBytes, typeBytes *MetaStringBytes,
+	compositeKey nsTypeKey,
+	err *Error,
+) (*TypeInfo, string, string, bool) {
 	if typeInfo, exists := r.nsTypeToTypeInfo[compositeKey]; exists {
-		return typeInfo
+		if sameMetaStringBytes(nsBytes, typeInfo.PkgPathBytes) &&
+			sameMetaStringBytes(typeBytes, typeInfo.NameBytes) {
+			return typeInfo, "", "", true
+		}
 	}
 
 	ns, decErr := r.namespaceDecoder.Decode(nsBytes.Data, nsBytes.Encoding)
 	if decErr != nil {
 		err.SetError(fmt.Errorf("namespace decode failed: %w", decErr))
-		return nil
+		return nil, "", "", false
 	}
 
 	typeName, decErr := r.typeNameDecoder.Decode(typeBytes.Data, typeBytes.Encoding)
 	if decErr != nil {
 		err.SetError(fmt.Errorf("typename decode failed: %w", decErr))
-		return nil
+		return nil, "", "", false
 	}
 
 	nameKey := [2]string{ns, typeName}
 	if typeInfo, exists := r.namedTypeToTypeInfo[nameKey]; exists {
 		r.nsTypeToTypeInfo[compositeKey] = typeInfo
-		return typeInfo
+		return typeInfo, ns, typeName, true
 	}
 
-	fullName := typeName
-	if ns != "" {
-		fullName = ns + "." + typeName
+	return nil, ns, typeName, false
+}
+
+func (r *TypeResolver) resolveAsymmetricTarget(
+	wireTypeID TypeId,
+	expectedType reflect.Type,
+	err *Error,
+) *TypeInfo {
+	if expectedType == nil {
+		err.SetError(DeserializationErrorf("cannot deserialize wire type %d without declared target type", wireTypeID))
+		return nil
 	}
-	err.SetError(fmt.Errorf("unregistered type: %s (typeID: %d)", fullName, typeID))
-	return nil
+	baseExpected := expectedType
+	for baseExpected.Kind() == reflect.Ptr {
+		baseExpected = baseExpected.Elem()
+	}
+	switch {
+	case isStructTypeId(wireTypeID):
+		info, structErr := r.getOrCreateLocalStructTypeInfo(baseExpected)
+		if structErr != nil {
+			err.SetError(DeserializationErrorf("wire type %d cannot be materialized as %v: %v", wireTypeID, expectedType, structErr))
+			return nil
+		}
+		return info
+	case isEnumTypeId(wireTypeID):
+		if !isNumericKind(baseExpected.Kind()) {
+			err.SetError(DeserializationErrorf("wire enum type %d cannot be materialized as %v", wireTypeID, expectedType))
+			return nil
+		}
+		if localInfo := r.getTypeInfoByType(baseExpected); localInfo != nil &&
+			localInfo.Serializer != nil && isEnumTypeId(TypeId(localInfo.TypeID)) {
+			return localInfo
+		}
+		return &TypeInfo{
+			Type:         baseExpected,
+			TypeID:       uint32(ENUM),
+			UserTypeID:   invalidUserTypeID,
+			IdentityKind: IdentityUnbound,
+			Serializer:   &enumSerializer{type_: baseExpected, typeID: uint32(ENUM)},
+			ValueBytes:   int(baseExpected.Size()),
+		}
+	case isExtTypeId(wireTypeID):
+		if localInfo := r.getTypeInfoByType(baseExpected); localInfo != nil &&
+			localInfo.Serializer != nil && isExtTypeId(TypeId(localInfo.TypeID)) {
+			return localInfo
+		}
+		err.SetError(DeserializationErrorf("wire ext type %d cannot be materialized as %v", wireTypeID, expectedType))
+		return nil
+	case isUnionTypeId(wireTypeID):
+		if localInfo := r.getTypeInfoByType(baseExpected); localInfo != nil &&
+			localInfo.Serializer != nil && isUnionTypeId(TypeId(localInfo.TypeID)) {
+			return localInfo
+		}
+		if localInfo, unionErr := r.getOrCreateLocalUnionTypeInfo(baseExpected); unionErr == nil && localInfo != nil {
+			return localInfo
+		}
+		err.SetError(DeserializationErrorf("wire union type %d cannot be materialized as %v", wireTypeID, expectedType))
+		return nil
+	default:
+		err.SetError(DeserializationErrorf("wire type %d cannot be materialized as %v", wireTypeID, expectedType))
+		return nil
+	}
 }
 
 // ReadTypeInfo reads type info from buffer and returns it.
 func (r *TypeResolver) ReadTypeInfo(buffer *ByteBuffer, err *Error) *TypeInfo {
+	return r.readTypeInfoWithExpectedType(buffer, nil, err)
+}
+
+func (r *TypeResolver) readTypeInfoWithExpectedType(
+	buffer *ByteBuffer, expectedType reflect.Type, err *Error,
+) *TypeInfo {
 	typeID := uint32(buffer.ReadUint8(err))
+	if err.HasError() {
+		return nil
+	}
+	return r.readTypeInfoWithTypeID(buffer, typeID, expectedType, err)
+}
+
+// readTypeInfoWithTypeID reads type info when the typeID has already been read from buffer.
+// This is used by collection serializers that read typeID separately before deciding how to proceed.
+func (r *TypeResolver) readTypeInfoWithTypeID(
+	buffer *ByteBuffer, typeID uint32, expectedType reflect.Type, err *Error,
+) *TypeInfo {
+	return r.readTypeInfoWithTypeIDMode(buffer, typeID, expectedType, false, err)
+}
+
+func (r *TypeResolver) readTypeInfoWithTypeIDForSkip(
+	buffer *ByteBuffer, typeID uint32, err *Error,
+) *TypeInfo {
+	return r.readTypeInfoWithTypeIDMode(buffer, typeID, nil, true, err)
+}
+
+func (r *TypeResolver) readTypeInfoWithTypeIDMode(
+	buffer *ByteBuffer, typeID uint32, expectedType reflect.Type, forSkip bool, err *Error,
+) *TypeInfo {
 	internalTypeID := TypeId(typeID)
 
 	switch internalTypeID {
-	case ENUM, STRUCT, EXT, TYPED_UNION:
+	case TYPED_ENUM, TYPED_STRUCT, TYPED_EXT, TYPED_UNION:
 		userTypeID := buffer.ReadVarUint32(err)
 		if err.HasError() {
 			return nil
 		}
 		if typeInfo, exists := r.userTypeIdToTypeInfo[userTypeID]; exists {
+			if expectedType != nil {
+				serializerForConcreteType(expectedType, typeInfo, err)
+				if err.HasError() {
+					return nil
+				}
+			}
 			return typeInfo
 		}
-	case COMPATIBLE_STRUCT, NAMED_COMPATIBLE_STRUCT:
-		return r.readSharedTypeMeta(buffer, nil, err)
+		if forSkip {
+			return &TypeInfo{
+				TypeID:       typeID,
+				UserTypeID:   userTypeID,
+				IdentityKind: IdentityByID,
+			}
+		}
+		if expectedType != nil {
+			return r.resolveAsymmetricTarget(internalTypeID, expectedType, err)
+		}
+		err.SetError(DeserializationErrorf("unregistered user type id %d (typeID: %d)", userTypeID, typeID))
+		return nil
+	case ENUM, STRUCT, EXT, UNION:
+		// UNBOUND non-evolving user types emit 1-byte TypeId only (no identity bytes on wire).
+		if forSkip {
+			return &TypeInfo{
+				TypeID:       typeID,
+				UserTypeID:   invalidUserTypeID,
+				IdentityKind: IdentityUnbound,
+			}
+		}
+		if expectedType != nil {
+			return r.resolveAsymmetricTarget(internalTypeID, expectedType, err)
+		}
+		err.SetError(DeserializationErrorf("cannot deserialize UNBOUND type %d without declared target type", typeID))
+		return nil
+	case COMPATIBLE_STRUCT:
+		return r.readSharedTypeMeta(buffer, COMPATIBLE_STRUCT, expectedType, forSkip, err)
 	case NAMED_ENUM, NAMED_STRUCT, NAMED_EXT, NAMED_UNION:
 		if r.metaShareEnabled() {
-			return r.readSharedTypeMeta(buffer, nil, err)
+			return r.readSharedTypeMeta(buffer, internalTypeID, expectedType, forSkip, err)
 		}
-		// ReadData namespace and type name metadata bytes
 		nsBytes := r.metaStringResolver.ReadMetaStringBytes(buffer, err)
-		// Stop here because a following buffer read may replace the first metadata error.
 		if err.HasError() {
 			return nil
 		}
@@ -2155,16 +2946,43 @@ func (r *TypeResolver) ReadTypeInfo(buffer *ByteBuffer, err *Error) *TypeInfo {
 		if err.HasError() {
 			return nil
 		}
-
 		compositeKey := nsTypeKey{nsBytes.Hashcode, typeBytes.Hashcode}
-		// For pointer and value types, use the negative ID system
-		// to obtain the correct TypeInfo for subsequent deserialization
-		return r.resolveTypeInfoByMetaBytes(nsBytes, typeBytes, compositeKey, typeID, err)
+		typeInfo, ns, typeName, found := r.lookupTypeInfoByMetaBytes(nsBytes, typeBytes, compositeKey, err)
+		if err.HasError() {
+			return nil
+		}
+		if found {
+			if expectedType != nil {
+				serializerForConcreteType(expectedType, typeInfo, err)
+				if err.HasError() {
+					return nil
+				}
+			}
+			return typeInfo
+		}
+		if forSkip {
+			return &TypeInfo{
+				TypeID:       typeID,
+				UserTypeID:   invalidUserTypeID,
+				IdentityKind: IdentityByName,
+				PkgPathBytes: nsBytes,
+				NameBytes:    typeBytes,
+			}
+		}
+		if expectedType != nil {
+			return r.resolveAsymmetricTarget(internalTypeID, expectedType, err)
+		}
+		fullName := typeName
+		if ns != "" {
+			fullName = ns + "." + typeName
+		}
+		err.SetError(fmt.Errorf("unregistered type: %s (typeID: %d)", fullName, typeID))
+		return nil
 	default:
 		break
 	}
 
-	// Handle simple type IDs (non-namespaced types)
+	// Handle simple type IDs (non-namespaced built-in types)
 	if typeInfo, exists := r.typeIDToTypeInfo[typeID]; exists {
 		return typeInfo
 	}
@@ -2182,63 +3000,6 @@ func (r *TypeResolver) ReadTypeInfo(buffer *ByteBuffer, err *Error) *TypeInfo {
 	return nil
 }
 
-// readTypeInfoWithTypeID reads type info when the typeID has already been read from buffer.
-// This is used by collection serializers that read typeID separately before deciding how to proceed.
-func (r *TypeResolver) readTypeInfoWithTypeID(
-	buffer *ByteBuffer, typeID uint32, expectedType reflect.Type, err *Error,
-) *TypeInfo {
-	internalTypeID := TypeId(typeID)
-
-	switch internalTypeID {
-	case ENUM, STRUCT, EXT, TYPED_UNION:
-		userTypeID := buffer.ReadVarUint32(err)
-		if err.HasError() {
-			return nil
-		}
-		if typeInfo, exists := r.userTypeIdToTypeInfo[userTypeID]; exists {
-			return typeInfo
-		}
-	case COMPATIBLE_STRUCT, NAMED_COMPATIBLE_STRUCT:
-		return r.readSharedTypeMeta(buffer, expectedType, err)
-	case NAMED_ENUM, NAMED_STRUCT, NAMED_EXT, NAMED_UNION:
-		if r.metaShareEnabled() {
-			return r.readSharedTypeMeta(buffer, expectedType, err)
-		}
-		// ReadData namespace and type name metadata bytes
-		nsBytes := r.metaStringResolver.ReadMetaStringBytes(buffer, err)
-		// Stop here because a following buffer read may replace the first metadata error.
-		if err.HasError() {
-			return nil
-		}
-		typeBytes := r.metaStringResolver.ReadMetaStringBytes(buffer, err)
-		if err.HasError() {
-			return nil
-		}
-
-		compositeKey := nsTypeKey{nsBytes.Hashcode, typeBytes.Hashcode}
-		return r.resolveTypeInfoByMetaBytes(nsBytes, typeBytes, compositeKey, typeID, err)
-	default:
-		break
-	}
-
-	// Handle simple type IDs (non-namespaced types)
-	if typeInfo, exists := r.typeIDToTypeInfo[typeID]; exists {
-		return typeInfo
-	}
-
-	// Handle UNKNOWN type (0) - used for polymorphic types
-	if typeID == 0 {
-		return &TypeInfo{
-			Type:       interfaceType,
-			TypeID:     typeID,
-			DispatchId: UnknownDispatchId,
-		}
-	}
-
-	err.SetError(fmt.Errorf("typeInfo of typeID %d not found", typeID))
-	return nil
-}
-
 // consumeTypeInfoForCodec advances TypeInfo framing when the caller already
 // owns an explicitly selected body codec. Non-shared names need no registry
 // lookup; shared metadata still goes through its cache owner so later indexes
@@ -2249,13 +3010,13 @@ func (r *TypeResolver) consumeTypeInfoForCodec(buffer *ByteBuffer, err *Error) {
 		return
 	}
 	switch typeID {
-	case ENUM, STRUCT, EXT, TYPED_UNION:
+	case TYPED_ENUM, TYPED_STRUCT, TYPED_EXT, TYPED_UNION:
 		buffer.ReadVarUint32(err)
-	case COMPATIBLE_STRUCT, NAMED_COMPATIBLE_STRUCT:
-		r.readSharedTypeMeta(buffer, nil, err)
+	case COMPATIBLE_STRUCT:
+		r.readSharedTypeMeta(buffer, COMPATIBLE_STRUCT, nil, true, err)
 	case NAMED_ENUM, NAMED_STRUCT, NAMED_EXT, NAMED_UNION:
 		if r.metaShareEnabled() {
-			r.readSharedTypeMeta(buffer, nil, err)
+			r.readSharedTypeMeta(buffer, typeID, nil, true, err)
 			return
 		}
 		r.metaStringResolver.ReadMetaStringBytes(buffer, err)
@@ -2266,55 +3027,75 @@ func (r *TypeResolver) consumeTypeInfoForCodec(buffer *ByteBuffer, err *Error) {
 	}
 }
 
-// readTypeInfoForType reads type info when the expected type is already known.
-// This is an optimization that avoids expensive type resolution via namespace/typename map lookups.
-// Instead of resolving the type from the buffer, it uses the passed reflect.Type directly.
-//
-// For STRUCT/NAMED_STRUCT: Gets serializer directly by the passed type (skips type resolution)
-// For COMPATIBLE_STRUCT/NAMED_COMPATIBLE_STRUCT: Reads type def and creates serializer with passed type
+// readTypeInfoForType reads type info when the expected struct type is already known.
+// It enforces registered concrete-type identity when present while allowing 4x2 asymmetric
+// registered/unregistered reads via the declared target type.
 func (r *TypeResolver) readTypeInfoForType(buffer *ByteBuffer, expectedType reflect.Type, err *Error) Serializer {
 	typeID := uint32(buffer.ReadUint8(err))
+	if err.HasError() {
+		return nil
+	}
 	internalTypeID := TypeId(typeID)
 	switch internalTypeID {
-	case ENUM, STRUCT, EXT, TYPED_UNION:
-		buffer.ReadVarUint32(err)
-		if internalTypeID == STRUCT {
-			return r.typeToSerializers[expectedType]
+	case STRUCT:
+		// UNBOUND non-evolving struct: 1-byte TypeId only.
+		info, structErr := r.getOrCreateLocalStructTypeInfo(expectedType)
+		if structErr != nil {
+			err.SetError(structErr)
+			return nil
 		}
-		return nil
-	case NAMED_ENUM, NAMED_STRUCT, NAMED_EXT, NAMED_UNION:
+		return info.Serializer
+	case TYPED_STRUCT:
+		userTypeID := buffer.ReadVarUint32(err)
+		if err.HasError() {
+			return nil
+		}
+		if regInfo, exists := r.userTypeIdToTypeInfo[userTypeID]; exists {
+			return serializerForConcreteType(expectedType, regInfo, err)
+		}
+		info, structErr := r.getOrCreateLocalStructTypeInfo(expectedType)
+		if structErr != nil {
+			err.SetError(structErr)
+			return nil
+		}
+		return info.Serializer
+	case NAMED_STRUCT:
 		if r.metaShareEnabled() {
-			typeInfo := r.readSharedTypeMeta(buffer, expectedType, err)
+			typeInfo := r.readSharedTypeMeta(buffer, NAMED_STRUCT, expectedType, false, err)
 			if err.HasError() {
 				return nil
 			}
-			if internalTypeID == NAMED_STRUCT {
-				return typeInfo.Serializer
-			}
-			return nil
+			return typeInfo.Serializer
 		}
-		r.metaStringResolver.ReadMetaStringBytes(buffer, err)
-		// Stop here because a following buffer read may replace the first metadata error.
+		nsBytes := r.metaStringResolver.ReadMetaStringBytes(buffer, err)
 		if err.HasError() {
 			return nil
 		}
-		r.metaStringResolver.ReadMetaStringBytes(buffer, err)
+		typeBytes := r.metaStringResolver.ReadMetaStringBytes(buffer, err)
 		if err.HasError() {
 			return nil
 		}
-		if internalTypeID == NAMED_STRUCT {
-			return r.typeToSerializers[expectedType]
+		compositeKey := nsTypeKey{nsBytes.Hashcode, typeBytes.Hashcode}
+		regInfo, _, _, found := r.lookupTypeInfoByMetaBytes(nsBytes, typeBytes, compositeKey, err)
+		if err.HasError() {
+			return nil
 		}
-		return nil
-	case COMPATIBLE_STRUCT, NAMED_COMPATIBLE_STRUCT:
-		// Compatible mode: read type def from shared meta
-		typeInfo := r.readSharedTypeMeta(buffer, expectedType, err)
+		if found {
+			return serializerForConcreteType(expectedType, regInfo, err)
+		}
+		info, structErr := r.getOrCreateLocalStructTypeInfo(expectedType)
+		if structErr != nil {
+			err.SetError(structErr)
+			return nil
+		}
+		return info.Serializer
+	case COMPATIBLE_STRUCT:
+		typeInfo := r.readSharedTypeMeta(buffer, COMPATIBLE_STRUCT, expectedType, false, err)
 		if err.HasError() {
 			return nil
 		}
 		return typeInfo.Serializer
 	default:
-		// For other types, return nil - caller should handle
 		return nil
 	}
 }

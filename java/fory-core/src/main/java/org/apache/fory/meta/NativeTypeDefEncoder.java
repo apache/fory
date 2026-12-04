@@ -60,16 +60,18 @@ public class NativeTypeDefEncoder {
       descriptor -> descriptor;
 
   private static boolean needsUserTypeId(int typeId) {
-    switch (typeId) {
-      case Types.ENUM:
-      case Types.STRUCT:
-      case Types.COMPATIBLE_STRUCT:
-      case Types.EXT:
-      case Types.TYPED_UNION:
-        return true;
-      default:
-        return false;
+    return Types.isUserTypeRegisteredById(typeId);
+  }
+
+  private static byte layerIdentityKind(
+      ClassResolver classResolver, Class<?> cls, boolean rootIsUnbound) {
+    if (classResolver.isRegisteredById(cls)) {
+      return Types.IDENTITY_BY_ID;
     }
+    if (!rootIsUnbound || !classResolver.isUnboundMode(cls)) {
+      return Types.IDENTITY_BY_NAME;
+    }
+    return Types.IDENTITY_UNBOUND;
   }
 
   static List<Descriptor> buildDescriptors(
@@ -136,21 +138,43 @@ public class NativeTypeDefEncoder {
   /** Build class definition from descriptors of class. */
   static TypeDef buildTypeDefFromDescriptors(
       ClassResolver classResolver, Class<?> type, List<Descriptor> descriptors) {
+    return buildTypeDefFromDescriptors(classResolver, type, descriptors, true);
+  }
+
+  static TypeDef buildTypeDefFromDescriptors(
+      ClassResolver classResolver,
+      Class<?> type,
+      List<Descriptor> descriptors,
+      boolean allowUnbound) {
     return buildTypeDefWithFieldInfos(
-        classResolver, type, buildFieldsInfoFromDescriptors(classResolver, descriptors));
+        classResolver,
+        type,
+        buildFieldsInfoFromDescriptors(classResolver, descriptors),
+        allowUnbound);
   }
 
   public static TypeDef buildTypeDefWithFieldInfos(
       ClassResolver classResolver, Class<?> type, List<FieldInfo> fieldInfos) {
+    return buildTypeDefWithFieldInfos(classResolver, type, fieldInfos, true);
+  }
+
+  public static TypeDef buildTypeDefWithFieldInfos(
+      ClassResolver classResolver,
+      Class<?> type,
+      List<FieldInfo> fieldInfos,
+      boolean allowUnbound) {
     boolean hasFieldMetadata = !fieldInfos.isEmpty();
     Map<String, List<FieldInfo>> classLayers = getClassFields(type, fieldInfos);
     fieldInfos = new ArrayList<>(fieldInfos.size());
     classLayers.values().forEach(fieldInfos::addAll);
-    MemoryBuffer encodeTypeDef = encodeTypeDef(classResolver, type, classLayers, hasFieldMetadata);
+    MemoryBuffer encodeTypeDef =
+        encodeTypeDef(classResolver, type, classLayers, hasFieldMetadata, allowUnbound);
     byte[] typeDefBytes = encodeTypeDef.getBytes(0, encodeTypeDef.writerIndex());
     int typeId = classResolver.getTypeDefRootTypeId(type, hasFieldMetadata);
     int userTypeId = classResolver.getUserTypeIdForTypeDef(type);
-    ClassSpec classSpec = new ClassSpec(type, typeId, userTypeId);
+    boolean rootIsUnbound = allowUnbound && classResolver.isUnboundMode(type);
+    byte identityKind = layerIdentityKind(classResolver, type, rootIsUnbound);
+    ClassSpec classSpec = new ClassSpec(type, typeId, userTypeId, identityKind);
     return new TypeDef(classSpec, fieldInfos, encodeTypeDef.getInt64(0), typeDefBytes);
   }
 
@@ -158,14 +182,15 @@ public class NativeTypeDefEncoder {
   // https://fory.apache.org/docs/specification/fory_java_serialization_spec
   public static MemoryBuffer encodeTypeDef(
       ClassResolver classResolver, Class<?> type, Map<String, List<FieldInfo>> classLayers) {
-    return encodeTypeDef(classResolver, type, classLayers, hasFieldMetadata(classLayers));
+    return encodeTypeDef(classResolver, type, classLayers, hasFieldMetadata(classLayers), true);
   }
 
   private static MemoryBuffer encodeTypeDef(
       ClassResolver classResolver,
       Class<?> type,
       Map<String, List<FieldInfo>> classLayers,
-      boolean hasFieldMetadata) {
+      boolean hasFieldMetadata,
+      boolean allowUnbound) {
     MemoryBuffer typeDefBuf = MemoryBuffer.newHeapBuffer(128);
     int numClasses = classLayers.size() - 1; // num class must be greater than 0
     int rootTypeId = classResolver.getTypeDefRootTypeId(type, hasFieldMetadata);
@@ -176,24 +201,23 @@ public class NativeTypeDefEncoder {
     } else {
       typeDefBuf.writeByte(firstBodyByte | numClasses);
     }
+    boolean rootIsUnbound = allowUnbound && classResolver.isUnboundMode(type);
     for (Map.Entry<String, List<FieldInfo>> entry : classLayers.entrySet()) {
       String className = entry.getKey();
       Class<?> currentType = getType(type, className);
       List<FieldInfo> fields = entry.getValue();
-      // | num fields + register flag | header + package name | header + class name
-      // | header + type id + field name | next field info | ... |
-      int currentClassHeader = (fields.size() << 1);
-      if (classResolver.isRegisteredById(currentType)) {
-        currentClassHeader |= 1;
-        typeDefBuf.writeVarUInt32Small7(currentClassHeader);
+      // Fory 2.0 layer header: (num_fields << 2) | identity_kind (00=UNBOUND, 01=BY_ID, 10=BY_NAME)
+      byte identityKind = layerIdentityKind(classResolver, currentType, rootIsUnbound);
+      int currentClassHeader = (fields.size() << 2) | (identityKind & 0b11);
+      typeDefBuf.writeVarUInt32Small7(currentClassHeader);
+      if (identityKind == Types.IDENTITY_BY_ID) {
         int typeId = classResolver.getTypeIdForTypeDef(currentType);
         typeDefBuf.writeUInt8(typeId);
         if (needsUserTypeId(typeId)) {
           int userTypeId = classResolver.getUserTypeIdForTypeDef(currentType);
           typeDefBuf.writeVarUInt32(userTypeId);
         }
-      } else {
-        typeDefBuf.writeVarUInt32Small7(currentClassHeader);
+      } else if (identityKind == Types.IDENTITY_BY_NAME) {
         String ns, typename;
         if (classResolver.isRegisteredByName(currentType)) {
           Tuple2<String, String> nameTuple = classResolver.getRegisteredNameTuple(currentType);
@@ -265,24 +289,30 @@ public class NativeTypeDefEncoder {
     switch (typeId) {
       case Types.STRUCT:
         return 0;
-      case Types.COMPATIBLE_STRUCT:
+      case Types.TYPED_STRUCT:
         return 1;
       case Types.NAMED_STRUCT:
         return 2;
-      case Types.NAMED_COMPATIBLE_STRUCT:
+      case Types.COMPATIBLE_STRUCT:
         return 3;
       case Types.ENUM:
         return 4;
-      case Types.NAMED_ENUM:
+      case Types.TYPED_ENUM:
         return 5;
-      case Types.EXT:
+      case Types.NAMED_ENUM:
         return 6;
-      case Types.NAMED_EXT:
+      case Types.EXT:
         return 7;
-      case Types.TYPED_UNION:
+      case Types.TYPED_EXT:
         return 8;
-      case Types.NAMED_UNION:
+      case Types.NAMED_EXT:
         return 9;
+      case Types.UNION:
+        return 10;
+      case Types.TYPED_UNION:
+        return 11;
+      case Types.NAMED_UNION:
+        return 12;
       default:
         throw new IllegalArgumentException("Unsupported TypeDef kind " + typeId);
     }

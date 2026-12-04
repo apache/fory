@@ -1884,23 +1884,23 @@ private func packedArrayTypeID(typeText: String, hint: FieldTypeHint) -> UInt32?
         }
         switch name {
         case "bool":
-            return 43
-        case "int8":
-            return 44
-        case "int16":
             return 45
+        case "int8":
+            return 46
+        case "int16":
+            return 47
         case "uint8":
-            return 48
+            return 50
         case "uint16":
-            return 49
+            return 51
         case "float16":
-            return 53
-        case "bfloat16":
-            return 54
-        case "float32":
             return 55
-        case "float64":
+        case "bfloat16":
             return 56
+        case "float32":
+            return 57
+        case "float64":
+            return 58
         case "int32", "int64", "int", "uint32", "uint64", "uint":
             guard encoding == nil else {
                 return nil
@@ -1917,21 +1917,21 @@ private func packedArrayTypeID(typeText: String, hint: FieldTypeHint) -> UInt32?
 private func fixedIntegerArrayTypeID(typeText: String) -> UInt32? {
     switch trimKnownModulePrefix(trimType(typeText)) {
     case "Int8":
-        return 44
-    case "Int16":
-        return 45
-    case "Int32":
         return 46
-    case "Int64", "Int":
+    case "Int16":
         return 47
-    case "UInt8":
+    case "Int32":
         return 48
-    case "UInt16":
+    case "Int64", "Int":
         return 49
-    case "UInt32":
+    case "UInt8":
         return 50
-    case "UInt64", "UInt":
+    case "UInt16":
         return 51
+    case "UInt32":
+        return 52
+    case "UInt64", "UInt":
+        return 53
     default:
         return nil
     }
@@ -2527,7 +2527,7 @@ private func buildSchemaHashDecl(fields: [ParsedField]) throws -> String {
     return """
         private static func __foryNormalizeSchemaFingerprintTypeID(_ typeID: UInt32) -> UInt32 {
             switch typeID {
-            case 0, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35:
+            case 0, 25...37:
                 return 0
             default:
                 return typeID
@@ -3123,25 +3123,32 @@ enum MacroTypeId {
     // The macro target cannot import the runtime TypeId enum; keep these raw IDs aligned.
     static let unknown: UInt32 = 0
     static let enumType: UInt32 = 25
-    static let namedEnum: UInt32 = 26
-    static let structType: UInt32 = 27
-    static let compatibleStruct: UInt32 = 28
-    static let namedStruct: UInt32 = 29
-    static let namedCompatibleStruct: UInt32 = 30
-    static let ext: UInt32 = 31
-    static let namedExt: UInt32 = 32
+    static let typedEnum: UInt32 = 26
+    static let namedEnum: UInt32 = 27
+    static let structType: UInt32 = 28
+    static let typedStruct: UInt32 = 29
+    static let namedStruct: UInt32 = 30
+    static let compatibleStruct: UInt32 = 31
+    static let ext: UInt32 = 32
+    static let typedExt: UInt32 = 33
+    static let namedExt: UInt32 = 34
+    static let union: UInt32 = 35
+    static let typedUnion: UInt32 = 36
+    static let namedUnion: UInt32 = 37
 }
 
 func compatibleFieldNeedsTypeInfo(_ field: ParsedField) -> Bool {
     switch field.typeID {
     case MacroTypeId.unknown,
         MacroTypeId.structType,
-        MacroTypeId.compatibleStruct,
+        MacroTypeId.typedStruct,
         MacroTypeId.namedStruct,
-        MacroTypeId.namedCompatibleStruct,
+        MacroTypeId.compatibleStruct,
         MacroTypeId.enumType,
+        MacroTypeId.typedEnum,
         MacroTypeId.namedEnum,
         MacroTypeId.ext,
+        MacroTypeId.typedExt,
         MacroTypeId.namedExt:
         return true
     default:
@@ -3212,9 +3219,16 @@ private func compatibleTypeMetaFieldExpression(
                         throw ForyError.invalidData("field serializer does not conform to Serializer")
                     }
                     switch serializer.staticTypeId {
-                    case .structType:
+                    case .structType, .typedStruct, .namedStruct, .compatibleStruct:
+                        if let structural = serializer as? any StructSerializer.Type, !structural.foryEvolving {
+                            return .structType
+                        }
                         return .compatibleStruct
-                    case .typedUnion, .namedUnion:
+                    case .enumType, .typedEnum, .namedEnum:
+                        return .enumType
+                    case .ext, .typedExt, .namedExt:
+                        return .ext
+                    case .union, .typedUnion, .namedUnion:
                         return .union
                     default:
                         return serializer.staticTypeId
@@ -3432,11 +3446,7 @@ private func resolvedFieldTypeExpr(
 }
 
 private func compatibleFieldTypeIDExpression(_ typeText: String) -> String {
-    let staticTypeIDExpr = "\(typeText).staticTypeId"
-    // A typed union field already has schema from the owning struct field; only
-    // dynamic/top-level union values need typed or named union metadata.
-    return "UInt32((\(staticTypeIDExpr) == .structType ? TypeId.compatibleStruct : "
-        + "(\(staticTypeIDExpr) == .typedUnion || \(staticTypeIDExpr) == .namedUnion ? TypeId.union : \(staticTypeIDExpr))).rawValue)"
+    "TypeId.compatibleFieldTypeID(for: \(typeText).self).rawValue"
 }
 
 private func compatibleGenericNullableExpression(_ typeText: String) -> String {
@@ -3514,10 +3524,10 @@ private func classifyType(
     case "String":
         return .init(typeID: 21, isPrimitive: false, isBuiltIn: true, isCollection: false, isMap: false, isCompressedNumeric: false, primitiveSize: 0)
     case "Data":
-        return .init(typeID: 41, isPrimitive: false, isBuiltIn: true, isCollection: false, isMap: false, isCompressedNumeric: false, primitiveSize: 0)
+        return .init(typeID: 43, isPrimitive: false, isBuiltIn: true, isCollection: false, isMap: false, isCompressedNumeric: false, primitiveSize: 0)
     case "Date":
         return .init(
-            typeID: 38,
+            typeID: 40,
             isPrimitive: false,
             isBuiltIn: true,
             isCollection: false,
@@ -3526,11 +3536,11 @@ private func classifyType(
             primitiveSize: 0
         )
     case "LocalDate":
-        return .init(typeID: 39, isPrimitive: false, isBuiltIn: true, isCollection: false, isMap: false, isCompressedNumeric: false, primitiveSize: 0)
+        return .init(typeID: 41, isPrimitive: false, isBuiltIn: true, isCollection: false, isMap: false, isCompressedNumeric: false, primitiveSize: 0)
     case "Duration":
-        return .init(typeID: 37, isPrimitive: false, isBuiltIn: true, isCollection: false, isMap: false, isCompressedNumeric: false, primitiveSize: 0)
+        return .init(typeID: 39, isPrimitive: false, isBuiltIn: true, isCollection: false, isMap: false, isCompressedNumeric: false, primitiveSize: 0)
     case "Decimal":
-        return .init(typeID: 40, isPrimitive: false, isBuiltIn: true, isCollection: false, isMap: false, isCompressedNumeric: false, primitiveSize: 0)
+        return .init(typeID: 42, isPrimitive: false, isBuiltIn: true, isCollection: false, isMap: false, isCompressedNumeric: false, primitiveSize: 0)
     default:
         break
     }
@@ -3548,7 +3558,7 @@ private func classifyType(
         return .init(typeID: 24, isPrimitive: false, isBuiltIn: true, isCollection: false, isMap: true, isCompressedNumeric: false, primitiveSize: 0)
     }
 
-    return .init(typeID: 27, isPrimitive: false, isBuiltIn: false, isCollection: false, isMap: false, isCompressedNumeric: false, primitiveSize: 0)
+    return .init(typeID: 28, isPrimitive: false, isBuiltIn: false, isCollection: false, isMap: false, isCompressedNumeric: false, primitiveSize: 0)
 }
 
 private func buildReadProgressDecl(fields: [ParsedField], accessPrefix: String) -> String {

@@ -167,6 +167,9 @@ func (t *TypeSpec) typeDefProjectionWithMode(isRoot bool, preserveRootFlags bool
 		return nil
 	}
 	projected := *t
+	// Fory 2.0 TypeDef FieldType strips wire registration identity (TYPED_*/NAMED_*)
+	// while preserving COMPATIBLE_STRUCT vs STRUCT.
+	projected.TypeID = stripUserTypeIdentity(t.TypeID)
 	switch {
 	case isRoot && !preserveRootFlags:
 		projected.Nullable = false
@@ -735,17 +738,19 @@ func bindResolvedTypeSpec(resolver *TypeResolver, goType reflect.Type, spec *Typ
 	}
 	if typeID := resolver.getTypeIdByType(baseType); typeID != 0 {
 		switch typeID {
-		case NAMED_ENUM, ENUM:
+		case ENUM, TYPED_ENUM, NAMED_ENUM:
 			spec.TypeID = ENUM
-		case NAMED_UNION, TYPED_UNION, UNION:
+		case UNION, TYPED_UNION, NAMED_UNION:
 			spec.TypeID = UNION
 		default:
 			switch spec.TypeID {
-			case UNKNOWN, STRUCT, COMPATIBLE_STRUCT, NAMED_STRUCT, NAMED_COMPATIBLE_STRUCT,
-				EXT, NAMED_EXT, ENUM, NAMED_ENUM, UNION, NAMED_UNION, TYPED_UNION:
-				spec.TypeID = typeID
+			case UNKNOWN, STRUCT, TYPED_STRUCT, COMPATIBLE_STRUCT, NAMED_STRUCT,
+				EXT, TYPED_EXT, NAMED_EXT, ENUM, TYPED_ENUM, NAMED_ENUM, UNION, TYPED_UNION, NAMED_UNION:
+				spec.TypeID = stripUserTypeIdentity(typeID)
 			}
 		}
+	} else if spec.TypeID == STRUCT && isStructField(baseType) {
+		spec.TypeID = resolver.structFieldTypeID(baseType)
 	}
 	return spec
 }
@@ -913,6 +918,9 @@ func inferPackedElementTypeSpec(goType reflect.Type) (*TypeSpec, bool) {
 	}
 	if goType == durationType {
 		return NewSimpleTypeSpec(DURATION), true
+	}
+	if !isBuiltinPrimitiveElem(goType) {
+		return nil, false
 	}
 	switch goType.Kind() {
 	case reflect.Bool:
@@ -1166,6 +1174,9 @@ func arrayElementTypeIDFromHintName(goType reflect.Type, name string) (TypeId, e
 func inferScalarTypeID(goType reflect.Type) (TypeId, error) {
 	if goType == durationType {
 		return DURATION, nil
+	}
+	if isUnregisteredEnumType(goType) {
+		return ENUM, nil
 	}
 	switch goType.Kind() {
 	case reflect.Bool:
@@ -1719,6 +1730,11 @@ func typeIDFromHintName(goType reflect.Type, name string, encoding *string) (Typ
 		return DURATION, nil
 	case "decimal":
 		return DECIMAL, nil
+	case "enum":
+		if isNumericKind(baseType.Kind()) {
+			return ENUM, nil
+		}
+		return UNKNOWN, fmt.Errorf("enum type hint requires integer type, got %s", goType)
 	}
 	if encoding != nil {
 		return UNKNOWN, fmt.Errorf("encoding=%s is not valid for %s", *encoding, name)
@@ -1729,7 +1745,7 @@ func typeIDFromHintName(goType reflect.Type, name string, encoding *string) (Typ
 func isPrimitiveTypeName(name string) bool {
 	switch name {
 	case "bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
-		"float16", "bfloat16", "float32", "float64", "string", "bytes", "timestamp", "date", "duration", "decimal":
+		"float16", "bfloat16", "float32", "float64", "string", "bytes", "timestamp", "date", "duration", "decimal", "enum":
 		return true
 	default:
 		return false
@@ -1805,16 +1821,23 @@ func serializerForTypeSpec(resolver *TypeResolver, goType reflect.Type, spec *Ty
 		return &ptrToValueSerializer{valueSerializer: inner, valueBytes: int(goType.Elem().Size())}, nil
 	}
 	switch spec.TypeID {
+	case ENUM, TYPED_ENUM, NAMED_ENUM:
+		if info := resolver.getTypeInfoByType(goType); info != nil && info.Serializer != nil {
+			return info.Serializer, nil
+		}
+		if isNumericKind(goType.Kind()) {
+			return &enumSerializer{type_: goType, typeID: uint32(ENUM)}, nil
+		}
 	case LIST:
 		if goType.Kind() != reflect.Slice && goType.Kind() != reflect.Array {
 			return nil, fmt.Errorf("LIST type spec requires slice/array Go type, got %s", goType)
 		}
-		if spec.Element != nil && !spec.Element.TrackRef {
+		if spec.Element != nil && !spec.Element.TrackRef && isBuiltinPrimitiveElem(goType.Elem()) {
 			if serializer, ok := newPrimitiveListSerializer(goType, spec.Element.TypeID); ok {
 				return serializer, nil
 			}
 		}
-		if goType.Kind() == reflect.Slice && goType.Elem().Kind() == reflect.String {
+		if goType.Kind() == reflect.Slice && goType.Elem().Kind() == reflect.String && isBuiltinPrimitiveElem(goType.Elem()) {
 			return stringSliceSerializer{}, nil
 		}
 		if spec.Element == nil || spec.Element.TypeID == UNKNOWN {
@@ -1845,7 +1868,7 @@ func serializerForTypeSpec(resolver *TypeResolver, goType reflect.Type, spec *Ty
 			sliceSerializer.declaredElemSerializer = elemSerializer
 			sliceSerializer.elemDeclType = !needsElemTypeInfo(spec.Element.TypeID)
 			if !sliceSerializer.elemDeclType {
-				sliceSerializer.declaredElemTypeInfo = resolver.getTypeInfoByType(elemType)
+				sliceSerializer.declaredElemTypeInfo, _ = resolver.getOrCreateTypeInfoByType(elemType)
 			}
 			sliceSerializer.declaredElemReferencable = spec.Element.TrackRef
 			sliceSerializer.declaredElemBytes = int(elemType.Size())
@@ -1880,10 +1903,11 @@ func serializerForTypeSpec(resolver *TypeResolver, goType reflect.Type, spec *Ty
 			}
 			elemSerializer = serializer
 		}
+		declaredElemTypeInfo, _ := resolver.getOrCreateTypeInfoByType(elemType)
 		return setSerializer{
 			elemSerializer:       elemSerializer,
 			declaredElemType:     elemType,
-			declaredElemTypeInfo: resolver.getTypeInfoByType(elemType),
+			declaredElemTypeInfo: declaredElemTypeInfo,
 			elemDeclType:         spec.Element == nil || !needsElemTypeInfo(spec.Element.TypeID),
 			elemReferencable:     spec.Element != nil && spec.Element.TrackRef,
 			hasGenerics:          true,
@@ -1936,6 +1960,8 @@ func serializerForTypeSpec(resolver *TypeResolver, goType reflect.Type, spec *Ty
 			declaredValueBytes: int(valueType.Size()),
 			keySerializer:      keySerializer,
 			valueSerializer:    valueSerializer,
+			keyDeclType:        spec.Key != nil && spec.Key.TypeID != UNKNOWN && !needsElemTypeInfo(spec.Key.TypeID),
+			valueDeclType:      spec.Value != nil && spec.Value.TypeID != UNKNOWN && !needsElemTypeInfo(spec.Value.TypeID),
 			keyReferencable:    spec.Key != nil && spec.Key.TrackRef,
 			valueReferencable:  spec.Value != nil && spec.Value.TrackRef,
 			hasGenerics:        true,

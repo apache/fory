@@ -41,6 +41,7 @@ from pyfory._fory import (
     NO_USER_TYPE_ID,
     NOT_NULL_INT64_FLAG,
 )
+from pyfory.error import TypeUnregisteredError
 from pyfory.meta.typedef_decoder import decode_typedef
 from pyfory.meta.typedef import is_struct_typedef_kind
 from pyfory.meta.metastring import MetaStringDecoder
@@ -48,9 +49,11 @@ from pyfory.policy import DEFAULT_POLICY
 from pyfory.resolver import NULL_FLAG, NOT_NULL_VALUE_FLAG
 from pyfory.type_util import normalize_fory_type
 from pyfory.includes.libserialization cimport (
+    IdentityKind,
     TypeId,
-    TypeRegistrationKind,
-    get_type_registration_kind,
+    is_user_type,
+    is_typed_user_type,
+    is_unbound_user_type,
     is_namespaced_type,
     is_type_share_meta,
     Fory_IsInternalTypeId,
@@ -228,9 +231,9 @@ cdef class Config:
 cdef inline bint _is_struct_type_id(uint8_t type_id):
     return (
         type_id == <uint8_t>TypeId.STRUCT
-        or type_id == <uint8_t>TypeId.COMPATIBLE_STRUCT
+        or type_id == <uint8_t>TypeId.TYPED_STRUCT
         or type_id == <uint8_t>TypeId.NAMED_STRUCT
-        or type_id == <uint8_t>TypeId.NAMED_COMPATIBLE_STRUCT
+        or type_id == <uint8_t>TypeId.COMPATIBLE_STRUCT
     )
 
 
@@ -259,12 +262,15 @@ cdef class TypeResolver:
     cdef readonly bint field_nullable
     cdef readonly object policy
     cdef readonly bint meta_share
+    cdef public bint _frozen
+    cdef object _unknown_struct_cls
     cdef readonly dict _types_info
     cdef readonly dict _type_id_to_type_info
     cdef readonly dict _user_type_id_to_type_info
     cdef readonly dict _ns_type_to_type_info
     cdef readonly dict _local_type_info_by_hash
     cdef readonly dict _meta_shared_type_info
+    cdef readonly dict _checked_unbound_type_defs
     cdef vector[PyObject *] _c_registered_id_to_type_info
     cdef flat_hash_map[uint32_t, PyObject *] _c_user_type_id_to_type_info
     cdef flat_hash_map[uint64_t, PyObject *] _c_types_info
@@ -294,21 +300,31 @@ cdef class TypeResolver:
         self.field_nullable = resolver.field_nullable
         self.policy = resolver.policy
         self.meta_share = resolver.meta_share
+        self._frozen = False
+        self._unknown_struct_cls = None
         self._types_info = resolver._types_info
         self._type_id_to_type_info = resolver._type_id_to_type_info
         self._user_type_id_to_type_info = resolver._user_type_id_to_type_info
         self._ns_type_to_type_info = resolver._ns_type_to_type_info
         self._local_type_info_by_hash = resolver._local_type_info_by_hash
         self._meta_shared_type_info = resolver._meta_shared_type_info
+        self._checked_unbound_type_defs = resolver._checked_unbound_type_defs
         for typeinfo in resolver._types_info.values():
             self._populate_type_info(typeinfo)
 
     def initialize(self):
         cdef object typeinfo
+        from pyfory.struct import UnknownStruct
+
+        self._unknown_struct_cls = UnknownStruct
         self.resolver._set_actual_resolver(self)
         self.resolver.initialize()
         for typeinfo in self.resolver._types_info.values():
             self._populate_type_info(typeinfo)
+
+    cpdef inline void freeze(self):
+        self._frozen = True
+        self.resolver._frozen = True
 
     def register_type(
         self,
@@ -348,18 +364,28 @@ cdef class TypeResolver:
         cdef TypeInfo typeinfo
         cdef uint8_t previous_type_id
         cdef uint32_t previous_user_type_id
-        typeinfo = self.resolver.get_type_info(cls)
+        cdef uint8_t previous_identity_kind
+        self.resolver._check_not_frozen()
+        typeinfo = self.resolver.get_type_info(cls, create=False)
+        if typeinfo is None:
+            self.resolver.register_serializer(cls, serializer)
+            return
         previous_type_id = typeinfo.type_id
         previous_user_type_id = typeinfo.user_type_id
+        previous_identity_kind = typeinfo.identity_kind
         self.resolver.register_serializer(cls, serializer)
         typeinfo = self.resolver.get_type_info(cls)
-        if previous_type_id != typeinfo.type_id or previous_user_type_id != typeinfo.user_type_id:
+        if (
+            previous_type_id != typeinfo.type_id
+            or previous_user_type_id != typeinfo.user_type_id
+            or previous_identity_kind != typeinfo.identity_kind
+        ):
             if (
-                previous_type_id == <uint8_t>TypeId.ENUM
-                or previous_type_id == <uint8_t>TypeId.STRUCT
-                or previous_type_id == <uint8_t>TypeId.COMPATIBLE_STRUCT
-                or previous_type_id == <uint8_t>TypeId.EXT
-                or previous_type_id == <uint8_t>TypeId.TYPED_UNION
+                is_typed_user_type(<TypeId>previous_type_id)
+                or (
+                    previous_type_id == <uint8_t>TypeId.COMPATIBLE_STRUCT
+                    and previous_identity_kind == <uint8_t>IdentityKind.BY_ID
+                )
             ):
                 if previous_user_type_id != <uint32_t>NO_USER_TYPE_ID:
                     self._c_user_type_id_to_type_info[previous_user_type_id] = NULL
@@ -386,6 +412,18 @@ cdef class TypeResolver:
         self._populate_type_info(typeinfo)
         return typeinfo
 
+    cpdef TypeInfo resolve_target_type_info(self, object target_type):
+        cdef TypeInfo typeinfo = self.resolver.resolve_target_type_info(target_type)
+        if typeinfo is not None and typeinfo._target_key is typeinfo.cls:
+            self._populate_type_info(typeinfo)
+        return typeinfo
+
+    cpdef TypeInfo resolve_field_target_type_info(self, object target_type):
+        cdef TypeInfo typeinfo = self.resolver.resolve_field_target_type_info(target_type)
+        if typeinfo is not None and typeinfo._target_key is typeinfo.cls:
+            self._populate_type_info(typeinfo)
+        return typeinfo
+
     cpdef inline Serializer get_serializer(self, cls):
         cdef TypeInfo typeinfo = self.get_type_info(cls)
         return None if typeinfo is None else typeinfo.serializer
@@ -410,26 +448,21 @@ cdef class TypeResolver:
 
     cpdef inline write_type_info(self, WriteContext write_context, TypeInfo typeinfo):
         cdef uint8_t type_id
-        cdef TypeRegistrationKind reg_kind
         if typeinfo.dynamic_type:
             return
         type_id = typeinfo.type_id
         write_context.write_uint8(type_id)
-        if (
-            type_id == <uint8_t>TypeId.COMPATIBLE_STRUCT
-            or type_id == <uint8_t>TypeId.NAMED_COMPATIBLE_STRUCT
-        ):
+        if type_id == <uint8_t>TypeId.COMPATIBLE_STRUCT:
             self.write_shared_type_meta(write_context, typeinfo)
             return
         if Fory_IsInternalTypeId(type_id):
             return
-        reg_kind = get_type_registration_kind(<TypeId>type_id)
-        if reg_kind == TypeRegistrationKind.BY_ID:
+        if is_typed_user_type(<TypeId>type_id):
             if typeinfo.user_type_id == <uint32_t>NO_USER_TYPE_ID:
                 raise TypeError(f"user_type_id required for type_id {type_id}")
             write_context.write_var_uint32(typeinfo.user_type_id)
             return
-        if reg_kind == TypeRegistrationKind.BY_NAME:
+        if is_namespaced_type(<TypeId>type_id):
             if self.meta_share:
                 self.write_shared_type_meta(write_context, typeinfo)
             else:
@@ -445,34 +478,37 @@ cdef class TypeResolver:
     ):
         cdef Buffer buffer = read_context.buffer
         cdef uint8_t type_id = buffer.read_uint8()
-        cdef TypeRegistrationKind reg_kind
         cdef uint32_t user_type_id
         cdef object ns_metabytes
         cdef object type_metabytes
         cdef PyObject * typeinfo_ptr = NULL
+        cdef TypeInfo typeinfo
         cdef pair[uint32_t, PyObject *] *entry
-        if (
-            type_id == <uint8_t>TypeId.COMPATIBLE_STRUCT
-            or type_id == <uint8_t>TypeId.NAMED_COMPATIBLE_STRUCT
-        ):
+        if type_id == <uint8_t>TypeId.COMPATIBLE_STRUCT:
             return self.read_shared_type_meta(
                 read_context,
                 type_id=type_id,
                 expected_typeinfo=expected_typeinfo,
             )
         if Fory_IsInternalTypeId(type_id):
-            # Hot type-id reads must stay on the C caches. Internal ids are
-            # populated during resolver initialization, so falling back into the
-            # Python resolver here would add avoidable overhead to every nested
-            # collection/struct read.
+            # Hot type-id reads must stay on the C caches.
+            if expected_typeinfo is not None:
+                if expected_typeinfo.type_id == type_id and not expected_typeinfo.is_registered:
+                    return expected_typeinfo
+                if (
+                    is_user_type(<TypeId>expected_typeinfo.type_id)
+                    and expected_typeinfo.cls is not self._unknown_struct_cls
+                ):
+                    raise TypeError(
+                        f"Expected target {expected_typeinfo.cls}, got wire type_id {type_id}"
+                    )
             if type_id >= self._c_registered_id_to_type_info.size():
                 raise ValueError(f"Unexpected type_id {type_id}")
             typeinfo_ptr = self._c_registered_id_to_type_info[type_id]
             if typeinfo_ptr == NULL:
                 raise ValueError(f"Unexpected type_id {type_id}")
             return <TypeInfo>typeinfo_ptr
-        reg_kind = get_type_registration_kind(<TypeId>type_id)
-        if reg_kind == TypeRegistrationKind.BY_NAME:
+        if is_namespaced_type(<TypeId>type_id):
             if self.meta_share:
                 return self.read_shared_type_meta(
                     read_context,
@@ -485,19 +521,35 @@ cdef class TypeResolver:
             type_metabytes = read_context.meta_string_reader.read_encoded_meta_string(
                 buffer
             )
-            return self._load_bytes_to_type_info(ns_metabytes, type_metabytes)
-        if reg_kind == TypeRegistrationKind.BY_ID:
+            if expected_typeinfo is None:
+                return self._load_bytes_to_type_info(ns_metabytes, type_metabytes)
+            return self.resolver._resolve_named_non_meta_share_type_info(
+                type_id, ns_metabytes, type_metabytes, expected_typeinfo
+            )
+        if is_typed_user_type(<TypeId>type_id):
             user_type_id = buffer.read_var_uint32()
             entry = self._c_user_type_id_to_type_info.find(user_type_id)
-            if entry == NULL or deref(entry).second == NULL:
-                raise ValueError(f"Unexpected user_type_id {user_type_id}")
-            return <TypeInfo>deref(entry).second
-        if type_id >= self._c_registered_id_to_type_info.size():
-            raise ValueError(f"Unexpected type_id {type_id}")
-        typeinfo_ptr = self._c_registered_id_to_type_info[type_id]
-        if typeinfo_ptr == NULL:
-            raise ValueError(f"Unexpected type_id {type_id}")
-        return <TypeInfo>typeinfo_ptr
+            if entry != NULL and deref(entry).second != NULL:
+                typeinfo = <TypeInfo>deref(entry).second
+                if expected_typeinfo is None or typeinfo.cls is expected_typeinfo.cls:
+                    if typeinfo.serializer is None:
+                        self.resolver._set_type_info(typeinfo)
+                    return typeinfo
+            return self.resolver._resolve_typed_user_type_info(
+                type_id, user_type_id, expected_typeinfo
+            )
+        if is_unbound_user_type(<TypeId>type_id):
+            if (
+                expected_typeinfo is not None
+                and expected_typeinfo.type_id == type_id
+                and expected_typeinfo.cls is not self._unknown_struct_cls
+                and expected_typeinfo.serializer is not None
+            ):
+                return expected_typeinfo
+            return self.resolver._resolve_unbound_non_evolving_type_info(
+                type_id, expected_typeinfo
+            )
+        raise ValueError(f"Unexpected type_id {type_id}")
 
     def is_registered_by_id(self, cls=None, type_id=None, user_type_id=NO_USER_TYPE_ID):
         return self.resolver.is_registered_by_id(
@@ -509,39 +561,39 @@ cdef class TypeResolver:
     cdef _populate_type_info(self, TypeInfo typeinfo):
         cdef uint8_t type_id = typeinfo.type_id
         cdef object canonical_typeinfo
-        if (
-            type_id == <uint8_t>TypeId.ENUM
-            or type_id == <uint8_t>TypeId.STRUCT
-            or type_id == <uint8_t>TypeId.COMPATIBLE_STRUCT
-            or type_id == <uint8_t>TypeId.EXT
-            or type_id == <uint8_t>TypeId.TYPED_UNION
-        ):
-            if typeinfo.user_type_id != NO_USER_TYPE_ID:
-                canonical_typeinfo = self._user_type_id_to_type_info.get(typeinfo.user_type_id)
-                if canonical_typeinfo is None or canonical_typeinfo is typeinfo:
-                    self._c_user_type_id_to_type_info[typeinfo.user_type_id] = <PyObject *> typeinfo
-        else:
-            if type_id >= self._c_registered_id_to_type_info.size():
-                self._c_registered_id_to_type_info.resize(type_id * 2 if type_id > 0 else 1, NULL)
-            if type_id > 0 and not is_namespaced_type(<TypeId>type_id):
+        if typeinfo.is_registered:
+            if (
+                is_typed_user_type(<TypeId>type_id)
+                or (
+                    type_id == <uint8_t>TypeId.COMPATIBLE_STRUCT
+                    and typeinfo.identity_kind == <uint8_t>IdentityKind.BY_ID
+                )
+            ):
+                if typeinfo.user_type_id != NO_USER_TYPE_ID:
+                    canonical_typeinfo = self._user_type_id_to_type_info.get(typeinfo.user_type_id)
+                    if canonical_typeinfo is None or canonical_typeinfo is typeinfo:
+                        self._c_user_type_id_to_type_info[typeinfo.user_type_id] = <PyObject *> typeinfo
+            elif type_id > 0 and not is_user_type(<TypeId>type_id):
+                if type_id >= self._c_registered_id_to_type_info.size():
+                    self._c_registered_id_to_type_info.resize(type_id * 2, NULL)
                 canonical_typeinfo = self._type_id_to_type_info.get(type_id)
                 if canonical_typeinfo is None or canonical_typeinfo is typeinfo:
                     self._c_registered_id_to_type_info[type_id] = <PyObject *> typeinfo
-        self._c_types_info[<uintptr_t> <PyObject *> typeinfo.cls] = <PyObject *> typeinfo
-        if self._c_types_info.size() * 10 >= self._c_types_info.bucket_count() * 5:
-            self._c_types_info.rehash(self._c_types_info.size() * 2)
-
-        if typeinfo.typename_bytes is not None:
-            self._c_meta_hash_to_type_info[
-                pair[int64_t, int64_t](
-                    typeinfo.namespace_bytes.hashcode,
-                    typeinfo.typename_bytes.hashcode,
-                )
-            ] = <PyObject *>typeinfo
+            if typeinfo.typename_bytes is not None:
+                self._c_meta_hash_to_type_info[
+                    pair[int64_t, int64_t](
+                        typeinfo.namespace_bytes.hashcode,
+                        typeinfo.typename_bytes.hashcode,
+                    )
+                ] = <PyObject *>typeinfo
+        if typeinfo._target_key is typeinfo.cls:
+            self._c_types_info[<uintptr_t> <PyObject *> typeinfo.cls] = <PyObject *> typeinfo
+            if self._c_types_info.size() * 10 >= self._c_types_info.bucket_count() * 5:
+                self._c_types_info.rehash(self._c_types_info.size() * 2)
 
     cpdef inline write_shared_type_meta(self, WriteContext write_context, TypeInfo typeinfo):
         cdef MetaShareWriteContext meta_context = write_context.meta_share_context
-        cdef object type_cls
+        cdef object type_key
         cdef uint8_t type_id
         cdef object type_def
         cdef uint64_t type_addr
@@ -551,13 +603,13 @@ cdef class TypeResolver:
             raise AssertionError(
                 "Meta share write context must be set when compatible mode is enabled"
             )
-        type_cls = typeinfo.cls
+        type_key = typeinfo._target_key
         type_id = typeinfo.type_id
         if not is_type_share_meta(<TypeId>type_id):
             write_context.write_var_uint32(0)
             write_context.write_bytes(typeinfo.type_def.encoded)
             return
-        type_addr = <uint64_t> <PyObject *> type_cls
+        type_addr = <uint64_t> <PyObject *> type_key
         entry = meta_context.class_map.find(type_addr)
         if entry != NULL:
             write_context.write_var_uint32((deref(entry).second << 1) | 1)
@@ -580,10 +632,7 @@ cdef class TypeResolver:
         cdef uint64_t type_addr
         cdef pair[uint64_t, int32_t] *entry
         cdef int32_t index
-        if (
-            not is_struct_typedef_kind(type_def.type_id)
-            or not is_type_share_meta(<TypeId>type_def.type_id)
-        ):
+        if type_def.type_id != <uint8_t>TypeId.COMPATIBLE_STRUCT:
             raise TypeError("UnknownStruct requires a shared Struct TypeDef")
         encoded = type_def.encoded
         if type(encoded) is not bytes or len(encoded) < 8:
@@ -622,50 +671,28 @@ cdef class TypeResolver:
         index_marker = read_context.read_var_uint32()
         index = index_marker >> 1
         if index_marker & 1:
-            typeinfo = meta_context.read_type_infos[index]
-            return self._require_type_info_owner(typeinfo, expected_typeinfo)
+            typeinfo = <TypeInfo>meta_context.read_type_infos[index]
+            if expected_typeinfo is None:
+                if typeinfo.identity_kind == <uint8_t>IdentityKind.UNBOUND:
+                    raise TypeUnregisteredError(
+                        "Unregistered UNBOUND type cannot be deserialized without a target type"
+                    )
+                if (
+                    not typeinfo.is_registered
+                    and typeinfo.type_def is not None
+                    and typeinfo.cls is not self._unknown_struct_cls
+                ):
+                    return self.resolver._resolve_non_unbound_typedef_for_target(
+                        typeinfo.type_def, None
+                    )
+                return typeinfo
+            if typeinfo._target_key is expected_typeinfo._target_key:
+                return typeinfo
+            return self.resolver._resolve_meta_backref_slow(typeinfo, expected_typeinfo)
         typeinfo = self._read_and_build_type_info(
             read_context.buffer, expected_typeinfo
         )
         meta_context.read_type_infos.append(typeinfo)
-        return typeinfo
-
-    cdef inline bint _matches_type_def_hash(
-        self, TypeInfo typeinfo, uint64_t hash_key
-    ) noexcept:
-        cdef object type_def
-        cdef bytes encoded
-        cdef const uint8_t *data
-        cdef uint64_t header
-        if typeinfo is None:
-            return False
-        type_def = typeinfo.type_def
-        if type_def is None:
-            return False
-        encoded = type_def.encoded
-        if type(encoded) is not bytes or PyBytes_GET_SIZE(encoded) < 8:
-            return False
-        data = <const uint8_t *>PyBytes_AS_STRING(encoded)
-        header = (
-            <uint64_t>data[0]
-            | (<uint64_t>data[1] << 8)
-            | (<uint64_t>data[2] << 16)
-            | (<uint64_t>data[3] << 24)
-            | (<uint64_t>data[4] << 32)
-            | (<uint64_t>data[5] << 40)
-            | (<uint64_t>data[6] << 48)
-            | (<uint64_t>data[7] << 56)
-        )
-        return header >> 12 == hash_key
-
-    cdef inline TypeInfo _require_type_info_owner(
-        self, TypeInfo typeinfo, TypeInfo expected_typeinfo
-    ):
-        if (
-            expected_typeinfo is not None
-            and typeinfo.cls is not expected_typeinfo.cls
-        ):
-            raise TypeError("Type metadata owner does not match the declared type")
         return typeinfo
 
     cdef inline TypeInfo _read_and_build_type_info(
@@ -674,72 +701,41 @@ cdef class TypeResolver:
         cdef int64_t header = buffer.read_int64()
         cdef uint64_t hash_key = _typedef_hash_key(header)
         cdef TypeInfo typeinfo
-        if self._matches_type_def_hash(expected_typeinfo, hash_key):
-            # A declared concrete owner outranks remote checked metadata. The
-            # current frame contributes only its bounded body length on this hit.
-            _skip_typedef_fast(buffer, header)
-            return expected_typeinfo
+        cdef object unbound_td
+        if expected_typeinfo is not None:
+            if expected_typeinfo.local_header_hash == hash_key and hash_key != 0:
+                # L0 local target hit: single integer compare skips body with zero lookup/parse/quota.
+                _skip_typedef_fast(buffer, header)
+                return expected_typeinfo
+            typeinfo = expected_typeinfo.get_adapted_type_info(hash_key)
+            if typeinfo is not None:
+                # L2 per-target adapted cache hit.
+                _skip_typedef_fast(buffer, header)
+                return typeinfo
         typeinfo = self._local_type_info_by_hash.get(hash_key)
         if typeinfo is not None:
             _skip_typedef_fast(buffer, header)
-            return self._require_type_info_owner(typeinfo, expected_typeinfo)
+            if expected_typeinfo is None or typeinfo._target_key is expected_typeinfo._target_key:
+                return typeinfo
+            return self.resolver._resolve_existing_type_info_for_target(
+                typeinfo, expected_typeinfo
+            )
         typeinfo = self._meta_shared_type_info.get(hash_key)
         if typeinfo is not None:
-            # The top 52 bits are the protocol identity. On a hit the current low
-            # 12 bits only describe how much opaque frame data to bounds-check and skip.
+            # L1 checked remote cache hit for BY_ID/BY_NAME. Top 52 bits are protocol identity.
             _skip_typedef_fast(buffer, header)
-            return self._require_type_info_owner(typeinfo, expected_typeinfo)
-        return self._read_uncached_type_info(buffer, header, expected_typeinfo)
-
-    cdef TypeInfo _read_uncached_type_info(
-        self,
-        Buffer buffer,
-        int64_t header,
-        TypeInfo expected_typeinfo=None,
-    ):
-        cdef TypeInfo typeinfo
-        cdef object type_def
-        cdef object type_key
-        cdef object name
-        cdef int64_t local_header
-        cdef uint64_t hash_key = _typedef_hash_key(header)
-        type_def = decode_typedef(buffer, self.resolver, header=header)
-        typeinfo = self.resolver._local_type_info_for_typedef(type_def)
-        if expected_typeinfo is not None:
-            if typeinfo is None or typeinfo.cls is not expected_typeinfo.cls:
-                raise TypeError("Type metadata owner does not match the declared type")
-        if typeinfo is not None:
-            if typeinfo.type_def is None:
-                self.resolver._set_type_info(typeinfo)
-            if typeinfo.type_def is not None:
-                local_header = Buffer(typeinfo.type_def.encoded).read_int64()
-                if _typedef_hash_key(local_header) == hash_key:
-                    # Registration owns this expected local schema. It is not a
-                    # validated remote entry and must not enter the persistent cache.
-                    self._local_type_info_by_hash[hash_key] = typeinfo
-                    return typeinfo
-        elif not is_struct_typedef_kind(type_def.type_id):
-            name = (
-                type_def.namespace + "." + type_def.typename
-                if type_def.namespace
-                else type_def.typename
+            if expected_typeinfo is None or typeinfo._target_key is expected_typeinfo._target_key:
+                return typeinfo
+            return self.resolver._resolve_existing_type_info_for_target(
+                typeinfo, expected_typeinfo
             )
-            raise ValueError(f"TypeDef {name} is not registered")
-        type_key = self.resolver._remote_type_def_cache_key(type_def)
-        if typeinfo is None:
-            # Compatible metadata authorizes only this fixed framework owner;
-            # it never loads or manufactures the sender-named Python class.
-            from pyfory.struct import UnknownStruct
-
-            type_def.cls = UnknownStruct
-        else:
-            self.resolver._bind_local_type_def(type_def, typeinfo)
-        typeinfo = self.resolver._build_type_info_from_typedef(type_def)
-        # Root metadata references retain uncached owners until reset.
-        if type_key is not None:
-            self._meta_shared_type_info[hash_key] = typeinfo
-            self.resolver._record_remote_type_def(type_key)
-        return typeinfo
+        unbound_td = self._checked_unbound_type_defs.get(hash_key)
+        if unbound_td is not None:
+            _skip_typedef_fast(buffer, header)
+            return self.resolver._resolve_unbound_typedef_for_target(
+                unbound_td, expected_typeinfo
+            )
+        return self.resolver._read_uncached_type_info(buffer, header, expected_typeinfo)
 
     cdef inline TypeInfo _load_bytes_to_type_info(
         self, object ns_metabytes, object type_metabytes
@@ -1000,6 +996,15 @@ cdef class TypeInfo:
     cdef public object typename_bytes
     cdef public bint dynamic_type
     cdef public object type_def
+    cdef public uint8_t identity_kind
+    cdef public bint is_registered
+    cdef public uint64_t local_header_hash
+    cdef public object _target_key
+    cdef public object _type_hints_override
+    cdef uint64_t _last_adapted_hash
+    cdef TypeInfo _last_adapted_info
+    cdef vector[uint64_t] _adapted_hashes
+    cdef list _adapted_infos
 
     def __init__(
         self,
@@ -1011,6 +1016,11 @@ cdef class TypeInfo:
         typename_bytes=None,
         dynamic_type: bool = False,
         type_def: object = None,
+        identity_kind: int = 1,
+        is_registered: bool = True,
+        local_header_hash: int = 0,
+        target_key=None,
+        type_hints_override=None,
     ):
         self.cls = cls
         self.type_id = <uint8_t>(0 if type_id is None or type_id < 0 else type_id)
@@ -1020,6 +1030,60 @@ cdef class TypeInfo:
         self.typename_bytes = typename_bytes
         self.dynamic_type = dynamic_type
         self.type_def = type_def
+        self.identity_kind = <uint8_t>identity_kind
+        self.is_registered = is_registered
+        if local_header_hash:
+            self.local_header_hash = <uint64_t>local_header_hash
+        elif type_def is not None:
+            self.local_header_hash = <uint64_t>type_def.header_hash
+        else:
+            self.local_header_hash = 0
+        self._target_key = cls if target_key is None else target_key
+        self._type_hints_override = type_hints_override
+        self._last_adapted_hash = 0
+        self._last_adapted_info = None
+        self._adapted_infos = None
+
+    cpdef inline TypeInfo get_adapted_type_info(self, uint64_t hash_key):
+        cdef size_t i
+        cdef size_t n
+        cdef TypeInfo info
+        if hash_key != 0 and self._last_adapted_hash == hash_key:
+            return self._last_adapted_info
+        n = self._adapted_hashes.size()
+        if n > 0:
+            for i in range(n):
+                if self._adapted_hashes[i] == hash_key:
+                    info = <TypeInfo>self._adapted_infos[i]
+                    self._last_adapted_hash = hash_key
+                    self._last_adapted_info = info
+                    return info
+        return None
+
+    cpdef cache_adapted_type_info(self, uint64_t hash_key, TypeInfo info, int32_t max_versions=0):
+        cdef size_t i
+        cdef size_t n
+        if hash_key == 0:
+            return
+        if self._adapted_infos is None:
+            self._adapted_infos = [info]
+            self._adapted_hashes.push_back(hash_key)
+            self._last_adapted_hash = hash_key
+            self._last_adapted_info = info
+            return
+        n = self._adapted_hashes.size()
+        for i in range(n):
+            if self._adapted_hashes[i] == hash_key:
+                self._adapted_infos[i] = info
+                self._last_adapted_hash = hash_key
+                self._last_adapted_info = info
+                return
+        if max_versions > 0 and n >= <size_t>max_versions:
+            return
+        self._adapted_hashes.push_back(hash_key)
+        self._adapted_infos.append(info)
+        self._last_adapted_hash = hash_key
+        self._last_adapted_info = info
 
     def __repr__(self):
         return (
@@ -1241,9 +1305,10 @@ cdef class Fory:
             self.buffer.bind_output_stream(None)
             self.reset_write()
 
-    def loads(self, buffer, buffers=None, unsupported_objects=None):
+    def loads(self, buffer, target_type=None, *, buffers=None, unsupported_objects=None):
         return self.deserialize(
             buffer,
+            target_type,
             buffers=buffers,
             unsupported_objects=unsupported_objects,
         )
@@ -1269,6 +1334,8 @@ cdef class Fory:
         cdef WriteContext write_context = self.write_context
         cdef int32_t mask_index
         cdef uint8_t bitmap
+        if not self.type_resolver._frozen:
+            self.type_resolver.freeze()
         if buffer is None:
             self.buffer.set_writer_index(0)
             buffer = self.buffer
@@ -1281,36 +1348,44 @@ cdef class Fory:
         mask_index = buffer.get_writer_index()
         buffer.grow(1)
         buffer.set_writer_index(mask_index + 1)
-        bitmap = 1 if self.xlang else 0
+        bitmap = 0x41 if self.xlang else 0x40
         if buffer_callback is not None:
             bitmap |= 2
         buffer.put_int8(mask_index, <int8_t>bitmap)
         write_context.write_ref(obj)
         return buffer
 
-    def deserialize(self, buffer, buffers=None, unsupported_objects=None):
+    def deserialize(self, buffer, target_type=None, *, buffers=None, unsupported_objects=None):
         try:
             return self._deserialize(
                 buffer,
+                target_type=target_type,
                 buffers=buffers,
                 unsupported_objects=unsupported_objects,
             )
         finally:
             self.reset_read()
 
-    cdef object _deserialize(self, buffer, buffers=None, unsupported_objects=None):
+    cdef object _deserialize(self, buffer, target_type=None, buffers=None, unsupported_objects=None):
         cdef ReadContext read_context = self.read_context
         cdef Buffer read_buffer
         cdef int32_t reader_index
         cdef uint8_t bitmap
         cdef bint peer_out_of_band_enabled
+        cdef TypeInfo expected_typeinfo
+        if not self.type_resolver._frozen:
+            self.type_resolver.freeze()
         if isinstance(buffer, bytes):
             buffer = Buffer(buffer)
         read_buffer = buffer
         reader_index = read_buffer.get_reader_index()
         read_buffer.set_reader_index(reader_index + 1)
         bitmap = <uint8_t>read_buffer.get_int8(reader_index)
-        if bitmap & 0xFC:
+        if (bitmap & 0xC0) != 0x40:
+            raise ValueError(
+                f"Unsupported Fory protocol generation in root header bitmap 0x{bitmap:02x}"
+            )
+        if bitmap & 0x3C:
             raise ValueError(f"Unsupported root header bitmap 0x{bitmap:02x}")
         if ((bitmap & 1) != 0) != self.xlang:
             raise ValueError("Header bitmap mismatch at xlang bit")
@@ -1331,6 +1406,14 @@ cdef class Fory:
         read_context.remaining_graph_memory_bytes = self.max_graph_memory_bytes
         read_context.remaining_unbacked_container_items = self.max_unbacked_container_items
         read_context.depth = 0
+        if target_type is not None:
+            if target_type is read_context._last_root_target:
+                expected_typeinfo = read_context._last_root_target_info
+            else:
+                expected_typeinfo = self.type_resolver.resolve_target_type_info(target_type)
+                read_context._last_root_target = target_type
+                read_context._last_root_target_info = expected_typeinfo
+            return read_context.read_ref_expected(expected_typeinfo)
         return read_context.read_ref()
 
     cpdef enter_flush_barrier(self):

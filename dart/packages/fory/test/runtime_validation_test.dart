@@ -279,11 +279,11 @@ void main() {
   });
 
   group('runtime validation', () {
-    test('rejects non-xlang payload headers', () {
+    test('rejects non-xlang and unsupported generation payload headers', () {
       final fory = Fory();
 
       expect(
-        () => fory.deserialize<Object?>(Uint8List.fromList(<int>[0])),
+        () => fory.deserialize<Object?>(Uint8List.fromList(<int>[0x40])),
         throwsA(
           isA<StateError>().having(
             (error) => error.toString(),
@@ -292,6 +292,18 @@ void main() {
           ),
         ),
       );
+      for (final badHeader in <int>[0x00, 0x01, 0x81, 0xc1]) {
+        expect(
+          () => fory.deserialize<Object?>(Uint8List.fromList(<int>[badHeader])),
+          throwsA(
+            isA<StateError>().having(
+              (error) => error.toString(),
+              'message',
+              contains('Unsupported protocol generation'),
+            ),
+          ),
+        );
+      }
     });
 
     test('rejects post-read type mismatches', () {
@@ -357,19 +369,6 @@ void main() {
           () => fory.registerSerializer(
             PlainCustomValue,
             const PlainCustomValueSerializer(),
-          ),
-          throwsA(
-            isA<ArgumentError>().having(
-              (error) => error.toString(),
-              'message',
-              contains('Exactly one registration mode is required'),
-            ),
-          ),
-        );
-        expect(
-          () => fory.registerSerializer(
-            PlainCustomValue,
-            const PlainCustomValueSerializer(),
             name: '',
           ),
           throwsA(
@@ -405,7 +404,7 @@ void main() {
             isA<ArgumentError>().having(
               (error) => error.toString(),
               'message',
-              contains('Exactly one registration mode is required'),
+              contains('Cannot specify both id and name'),
             ),
           ),
         );

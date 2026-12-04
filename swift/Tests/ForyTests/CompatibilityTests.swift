@@ -1340,7 +1340,7 @@ func schemaOverflowRootReuse() throws {
     for _ in 0..<2 {
         let result: [CompatibleProfileV1] = try reader.deserialize(overflow)
         #expect(result == [CompatibleProfileV1(id: 29, name: "third"), CompatibleProfileV1(id: 31, name: "fourth")])
-        #expect(reader.typeResolver.getTypeInfo(forHeaderHash: overflowHash) == nil)
+        #expect(reader.typeResolver.getCheckedTypeMeta(forHeaderHash: overflowHash) == nil)
         #expect(throws: (any Error).self) {
             let _: [CompatibleProfileV1] = try reader.deserialize(Data(overflow.dropLast()))
         }

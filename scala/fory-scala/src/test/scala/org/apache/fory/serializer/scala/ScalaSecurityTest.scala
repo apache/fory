@@ -52,11 +52,13 @@ class ScalaSecurityTest extends AnyWordSpec with Matchers {
 
   Seq(false, true).foreach { xlang =>
     s"scala reader boundary (xlang=$xlang)" should {
-      "reject unregistered case classes" in {
+      "reject untyped deserialization of unregistered case classes" in {
         val fory = builder(xlang).build()
+        val bytes = fory.serialize(SecurityUnregistered("a"))
         intercept[ForyException] {
-          fory.serialize(SecurityUnregistered("a"))
+          fory.deserialize(bytes)
         }
+        fory.deserialize(bytes, classOf[SecurityUnregistered]) shouldEqual SecurityUnregistered("a")
       }
 
       "enforce max depth for nested case classes" in {

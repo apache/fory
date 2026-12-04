@@ -25,6 +25,7 @@ import { TypeId, RefFlags, Serializer } from "../type";
 import { Scope } from "./scope";
 import { AnyHelper } from "./any";
 import type { ReadContext, WriteContext } from "../context";
+import { shouldSkipCompatibleRead } from "../compatible/field";
 
 const REFERENCE_BYTES = 4;
 // Conservative lower bound for the retained JavaScript Array/List owner itself. Element slots are
@@ -161,6 +162,7 @@ export class CollectionAnySerializer {
     private writeContext: WriteContext,
     private readContext: ReadContext,
     private declaredSerializer: Serializer | null = null,
+    private allowSkipUnbound = false,
   ) {}
 
   private readSerializerWithDepth(serializer: Serializer, fromRef: boolean) {
@@ -362,9 +364,13 @@ export class CollectionAnySerializer {
     const refTracking = flags & CollectionFlags.TRACKING_REF;
     let serializer: Serializer | null = null;
     if (isSame) {
-      serializer = isDeclared
-        ? this.declaredSerializer!
-        : AnyHelper.detectSerializer(this.readContext);
+      if (isDeclared) {
+        serializer = this.declaredSerializer!;
+      } else if (this.declaredSerializer !== null) {
+        serializer = this.declaredSerializer.readTypeInfo() || this.declaredSerializer;
+      } else {
+        serializer = AnyHelper.detectSerializer(this.readContext, this.allowSkipUnbound);
+      }
     }
     const elementReadAlwaysAdvances =
       !isSame ||
@@ -443,7 +449,10 @@ export class CollectionAnySerializer {
           switch (refFlag) {
             case RefFlags.NotNullValueFlag:
             case RefFlags.RefValueFlag: {
-              const itemSerializer = AnyHelper.detectSerializer(this.readContext);
+              const itemSerializer = AnyHelper.detectSerializer(
+                this.readContext,
+                this.allowSkipUnbound,
+              );
               accessor(
                 result,
                 i,
@@ -471,7 +480,10 @@ export class CollectionAnySerializer {
               accessor(result, i, null);
               break;
             case RefFlags.NotNullValueFlag: {
-              const itemSerializer = AnyHelper.detectSerializer(this.readContext);
+              const itemSerializer = AnyHelper.detectSerializer(
+                this.readContext,
+                this.allowSkipUnbound,
+              );
               accessor(result, i, this.readSerializerWithDepth(itemSerializer, false));
               break;
             }
@@ -479,7 +491,10 @@ export class CollectionAnySerializer {
         }
       } else {
         for (let i = 0; i < len; i++) {
-          const itemSerializer = AnyHelper.detectSerializer(this.readContext);
+          const itemSerializer = AnyHelper.detectSerializer(
+            this.readContext,
+            this.allowSkipUnbound,
+          );
           accessor(result, i, this.readSerializerWithDepth(itemSerializer!, false));
         }
       }
@@ -512,15 +527,8 @@ export abstract class CollectionSerializerGenerator extends BaseSerializerGenera
   abstract sizeProp(): string;
 
   private isDeclaredElementType() {
-    const innerTypeId = this.innerGenerator.getTypeId();
-    return (
-      innerTypeId !== TypeId.STRUCT &&
-      innerTypeId !== TypeId.COMPATIBLE_STRUCT &&
-      innerTypeId !== TypeId.NAMED_STRUCT &&
-      innerTypeId !== TypeId.NAMED_COMPATIBLE_STRUCT &&
-      innerTypeId !== TypeId.EXT &&
-      innerTypeId !== TypeId.NAMED_EXT
-    );
+    const innerTypeId = this.innerGenerator.getTypeId()!;
+    return !TypeId.structType(innerTypeId) && !TypeId.extType(innerTypeId);
   }
 
   protected writeElementsHeader(accessor: string, flagAccessor: string) {
@@ -600,7 +608,11 @@ export abstract class CollectionSerializerGenerator extends BaseSerializerGenera
     const tail = this.scope.uniqueName("tail");
     const anyHelper = this.builder.getExternal(AnyHelper.name);
     const readContextName = this.builder.getReadContextName();
-    const useDeclaredStructElementReader = TypeId.structType(this.innerGenerator.getTypeId()!);
+    const innerTypeId = this.innerGenerator.getTypeId()!;
+    const useDeclaredStructOrExtReader =
+      TypeId.structType(innerTypeId) || TypeId.extType(innerTypeId);
+    const useDeclaredEnumOrUnionReader =
+      TypeId.enumType(innerTypeId) || TypeId.unionType(innerTypeId);
     const declaredElementType = this.isDeclaredElementType();
     const staticReadDataAlwaysAdvances = this.innerGenerator.readDataAlwaysAdvances();
     const needsProgressChoice = !declaredElementType || !staticReadDataAlwaysAdvances;
@@ -632,8 +644,8 @@ export abstract class CollectionSerializerGenerator extends BaseSerializerGenera
         `
       : "";
     // Skip depth tracking for leaf element types (primitives, string, enum, time, typed arrays).
-    const innerIsLeaf = TypeId.isLeafTypeId(this.innerGenerator.getTypeId()!);
-    const innerReader = useDeclaredStructElementReader
+    const innerIsLeaf = TypeId.isLeafTypeId(innerTypeId);
+    const innerReader = useDeclaredStructOrExtReader
       ? this.innerGenerator.readEmbed()
       : this.innerGenerator;
     const readInnerElement = (assignStmt: (x: any) => string, refState: string) => {
@@ -641,11 +653,14 @@ export abstract class CollectionSerializerGenerator extends BaseSerializerGenera
         ? this.innerGenerator.read(assignStmt, refState)
         : innerReader.readWithDepth(assignStmt, refState);
     };
-    const readElementTypeInfo = useDeclaredStructElementReader
+    const allowSkipArg = shouldSkipCompatibleRead(this.typeInfo) ? ", true" : "";
+    const readElementTypeInfo = useDeclaredStructOrExtReader
       ? this.innerGenerator
           .readEmbed()
           .readTypeInfo((expr: string) => `${elemSerializer} = ${expr};`)
-      : `${elemSerializer} = ${anyHelper}.detectSerializer(${readContextName});`;
+      : useDeclaredEnumOrUnionReader
+        ? this.innerGenerator.readTypeInfo()
+        : `${elemSerializer} = ${anyHelper}.detectSerializer(${readContextName}${allowSkipArg});`;
     const plainLoop = (guarded: boolean) => {
       const settle = guarded
         ? `
@@ -778,7 +793,8 @@ export abstract class CollectionSerializerGenerator extends BaseSerializerGenera
 
   read(accessor: (expr: string) => string, refState: string): string {
     if (this.isAny()) {
-      return accessor(`new (${this.builder.getExternal(CollectionAnySerializer.name)})(${this.builder.getWriteContextName()}, ${this.builder.getReadContextName()}).read((result, i, v) => {
+      const allowSkip = shouldSkipCompatibleRead(this.typeInfo);
+      return accessor(`new (${this.builder.getExternal(CollectionAnySerializer.name)})(${this.builder.getWriteContextName()}, ${this.builder.getReadContextName()}, null, ${allowSkip}).read((result, i, v) => {
               ${this.putAccessor("result", "v", "i")};
           }, (len) => ${this.newCollection("len")}, ${refState});
       `);

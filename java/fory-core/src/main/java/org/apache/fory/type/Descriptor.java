@@ -22,10 +22,12 @@ package org.apache.fory.type;
 import static org.apache.fory.util.Preconditions.checkArgument;
 
 import java.lang.annotation.Annotation;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Member;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Parameter;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -225,7 +227,7 @@ public class Descriptor {
     this.readMethod = readMethod;
     this.writeMethod = writeMethod;
     this.typeRef = typeRef;
-    this.foryField = this.field.getAnnotation(ForyField.class);
+    this.foryField = resolveForyFieldAnnotation(this.field, readMethod);
     this.hasForyField = foryField != null;
     this.foryFieldId = resolveForyFieldId(foryField, name);
     this.dynamic = hasForyField ? foryField.dynamic() : ForyField.Dynamic.AUTO;
@@ -430,7 +432,7 @@ public class Descriptor {
     this.declaringClass = field.getDeclaringClass().getName();
     this.readMethod = readMethod;
     this.writeMethod = null;
-    this.foryField = this.field.getAnnotation(ForyField.class);
+    this.foryField = resolveForyFieldAnnotation(this.field, readMethod);
     this.hasForyField = foryField != null;
     this.foryFieldId = resolveForyFieldId(foryField, name);
     this.dynamic = hasForyField ? foryField.dynamic() : ForyField.Dynamic.AUTO;
@@ -518,6 +520,34 @@ public class Descriptor {
           "@ForyField id must be -1 (no tag ID) or in [0, 2^29) for field " + fieldName);
     }
     return id;
+  }
+
+  private static ForyField resolveForyFieldAnnotation(Field field, Method readMethod) {
+    ForyField annotation = field.getAnnotation(ForyField.class);
+    if (annotation != null) {
+      return annotation;
+    }
+    if (readMethod != null) {
+      annotation = readMethod.getAnnotation(ForyField.class);
+      if (annotation != null) {
+        return annotation;
+      }
+    }
+    if (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaProductType(field.getDeclaringClass())) {
+      String fieldName = field.getName();
+      Class<?> fieldType = field.getType();
+      for (Constructor<?> ctor : field.getDeclaringClass().getDeclaredConstructors()) {
+        for (Parameter parameter : ctor.getParameters()) {
+          if (parameter.getType() == fieldType && fieldName.equals(parameter.getName())) {
+            annotation = parameter.getAnnotation(ForyField.class);
+            if (annotation != null) {
+              return annotation;
+            }
+          }
+        }
+      }
+    }
+    return null;
   }
 
   private static boolean resolveHasTrackingRefMetadata(

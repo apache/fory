@@ -102,6 +102,12 @@ check_map_chunk_size(ReadContext &ctx, uint8_t chunk_size, uint64_t remaining) {
 // Header Reading
 // ============================================================================
 
+/// Fory 2.0 protocol root header constants.
+constexpr uint8_t kProtocolVersionMask = 0b11u << 6;
+constexpr uint8_t kProtocolVersion2Flag = 0b01u << 6;
+constexpr uint8_t kHeaderXlangFlag = 1u << 0;
+constexpr uint8_t kHeaderOobFlag = 1u << 1;
+
 /// Fory header information
 struct HeaderInfo {
   bool is_xlang;
@@ -120,14 +126,18 @@ inline Result<HeaderInfo, Error> read_header(Buffer &buffer) {
     return Unexpected(std::move(error));
   }
   HeaderInfo info;
-  constexpr uint8_t xlang_flag = 1 << 0;
-  constexpr uint8_t oob_flag = 1 << 1;
-  constexpr uint8_t known_flags = xlang_flag | oob_flag;
+  constexpr uint8_t known_flags =
+      kProtocolVersionMask | kHeaderXlangFlag | kHeaderOobFlag;
+  if (FORY_PREDICT_FALSE((flags & kProtocolVersionMask) !=
+                         kProtocolVersion2Flag)) {
+    return Unexpected(
+        Error::invalid_data("Unsupported Fory protocol version in header"));
+  }
   if (FORY_PREDICT_FALSE((flags & ~known_flags) != 0)) {
     return Unexpected(Error::invalid_data("Unsupported root header bitmap"));
   }
-  info.is_xlang = (flags & xlang_flag) != 0;
-  info.is_oob = (flags & oob_flag) != 0;
+  info.is_xlang = (flags & kHeaderXlangFlag) != 0;
+  info.is_oob = (flags & kHeaderOobFlag) != 0;
 
   // Note: Meta start offset would be read here if present
   info.meta_start_offset = 0;
@@ -196,18 +206,26 @@ FORY_ALWAYS_INLINE bool read_null_only_flag(ReadContext &ctx,
 // Type Info Helpers
 // ============================================================================
 
-/// Check if a type ID matches, allowing struct variants to match STRUCT.
+/// Check if a type ID matches, allowing user-type identity variants to match
+/// their base family (STRUCT, ENUM, EXT, UNION).
 inline bool type_id_matches(uint32_t actual, uint32_t expected) {
   if (actual == expected)
     return true;
-  // For structs, allow STRUCT/COMPATIBLE_STRUCT/NAMED_*/etc.
-  if (expected == static_cast<uint32_t>(TypeId::STRUCT)) {
-    return actual == static_cast<uint32_t>(TypeId::STRUCT) ||
-           actual == static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT) ||
-           actual == static_cast<uint32_t>(TypeId::NAMED_STRUCT) ||
-           actual == static_cast<uint32_t>(TypeId::NAMED_COMPATIBLE_STRUCT);
+  const TypeId actual_tid = static_cast<TypeId>(actual);
+  const TypeId expected_tid = static_cast<TypeId>(expected);
+  if (is_struct_type(expected_tid)) {
+    return is_struct_type(actual_tid);
   }
-  return actual == expected;
+  if (is_enum_type(expected_tid)) {
+    return is_enum_type(actual_tid);
+  }
+  if (is_ext_type(expected_tid)) {
+    return is_ext_type(actual_tid);
+  }
+  if (is_union_type(expected_tid)) {
+    return is_union_type(actual_tid);
+  }
+  return false;
 }
 
 /// Resolve a declared polymorphic target before materializing the wire type.
