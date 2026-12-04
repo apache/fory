@@ -267,6 +267,9 @@ public final class ReadContext {
             if wireTypeID == .namedEnum {
                 return TypeInfo.skippedEnum()
             }
+            if wireTypeID == .namedUnion {
+                return TypeInfo.skippedUnion()
+            }
             throw ForyError.typeNotRegistered("namespace=\(namespace.value), type=\(typeName.value)")
         case .typedEnum, .typedStruct, .typedExt, .typedUnion:
             let userTypeID = try buffer.readVarUInt32()
@@ -276,10 +279,15 @@ public final class ReadContext {
             if wireTypeID == .typedEnum {
                 return TypeInfo.skippedEnum()
             }
+            if wireTypeID == .typedUnion {
+                return TypeInfo.skippedUnion()
+            }
             throw ForyError.typeNotRegistered("user_type_id=\(userTypeID)")
         case .enumType:
             return TypeInfo.skippedEnum()
-        case .structType, .ext, .union:
+        case .union:
+            return TypeInfo.skippedUnion()
+        case .structType, .ext:
             throw ForyError.typeNotRegistered(
                 "cannot skip UNBOUND non-evolving type \(wireTypeID) without field metadata"
             )
@@ -607,6 +615,9 @@ extension ReadContext {
         }
         if wireTypeID == .namedEnum {
             return TypeInfo.skippedEnum()
+        }
+        if wireTypeID == .namedUnion {
+            return TypeInfo.skippedUnion()
         }
         throw missingDynamicCompatibleOwner(entry.wireTypeMeta)
     }

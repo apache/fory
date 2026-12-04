@@ -85,6 +85,9 @@ def test_go_generator_uses_fory_2_0_type_ids():
     assert "fory.NAMED_ENUM" in content
     assert "fory.TYPED_STRUCT" in content
     assert "fory.NAMED_STRUCT" in content
+    assert "func (Color) ForyEnumMarker() {}" in content
+    assert "func (NamedColor) ForyEnumMarker() {}" in content
+    assert "func (u DemoUnion) ForyUnionCases() []fory.UnionCase {" in content
 
 
 def test_dart_generator_uses_fory_2_0_enum_type_id():

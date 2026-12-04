@@ -49,10 +49,24 @@ type f20NestedLeaf struct {
 
 type f20Role int32
 
+func (f20Role) ForyEnumMarker() {}
+
 const (
 	f20RoleUser f20Role = iota
 	f20RoleAdmin
 )
+
+type f20Balance int64
+type f20Counter uint64
+
+type f20NamedIntAndEnum struct {
+	PosBalance  f20Balance
+	NegBalance  f20Balance
+	BigCounter  f20Counter
+	Role        f20Role
+	BalanceList []f20Balance
+	RoleList    []f20Role
+}
 
 type f20NestedContainer struct {
 	Leaf    f20NestedLeaf
@@ -122,6 +136,26 @@ func (u f20UnionCase) ForyUnionGet() (uint32, any) {
 func (u *f20UnionCase) ForyUnionSet(caseID uint32, value any) {
 	u.caseID = caseID
 	u.value = value
+}
+
+type f20UnboundUnion struct {
+	caseID uint32
+	value  any
+}
+
+func (f20UnboundUnion) ForyUnionMarker() {}
+func (u f20UnboundUnion) ForyUnionGet() (uint32, any) {
+	return u.caseID, u.value
+}
+func (u *f20UnboundUnion) ForyUnionSet(caseID uint32, value any) {
+	u.caseID = caseID
+	u.value = value
+}
+func (f20UnboundUnion) ForyUnionCases() []UnionCase {
+	return []UnionCase{
+		{ID: 0, Type: reflect.TypeOf(int32(0)), TypeID: VARINT32},
+		{ID: 1, Type: reflect.TypeOf(f20NestedLeaf{}), TypeID: COMPATIBLE_STRUCT},
+	}
 }
 
 func TestFory20RootHeaderVersionAndValidation(t *testing.T) {
@@ -490,4 +524,116 @@ func TestFory20UnboundMetaBackRefDistinctTargetsAfterL0Hit(t *testing.T) {
 	require.NoError(t, reader.Deserialize(wireBytes, &out))
 	require.Equal(t, f20Point2D{X: 10, Y: 20}, out.P)
 	require.Equal(t, f20Vector2D{X: 30, Y: 40}, out.V)
+}
+
+func TestFory20NamedIntegersPreserveRangeAlongsideUnregisteredEnum(t *testing.T) {
+	for _, compatible := range []bool{true, false} {
+		writer := New(WithXlang(true), WithCompatible(compatible))
+		reader := New(WithXlang(true), WithCompatible(compatible))
+
+		orig := f20NamedIntAndEnum{
+			PosBalance:  f20Balance(1 << 40),
+			NegBalance:  f20Balance(-1),
+			BigCounter:  f20Counter((uint64(1) << 50) + 12345),
+			Role:        f20RoleAdmin,
+			BalanceList: []f20Balance{f20Balance(-(1 << 45)), f20Balance(-1), f20Balance(1 << 42)},
+			RoleList:    []f20Role{f20RoleUser, f20RoleAdmin},
+		}
+		data, err := writer.Serialize(&orig)
+		require.NoError(t, err)
+
+		var out f20NamedIntAndEnum
+		require.NoError(t, reader.Deserialize(bytes.Clone(data), &out))
+		require.Equal(t, orig, out)
+
+		// Verify root round-trips and wire type IDs distinguish named integers from marked enums.
+		bal := f20Balance(1 << 40)
+		balBytes, err := writer.Serialize(bal)
+		require.NoError(t, err)
+		require.Equal(t, uint8(VARINT64), balBytes[2])
+		var balOut f20Balance
+		require.NoError(t, reader.Deserialize(bytes.Clone(balBytes), &balOut))
+		require.Equal(t, bal, balOut)
+
+		negBal := f20Balance(-1)
+		negBytes, err := writer.Serialize(negBal)
+		require.NoError(t, err)
+		var negOut f20Balance
+		require.NoError(t, reader.Deserialize(bytes.Clone(negBytes), &negOut))
+		require.Equal(t, negBal, negOut)
+
+		roleBytes, err := writer.Serialize(f20RoleAdmin)
+		require.NoError(t, err)
+		require.Equal(t, uint8(ENUM), roleBytes[2])
+		var roleOut f20Role
+		require.NoError(t, reader.Deserialize(bytes.Clone(roleBytes), &roleOut))
+		require.Equal(t, f20RoleAdmin, roleOut)
+
+		// Marked enum with out-of-range ordinal must return a controlled serialization error.
+		invalidRole := f20Role(-1)
+		_, err = writer.Serialize(invalidRole)
+		require.Error(t, err)
+	}
+}
+
+func TestFory20UnboundUnionRoundTrip(t *testing.T) {
+	for _, compatible := range []bool{true, false} {
+		writer := New(WithXlang(true), WithCompatible(compatible))
+		reader := New(WithXlang(true), WithCompatible(compatible))
+
+		primOrig := f20UnboundUnion{caseID: 0, value: int32(-123456)}
+		primBytes, err := writer.Serialize(&primOrig)
+		require.NoError(t, err)
+		// Byte 0: root header, Byte 1: ref flag, Byte 2: wire type id (UNION)
+		require.Equal(t, uint8(UNION), primBytes[2])
+
+		var primOut f20UnboundUnion
+		require.NoError(t, reader.Deserialize(bytes.Clone(primBytes), &primOut))
+		require.Equal(t, primOrig, primOut)
+
+		structOrig := f20UnboundUnion{
+			caseID: 1,
+			value:  f20NestedLeaf{Label: "unbound-union-leaf", Score: 99},
+		}
+		structBytes, err := writer.Serialize(&structOrig)
+		require.NoError(t, err)
+		require.Equal(t, uint8(UNION), structBytes[2])
+
+		var structOut f20UnboundUnion
+		require.NoError(t, reader.Deserialize(bytes.Clone(structBytes), &structOut))
+		require.Equal(t, structOrig, structOut)
+
+		// Dynamic any read must reject an UNBOUND UNION with no registered identity.
+		var dynOut any
+		require.Error(t, reader.Deserialize(bytes.Clone(structBytes), &dynOut))
+
+		// Struct holding an unregistered union field must also round-trip cleanly.
+		type unionHolder struct {
+			Tag   string
+			Value f20UnboundUnion
+		}
+		holderOrig := unionHolder{Tag: "holder", Value: structOrig}
+		holderBytes, err := writer.Serialize(&holderOrig)
+		require.NoError(t, err)
+		var holderOut unionHolder
+		require.NoError(t, reader.Deserialize(bytes.Clone(holderBytes), &holderOut))
+		require.Equal(t, holderOrig, holderOut)
+	}
+
+	// Asymmetric: registered union writer -> unregistered UnionDescriptor reader.
+	regWriter := New(WithXlang(true), WithCompatible(true))
+	require.NoError(t, regWriter.RegisterUnion(
+		f20UnboundUnion{},
+		812,
+		NewUnionSerializer(f20UnboundUnion{}.ForyUnionCases()...),
+	))
+	unregReader := New(WithXlang(true), WithCompatible(true))
+	asymOrig := f20UnboundUnion{caseID: 1, value: f20NestedLeaf{Label: "asym-union", Score: 55}}
+	asymBytes, err := regWriter.Serialize(&asymOrig)
+	require.NoError(t, err)
+	require.Equal(t, uint8(TYPED_UNION), asymBytes[2])
+
+	var asymOut f20UnboundUnion
+	require.NoError(t, unregReader.Deserialize(bytes.Clone(asymBytes), &asymOut))
+	require.Equal(t, asymOrig, asymOut)
 }

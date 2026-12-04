@@ -18,8 +18,15 @@
 package fory
 
 import (
+	"math"
 	"reflect"
 )
+
+// EnumMarker marks Go numeric enum types so unregistered enums serialize as Fory ENUM
+// ordinals rather than ordinary named integer types.
+type EnumMarker interface {
+	ForyEnumMarker()
+}
 
 // enumSerializer serializes Go enum types (which are typically int-based types)
 // For xlang serialization, enums are written as VarUint32Small7 of their ordinal value
@@ -33,9 +40,19 @@ func (s *enumSerializer) WriteData(ctx *WriteContext, value reflect.Value) {
 	var ordinal uint32
 	switch value.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		ordinal = uint32(value.Int())
+		v := value.Int()
+		if v < 0 || v > math.MaxUint32 {
+			ctx.SetError(SerializationErrorf("enum value %d out of uint32 ordinal range", v))
+			return
+		}
+		ordinal = uint32(v)
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		ordinal = uint32(value.Uint())
+		v := value.Uint()
+		if v > math.MaxUint32 {
+			ctx.SetError(SerializationErrorf("enum value %d out of uint32 ordinal range", v))
+			return
+		}
+		ordinal = uint32(v)
 	default:
 		ctx.SetError(SerializationErrorf("enum serializer: unsupported kind %v", value.Kind()))
 		return

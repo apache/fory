@@ -109,6 +109,29 @@ private enum Fory20UnregisteredUnion: Equatable {
     case unknown(UnknownCase)
 }
 
+@ForyUnion
+private enum Fory20NestedOuterUnion: Equatable {
+    case number(Int32)
+    case nested(Fory20UnregisteredUnion)
+    @ForyUnknownCase
+    case unknown(UnknownCase)
+}
+
+@ForyStruct
+private struct Fory20SkipNestedUnionV1: Equatable {
+    @ForyField(id: 1)
+    var removed: Fory20NestedOuterUnion = .number(0)
+
+    @ForyField(id: 2)
+    var kept: String = ""
+}
+
+@ForyStruct
+private struct Fory20SkipNestedUnionV2: Equatable {
+    @ForyField(id: 2)
+    var kept: String = ""
+}
+
 @ForyStruct
 private final class Fory20CycleNode {
     var name: String = ""
@@ -406,4 +429,53 @@ func fory20RegistrationFreezeAfterSuccessAndFailure() throws {
     #expect(throws: ForyError.self) {
         try afterFailure.register(Fory20Vector2D.self, id: 502)
     }
+}
+
+@Test
+func fory20CompatibleSkipNestedUnions() throws {
+    // 1. Unregistered outer union holding an unregistered inner union containing an Int32.
+    let unboundWriter = Fory(config: .init(trackRef: true, compatible: true))
+    let reader = Fory(config: .init(trackRef: true, compatible: true))
+    let unboundInput = Fory20SkipNestedUnionV1(
+        removed: .nested(.number(42)),
+        kept: "after-unbound-nested-union"
+    )
+    let unboundDecoded: Fory20SkipNestedUnionV2 = try reader.deserialize(
+        try unboundWriter.serialize(unboundInput)
+    )
+    #expect(unboundDecoded.kept == "after-unbound-nested-union")
+
+    // 2. Unregistered outer union holding an inner union with an unregistered struct payload.
+    let structPayloadInput = Fory20SkipNestedUnionV1(
+        removed: .nested(.payload(Fory20UnionPayload(tag: "nested", score: 77))),
+        kept: "after-nested-union-struct"
+    )
+    let structPayloadDecoded: Fory20SkipNestedUnionV2 = try reader.deserialize(
+        try unboundWriter.serialize(structPayloadInput)
+    )
+    #expect(structPayloadDecoded.kept == "after-nested-union-struct")
+
+    // 3. TYPED_UNION inner union registered only on the writer.
+    let typedWriter = Fory(config: .init(trackRef: true, compatible: true))
+    try typedWriter.register(Fory20UnregisteredUnion.self, id: 9101)
+    let typedInput = Fory20SkipNestedUnionV1(
+        removed: .nested(.number(123)),
+        kept: "after-typed-nested-union"
+    )
+    let typedDecoded: Fory20SkipNestedUnionV2 = try reader.deserialize(
+        try typedWriter.serialize(typedInput)
+    )
+    #expect(typedDecoded.kept == "after-typed-nested-union")
+
+    // 4. NAMED_UNION inner union registered only on the writer.
+    let namedWriter = Fory(config: .init(trackRef: true, compatible: true))
+    try namedWriter.register(Fory20UnregisteredUnion.self, name: "test.NestedInnerUnion")
+    let namedInput = Fory20SkipNestedUnionV1(
+        removed: .nested(.number(456)),
+        kept: "after-named-nested-union"
+    )
+    let namedDecoded: Fory20SkipNestedUnionV2 = try reader.deserialize(
+        try namedWriter.serialize(namedInput)
+    )
+    #expect(namedDecoded.kept == "after-named-nested-union")
 }

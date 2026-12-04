@@ -1084,6 +1084,122 @@ func (r *TypeResolver) getOrCreateLocalStructTypeInfo(type_ reflect.Type) (*Type
 	return valInfo, nil
 }
 
+func (r *TypeResolver) getOrCreateLocalUnionTypeInfo(type_ reflect.Type) (*TypeInfo, error) {
+	if type_ == nil {
+		return nil, fmt.Errorf("nil type")
+	}
+	typePtr := typePointer(type_)
+	if cachedInfo, ok := r.typePointerCache[typePtr]; ok && cachedInfo.Serializer != nil {
+		return cachedInfo, nil
+	}
+	if info, ok := r.typesInfo[type_]; ok && info.Serializer != nil {
+		r.typePointerCache[typePtr] = info
+		return info, nil
+	}
+
+	isPtr := type_.Kind() == reflect.Ptr
+	baseType := type_
+	if isPtr {
+		baseType = type_.Elem()
+	}
+	if baseType.Kind() != reflect.Struct || !isUnionType(baseType) {
+		return nil, fmt.Errorf("type %s is not a union type", type_)
+	}
+
+	// If base union is already registered or cached, create matching pointer TypeInfo if needed.
+	if baseInfo, ok := r.typesInfo[baseType]; ok && baseInfo.Serializer != nil {
+		r.typePointerCache[typePointer(baseType)] = baseInfo
+		if !isPtr {
+			return baseInfo, nil
+		}
+		ptrSer, ok := r.typeToSerializers[type_]
+		if !ok {
+			ptrSer = &ptrToValueSerializer{valueSerializer: baseInfo.Serializer, valueBytes: int(baseType.Size())}
+			r.typeToSerializers[type_] = ptrSer
+		}
+		ptrInfo := &TypeInfo{
+			Type:            type_,
+			FullNameBytes:   baseInfo.FullNameBytes,
+			PkgPathBytes:    baseInfo.PkgPathBytes,
+			NameBytes:       baseInfo.NameBytes,
+			IsDynamic:       baseInfo.IsDynamic,
+			IsRegistered:    baseInfo.IsRegistered,
+			IdentityKind:    baseInfo.IdentityKind,
+			TypeID:          baseInfo.TypeID,
+			UserTypeID:      baseInfo.UserTypeID,
+			DispatchId:      baseInfo.DispatchId,
+			Serializer:      ptrSer,
+			ValueBytes:      baseInfo.ValueBytes,
+			NeedWriteDef:    baseInfo.NeedWriteDef,
+			NeedWriteRef:    baseInfo.NeedWriteRef,
+			hashValue:       baseInfo.hashValue,
+			localHeaderHash: baseInfo.localHeaderHash,
+			TypeDef:         baseInfo.TypeDef,
+		}
+		r.typesInfo[type_] = ptrInfo
+		r.typePointerCache[typePtr] = ptrInfo
+		return ptrInfo, nil
+	}
+
+	// Lazily materialize local UNBOUND metadata for an unregistered union that describes its cases.
+	// This does NOT mutate dynamic registries (userTypeIdToTypeInfo, namedTypeToTypeInfo,
+	// nsTypeToTypeInfo) and is therefore valid even after registration is frozen.
+	ptrType := reflect.PtrTo(baseType)
+	var desc UnionDescriptor
+	if baseType.Implements(unionDescriptorType) {
+		desc = reflect.Zero(baseType).Interface().(UnionDescriptor)
+	} else if ptrType.Implements(unionDescriptorType) {
+		desc = reflect.New(baseType).Interface().(UnionDescriptor)
+	} else {
+		return nil, fmt.Errorf("union type %s must implement UnionDescriptor or be registered explicitly", baseType)
+	}
+	unionSer := NewUnionSerializer(desc.ForyUnionCases()...)
+	if unionSer.initErr != nil {
+		return nil, unionSer.initErr
+	}
+	ptrSer := &ptrToValueSerializer{valueSerializer: unionSer, valueBytes: int(baseType.Size())}
+
+	valInfo := &TypeInfo{
+		Type:         baseType,
+		TypeID:       uint32(UNION),
+		UserTypeID:   invalidUserTypeID,
+		IdentityKind: IdentityUnbound,
+		IsRegistered: false,
+		Serializer:   unionSer,
+		ValueBytes:   int(baseType.Size()),
+		IsDynamic:    false,
+		DispatchId:   GetDispatchId(baseType),
+		hashValue:    calcTypeHash(baseType),
+		NeedWriteRef: NeedWriteRef(UNION),
+	}
+	ptrInfo := &TypeInfo{
+		Type:         ptrType,
+		TypeID:       uint32(UNION),
+		UserTypeID:   invalidUserTypeID,
+		IdentityKind: IdentityUnbound,
+		IsRegistered: false,
+		Serializer:   ptrSer,
+		ValueBytes:   int(baseType.Size()),
+		IsDynamic:    false,
+		DispatchId:   GetDispatchId(ptrType),
+		hashValue:    calcTypeHash(ptrType),
+		NeedWriteRef: NeedWriteRef(UNION),
+	}
+
+	// Publish value and pointer entries before lazy case initialization can recurse.
+	r.typeToSerializers[baseType] = unionSer
+	r.typeToSerializers[ptrType] = ptrSer
+	r.typesInfo[baseType] = valInfo
+	r.typesInfo[ptrType] = ptrInfo
+	r.typePointerCache[typePointer(baseType)] = valInfo
+	r.typePointerCache[typePointer(ptrType)] = ptrInfo
+
+	if isPtr {
+		return ptrInfo, nil
+	}
+	return valInfo, nil
+}
+
 func primitiveSerializerForType(t reflect.Type) (Serializer, TypeId, bool) {
 	if t == durationType {
 		return durationSerializer{}, DURATION, true
@@ -1182,11 +1298,14 @@ func (r *TypeResolver) getOrCreateTypeInfoByType(type_ reflect.Type) (*TypeInfo,
 		return nil, fmt.Errorf("interface types must be registered explicitly")
 	case reflect.Struct:
 		if isUnionType(type_) {
-			return nil, fmt.Errorf("union type %s must be registered explicitly", type_)
+			return r.getOrCreateLocalUnionTypeInfo(type_)
 		}
 		return r.getOrCreateLocalStructTypeInfo(type_)
 	case reflect.Ptr:
 		elemType := type_.Elem()
+		if elemType.Kind() == reflect.Struct && isUnionType(elemType) {
+			return r.getOrCreateLocalUnionTypeInfo(type_)
+		}
 		if elemType.Kind() == reflect.Struct && !isUnionType(elemType) &&
 			elemType != dateType && elemType != timestampType && elemType != decimalType {
 			return r.getOrCreateLocalStructTypeInfo(type_)
@@ -1453,6 +1572,13 @@ func (r *TypeResolver) getOrCreateLocalTargetTypeInfo(baseType reflect.Type) *Ty
 	}
 	if info := r.getTypeInfoByType(baseType); info != nil {
 		return info
+	}
+	if baseType.Kind() == reflect.Struct && isUnionType(baseType) {
+		info, err := r.getOrCreateLocalUnionTypeInfo(baseType)
+		if err == nil {
+			return info
+		}
+		return nil
 	}
 	if baseType.Kind() == reflect.Struct && !isUnionType(baseType) &&
 		baseType != dateType && baseType != timestampType && baseType != decimalType {
@@ -2494,7 +2620,11 @@ func (r *TypeResolver) createSerializer(type_ reflect.Type, mapInStruct bool) (s
 			return serializer, nil
 		}
 		if isUnionType(type_) {
-			return nil, fmt.Errorf("union type %s must be registered explicitly", type_.String())
+			info, unionErr := r.getOrCreateLocalUnionTypeInfo(type_)
+			if unionErr != nil {
+				return nil, unionErr
+			}
+			return info.Serializer, nil
 		}
 		info, structErr := r.getOrCreateLocalStructTypeInfo(type_)
 		if structErr != nil {
@@ -2714,6 +2844,9 @@ func (r *TypeResolver) resolveAsymmetricTarget(
 	case isUnionTypeId(wireTypeID):
 		if localInfo := r.getTypeInfoByType(baseExpected); localInfo != nil &&
 			localInfo.Serializer != nil && isUnionTypeId(TypeId(localInfo.TypeID)) {
+			return localInfo
+		}
+		if localInfo, unionErr := r.getOrCreateLocalUnionTypeInfo(baseExpected); unionErr == nil && localInfo != nil {
 			return localInfo
 		}
 		err.SetError(DeserializationErrorf("wire union type %d cannot be materialized as %v", wireTypeID, expectedType))

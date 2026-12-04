@@ -601,6 +601,30 @@ public final class TypeInfo: @unchecked Sendable {
         )
     }
 
+    static func skippedUnion() -> TypeInfo {
+        let readUnion: (ReadContext) throws -> Any = { context in
+            try context.readSkippedUnion()
+        }
+        return TypeInfo(
+            serializerTypeID: ObjectIdentifier(TypeInfo.self),
+            targetTypeID: ObjectIdentifier(TypeInfo.self),
+            typeID: .union,
+            userTypeID: nil,
+            identityKind: .unbound,
+            evolving: false,
+            namespace: MetaString.empty(specialChar1: ".", specialChar2: "_"),
+            typeName: MetaString.empty(specialChar1: "$", specialChar2: "_"),
+            typeDefHasUserTypeFields: false,
+            isRefType: false,
+            readDataAlwaysAdvances: true,
+            writer: { _, _ in
+                throw ForyError.invalidData("skipped unknown union cannot be written")
+            },
+            reader: readUnion,
+            compatibleReader: { context, _ in try readUnion(context) }
+        )
+    }
+
     @inline(__always)
     func matches(
         typeID: TypeId,

@@ -1203,16 +1203,23 @@ class StructSerializerGenerator extends BaseSerializerGenerator {
           }
         `;
         break;
-      case TypeId.TYPED_STRUCT:
+      case TypeId.TYPED_STRUCT: {
+        const wireUserTypeId = this.scope.uniqueName("wireUserTypeId");
         bodyStmt = `
           if (${wireTypeId} === ${TypeId.TYPED_STRUCT}) {
-            ${this.builder.reader.readVarUint32Small7()};
+            const ${wireUserTypeId} = ${this.builder.reader.readVarUint32Small7()};
+            if (${wireUserTypeId} !== ${this.typeInfo.userTypeId}) {
+              ${this.builder.typeMetaResolver.throwUserTypeIdMismatch(TypeId.TYPED_STRUCT, this.typeInfo.userTypeId, wireUserTypeId)};
+            }
           } else {
             ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.TYPED_STRUCT, identityKind)};
           }
         `;
         break;
-      case TypeId.NAMED_STRUCT:
+      }
+      case TypeId.NAMED_STRUCT: {
+        const wireNs = this.scope.uniqueName("wireNs");
+        const wireName = this.scope.uniqueName("wireName");
         bodyStmt = `
           if (${wireTypeId} === ${TypeId.NAMED_STRUCT}) {
             ${
@@ -1224,8 +1231,11 @@ class StructSerializerGenerator extends BaseSerializerGenerator {
                     "serializer",
                   )};`
                 : `
-                  ${this.builder.metaStringResolver.readNamespace()};
-                  ${this.builder.metaStringResolver.readTypeName()};
+                  const ${wireNs} = ${this.builder.metaStringResolver.readNamespace()};
+                  const ${wireName} = ${this.builder.metaStringResolver.readTypeName()};
+                  if (${wireNs} !== ${CodecBuilder.sourceString(this.typeInfo.namespace)} || ${wireName} !== ${CodecBuilder.sourceString(this.typeInfo.typeName)}) {
+                    ${this.builder.typeMetaResolver.throwNamedTypeMismatch(TypeId.NAMED_STRUCT, this.typeInfo.namespace, this.typeInfo.typeName, wireNs, wireName)};
+                  }
                 `
             }
           } else {
@@ -1233,6 +1243,7 @@ class StructSerializerGenerator extends BaseSerializerGenerator {
           }
         `;
         break;
+      }
       default:
         break;
     }

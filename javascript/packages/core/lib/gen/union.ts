@@ -291,16 +291,23 @@ class UnionSerializerGenerator extends BaseSerializerGenerator {
           }
         `;
         break;
-      case TypeId.TYPED_UNION:
+      case TypeId.TYPED_UNION: {
+        const wireUserTypeId = this.scope.uniqueName("wireUserTypeId");
         bodyStmt = `
           if (${wireTypeId} === ${TypeId.TYPED_UNION}) {
-            ${this.builder.reader.readVarUint32Small7()};
+            const ${wireUserTypeId} = ${this.builder.reader.readVarUint32Small7()};
+            if (${wireUserTypeId} !== ${this.typeInfo.userTypeId}) {
+              ${this.builder.typeMetaResolver.throwUserTypeIdMismatch(TypeId.TYPED_UNION, this.typeInfo.userTypeId, wireUserTypeId)};
+            }
           } else {
             ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.TYPED_UNION, identityKind)};
           }
         `;
         break;
-      case TypeId.NAMED_UNION:
+      }
+      case TypeId.NAMED_UNION: {
+        const wireNs = this.scope.uniqueName("wireNs");
+        const wireName = this.scope.uniqueName("wireName");
         bodyStmt = `
           if (${wireTypeId} === ${TypeId.NAMED_UNION}) {
             ${
@@ -311,8 +318,11 @@ class UnionSerializerGenerator extends BaseSerializerGenerator {
                     this.typeInfo.typeName,
                   )};`
                 : `
-                  ${this.builder.metaStringResolver.readNamespace()};
-                  ${this.builder.metaStringResolver.readTypeName()};
+                  const ${wireNs} = ${this.builder.metaStringResolver.readNamespace()};
+                  const ${wireName} = ${this.builder.metaStringResolver.readTypeName()};
+                  if (${wireNs} !== ${CodecBuilder.sourceString(this.typeInfo.namespace)} || ${wireName} !== ${CodecBuilder.sourceString(this.typeInfo.typeName)}) {
+                    ${this.builder.typeMetaResolver.throwNamedTypeMismatch(TypeId.NAMED_UNION, this.typeInfo.namespace, this.typeInfo.typeName, wireNs, wireName)};
+                  }
                 `
             }
           } else {
@@ -320,6 +330,7 @@ class UnionSerializerGenerator extends BaseSerializerGenerator {
           }
         `;
         break;
+      }
     }
     return `
       const ${wireTypeId} = ${this.builder.reader.readUint8()};

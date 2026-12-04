@@ -492,6 +492,8 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
             const_name = f"{type_name}{self.to_pascal_case(stripped_name)}"
             lines.append(f"\t{const_name} {type_name} = {value.value}")
         lines.append(")")
+        lines.append("")
+        lines.append(f"func ({type_name}) ForyEnumMarker() {{}}")
 
         return lines
 
@@ -616,6 +618,19 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
         lines.append("")
 
         lines.append(f"func (u {type_name}) ForyUnionMarker() {{}}")
+        lines.append("")
+        cases = []
+        for field in union.fields:
+            type_expr = self.get_union_case_reflect_type_expr(field, parent_stack)
+            type_id_expr = self.get_union_case_type_id_expr(field, parent_stack)
+            spec_expr = self.get_union_case_type_spec_expr(field, parent_stack)
+            spec_field = f", Spec: {spec_expr}" if spec_expr is not None else ""
+            cases.append(
+                f"fory.UnionCase{{ID: {field.number}, Type: {type_expr}, TypeID: {type_id_expr}{spec_field}}}"
+            )
+        lines.append(f"func (u {type_name}) ForyUnionCases() []fory.UnionCase {{")
+        lines.append(f"\treturn []fory.UnionCase{{{', '.join(cases)}}}")
+        lines.append("}")
         lines.append("")
         lines.append(
             f"func (u {type_name}) ForyUnionGet() (uint32, any) {{ return uint32(u.case_), u.value }}"

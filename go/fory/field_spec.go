@@ -919,6 +919,9 @@ func inferPackedElementTypeSpec(goType reflect.Type) (*TypeSpec, bool) {
 	if goType == durationType {
 		return NewSimpleTypeSpec(DURATION), true
 	}
+	if !isBuiltinPrimitiveElem(goType) {
+		return nil, false
+	}
 	switch goType.Kind() {
 	case reflect.Bool:
 		return NewSimpleTypeSpec(BOOL), true

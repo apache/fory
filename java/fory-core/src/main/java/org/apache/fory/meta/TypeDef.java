@@ -26,7 +26,6 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -556,43 +555,74 @@ public class TypeDef implements Serializable {
         fieldIdToDescriptorMap.put(fieldId, descriptor);
       }
     }
-    Map<String, Integer> unboundRemoteLayerIndex = null;
+    Map<String, UnboundLayerAlignment> unboundLayerAlignments = null;
     List<String> localLayerNames = null;
-    Map<String, List<Descriptor>> localDescriptorsBySimpleName = null;
     IdentityHashMap<Descriptor, Boolean> matchedUnboundDescriptors = null;
     if (!isXlang) {
+      boolean hasUnboundLayer = false;
       for (FieldInfo fi : fieldsInfo) {
         if (fi.getDefinedClass().startsWith(UNBOUND_LAYER_PREFIX)) {
-          if (unboundRemoteLayerIndex == null) {
-            unboundRemoteLayerIndex = new LinkedHashMap<>();
-          }
-          unboundRemoteLayerIndex.putIfAbsent(fi.getDefinedClass(), unboundRemoteLayerIndex.size());
+          hasUnboundLayer = true;
+          break;
         }
       }
-      if (unboundRemoteLayerIndex != null) {
+      if (hasUnboundLayer) {
+        List<String> remoteLayers = new ArrayList<>();
+        for (FieldInfo fi : fieldsInfo) {
+          String dc = fi.getDefinedClass();
+          if (remoteLayers.isEmpty() || !remoteLayers.get(remoteLayers.size() - 1).equals(dc)) {
+            remoteLayers.add(dc);
+          }
+        }
         Map<String, Boolean> declaringClassSet = new HashMap<>();
         for (Descriptor d : fieldDescriptors) {
           declaringClassSet.put(d.getDeclaringClass(), Boolean.TRUE);
         }
         localLayerNames = new ArrayList<>();
+        Map<String, Integer> localLayerIndexMap = new HashMap<>();
         for (Class<?> clz : ReflectionUtils.getAllClasses(cls, true)) {
           if (declaringClassSet.containsKey(clz.getName())) {
+            localLayerIndexMap.put(clz.getName(), localLayerNames.size());
             localLayerNames.add(clz.getName());
           }
         }
         if (localLayerNames.isEmpty()) {
+          localLayerIndexMap.put(cls.getName(), 0);
           localLayerNames.add(cls.getName());
         }
-        localDescriptorsBySimpleName = new HashMap<>();
-        // Store closest-to-leaf first so fallback resolves child fields before shadowed super
-        // fields when inheritance depth evolved.
-        for (int idx = localLayerNames.size() - 1; idx >= 0; idx--) {
-          String layerName = localLayerNames.get(idx);
-          for (Descriptor d : fieldDescriptors) {
-            if (d.getDeclaringClass().equals(layerName)) {
-              localDescriptorsBySimpleName
-                  .computeIfAbsent(d.getName(), k -> new ArrayList<>())
-                  .add(d);
+        // Align the full remote layer sequence against local layers using registered/named layers
+        // as monotonic anchors so anonymous layers between anchors stay bound to their own segment.
+        int remoteCount = remoteLayers.size();
+        int localCount = localLayerNames.size();
+        List<int[]> anchors = new ArrayList<>();
+        anchors.add(new int[] {-1, -1});
+        int prevLocalAnchor = -1;
+        for (int r = 0; r < remoteCount; r++) {
+          String remoteLayer = remoteLayers.get(r);
+          if (!remoteLayer.startsWith(UNBOUND_LAYER_PREFIX)) {
+            Integer localIdx = localLayerIndexMap.get(remoteLayer);
+            if (localIdx != null && localIdx > prevLocalAnchor) {
+              anchors.add(new int[] {r, localIdx});
+              prevLocalAnchor = localIdx;
+            }
+          }
+        }
+        anchors.add(new int[] {remoteCount, localCount});
+        unboundLayerAlignments = new HashMap<>();
+        for (int a = 0; a < anchors.size() - 1; a++) {
+          int rStart = anchors.get(a)[0] + 1;
+          int rEnd = anchors.get(a + 1)[0];
+          int lStart = anchors.get(a)[1] + 1;
+          int lEnd = anchors.get(a + 1)[1];
+          int rLen = rEnd - rStart;
+          int lLen = lEnd - lStart;
+          boolean exact = rLen == lLen;
+          for (int r = rStart; r < rEnd; r++) {
+            String remoteLayer = remoteLayers.get(r);
+            if (remoteLayer.startsWith(UNBOUND_LAYER_PREFIX)) {
+              int localIdx = exact ? (lStart + (r - rStart)) : (lEnd - (rEnd - r));
+              unboundLayerAlignments.put(
+                  remoteLayer, new UnboundLayerAlignment(localIdx, lStart, lEnd, exact));
             }
           }
         }
@@ -617,33 +647,34 @@ public class TypeDef implements Serializable {
       } else {
         String fieldName = fieldInfo.getFieldName();
         String definedClass = fieldInfo.getDefinedClass();
-        if (unboundRemoteLayerIndex != null && definedClass.startsWith(UNBOUND_LAYER_PREFIX)) {
-          int remoteIdx = unboundRemoteLayerIndex.get(definedClass);
-          int remoteCount = unboundRemoteLayerIndex.size();
-          int localCount = localLayerNames.size();
-          int localIdx =
-              remoteCount == localCount ? remoteIdx : (localCount - (remoteCount - remoteIdx));
+        if (unboundLayerAlignments != null && definedClass.startsWith(UNBOUND_LAYER_PREFIX)) {
+          UnboundLayerAlignment alignment = unboundLayerAlignments.get(definedClass);
           descriptor = null;
-          if (localIdx >= 0 && localIdx < localCount) {
-            Descriptor candidate =
-                descriptorsMap.get(localLayerNames.get(localIdx) + "." + fieldName);
-            if (candidate != null && !matchedUnboundDescriptors.containsKey(candidate)) {
-              descriptor = candidate;
+          if (alignment != null) {
+            if (alignment.localIdx >= alignment.segmentLocalStart
+                && alignment.localIdx < alignment.segmentLocalEnd) {
+              Descriptor candidate =
+                  descriptorsMap.get(localLayerNames.get(alignment.localIdx) + "." + fieldName);
+              if (candidate != null && !matchedUnboundDescriptors.containsKey(candidate)) {
+                descriptor = candidate;
+              }
             }
-          }
-          if (descriptor == null && remoteCount != localCount) {
-            List<Descriptor> candidates = localDescriptorsBySimpleName.get(fieldName);
-            if (candidates != null) {
-              for (Descriptor candidate : candidates) {
-                if (!matchedUnboundDescriptors.containsKey(candidate)) {
+            if (descriptor == null && !alignment.exactSegment) {
+              // Search closest-to-leaf first within the anchor-bounded local segment only.
+              for (int idx = alignment.segmentLocalEnd - 1;
+                  idx >= alignment.segmentLocalStart;
+                  idx--) {
+                Descriptor candidate =
+                    descriptorsMap.get(localLayerNames.get(idx) + "." + fieldName);
+                if (candidate != null && !matchedUnboundDescriptors.containsKey(candidate)) {
                   descriptor = candidate;
                   break;
                 }
               }
             }
-          }
-          if (descriptor != null) {
-            matchedUnboundDescriptors.put(descriptor, Boolean.TRUE);
+            if (descriptor != null) {
+              matchedUnboundDescriptors.put(descriptor, Boolean.TRUE);
+            }
           }
         } else {
           // Match the wire declaring-class name before any compatibility fallback attempts to
@@ -816,5 +847,20 @@ public class TypeDef implements Serializable {
     // schema identity to rebuild descriptor order; only root field ownership is rewritten so local
     // field matching by declaring class keeps the existing target-class semantics.
     return new TypeDef(classSpec, fieldInfos, id, encoded);
+  }
+
+  private static final class UnboundLayerAlignment {
+    final int localIdx;
+    final int segmentLocalStart;
+    final int segmentLocalEnd;
+    final boolean exactSegment;
+
+    UnboundLayerAlignment(
+        int localIdx, int segmentLocalStart, int segmentLocalEnd, boolean exactSegment) {
+      this.localIdx = localIdx;
+      this.segmentLocalStart = segmentLocalStart;
+      this.segmentLocalEnd = segmentLocalEnd;
+      this.exactSegment = exactSegment;
+    }
   }
 }
