@@ -610,19 +610,20 @@ public class TypeDef implements Serializable {
         anchors.add(new int[] {remoteCount, localCount});
         unboundLayerAlignments = new HashMap<>();
         for (int a = 0; a < anchors.size() - 1; a++) {
-          int rStart = anchors.get(a)[0] + 1;
-          int rEnd = anchors.get(a + 1)[0];
-          int lStart = anchors.get(a)[1] + 1;
-          int lEnd = anchors.get(a + 1)[1];
-          int rLen = rEnd - rStart;
-          int lLen = lEnd - lStart;
-          boolean exact = rLen == lLen;
-          for (int r = rStart; r < rEnd; r++) {
+          int remoteStart = anchors.get(a)[0] + 1;
+          int remoteEnd = anchors.get(a + 1)[0];
+          int localStart = anchors.get(a)[1] + 1;
+          int localEnd = anchors.get(a + 1)[1];
+          int remoteLen = remoteEnd - remoteStart;
+          int localLen = localEnd - localStart;
+          boolean exact = remoteLen == localLen;
+          for (int r = remoteStart; r < remoteEnd; r++) {
             String remoteLayer = remoteLayers.get(r);
             if (remoteLayer.startsWith(UNBOUND_LAYER_PREFIX)) {
-              int localIdx = exact ? (lStart + (r - rStart)) : (lEnd - (rEnd - r));
+              int localIdx =
+                  exact ? (localStart + (r - remoteStart)) : (localEnd - (remoteEnd - r));
               unboundLayerAlignments.put(
-                  remoteLayer, new UnboundLayerAlignment(localIdx, lStart, lEnd, exact));
+                  remoteLayer, new UnboundLayerAlignment(localIdx, localStart, localEnd, exact));
             }
           }
         }
