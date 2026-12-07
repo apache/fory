@@ -52,20 +52,23 @@ class User:
     age: pyfory.Int32
 
 
-fory = pyfory.Fory(xlang=True, ref=True)
-fory.register(User, type_id=1)
+fory = pyfory.Fory()
 
 data = fory.serialize(User("Alice", 30))
-decoded = fory.deserialize(data)
+decoded = fory.deserialize(data, User)
 print(decoded)
 ```
+
+Passing a target type (`User`, `List[User]`, `Dict[str, User]`, and similar typed containers)
+deserializes concrete models without registering them; see
+[type registration](../object-serialization/python/type-registration.md) when using polymorphic
+fields, untyped reads, custom serializers, or non-dataclass native types.
 
 Use [xlang mode](../object-serialization/python/basic-serialization.md#cross-language-interoperability) for cross-language
 data. Use [native mode](../object-serialization/python/native.md) for Python-only
 objects, including Python callables and serialization hooks. Continue with the
-[Python guide](../object-serialization/python/index.md),
-[configuration](../object-serialization/python/configuration.md), and
-[type registration](../object-serialization/python/type-registration.md).
+[Python guide](../object-serialization/python/index.md) and
+[configuration](../object-serialization/python/configuration.md).
 
 ## Other Capabilities
 

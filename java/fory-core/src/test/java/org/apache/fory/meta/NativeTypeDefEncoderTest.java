@@ -575,7 +575,7 @@ public class NativeTypeDefEncoderTest {
             .build();
     MemoryBuffer body = MemoryBuffer.newHeapBuffer(3);
     body.writeByte(NativeTypeDefEncoder.nativeKindCode(Types.NAMED_STRUCT) << 4);
-    body.writeVarUInt32Small7(0);
+    body.writeVarUInt32Small7(Types.IDENTITY_BY_NAME);
     body.writeByte(0b11);
     MemoryBuffer encoded = NativeTypeDefEncoder.prependHeader(body, false);
 
@@ -584,6 +584,26 @@ public class NativeTypeDefEncoderTest {
             DeserializationException.class,
             () -> TypeDef.readTypeDef(fory.getTypeResolver(), encoded));
     Assert.assertTrue(exception.getMessage().contains("namespace encoding"));
+  }
+
+  @Test
+  public void testRejectsReservedIdentityKind() {
+    Fory xlang = Fory.builder().withXlang(true).withCompatible(true).build();
+    MemoryBuffer xlangBody = MemoryBuffer.newHeapBuffer(4);
+    xlangBody.writeByte((byte) (0b1000_0000 | (0b11 << 5)));
+    MemoryBuffer xlangTypeDef = NativeTypeDefEncoder.prependHeader(xlangBody, false);
+    Assert.assertThrows(
+        DeserializationException.class,
+        () -> TypeDef.readTypeDef(xlang.getTypeResolver(), xlangTypeDef));
+
+    Fory nativeFory = Fory.builder().withXlang(false).withCompatible(true).build();
+    MemoryBuffer nativeBody = MemoryBuffer.newHeapBuffer(4);
+    nativeBody.writeByte(NativeTypeDefEncoder.nativeKindCode(Types.COMPATIBLE_STRUCT) << 4);
+    nativeBody.writeVarUInt32Small7(0b11);
+    MemoryBuffer nativeTypeDef = NativeTypeDefEncoder.prependHeader(nativeBody, false);
+    Assert.assertThrows(
+        DeserializationException.class,
+        () -> TypeDef.readTypeDef(nativeFory.getTypeResolver(), nativeTypeDef));
   }
 
   @Test
@@ -598,7 +618,7 @@ public class NativeTypeDefEncoderTest {
     for (int extendedSize : new int[] {-1, Integer.MAX_VALUE}) {
       MemoryBuffer body = MemoryBuffer.newHeapBuffer(8);
       body.writeByte(NativeTypeDefEncoder.nativeKindCode(Types.NAMED_STRUCT) << 4);
-      body.writeVarUInt32Small7(0);
+      body.writeVarUInt32Small7(Types.IDENTITY_BY_NAME);
       body.writeByte(NativeTypeDefEncoder.BIG_NAME_THRESHOLD << 2);
       body.writeVarUInt32Small7(extendedSize);
       MemoryBuffer encoded = NativeTypeDefEncoder.prependHeader(body, false);
@@ -622,9 +642,9 @@ public class NativeTypeDefEncoderTest {
             .build();
     for (int extendedSize : new int[] {-1, Integer.MAX_VALUE}) {
       MemoryBuffer body = MemoryBuffer.newHeapBuffer(16);
-      body.writeByte(NativeTypeDefEncoder.nativeKindCode(Types.STRUCT) << 4);
-      body.writeVarUInt32Small7(3);
-      body.writeUInt8(Types.STRUCT);
+      body.writeByte(NativeTypeDefEncoder.nativeKindCode(Types.TYPED_STRUCT) << 4);
+      body.writeVarUInt32Small7((1 << 2) | Types.IDENTITY_BY_ID);
+      body.writeUInt8(Types.TYPED_STRUCT);
       body.writeVarUInt32(0);
       body.writeByte(7 << 4);
       body.writeVarUInt32Small7(extendedSize);

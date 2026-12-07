@@ -22,7 +22,27 @@ package org.apache.fory.kotlin
 import org.apache.fory.BaseFory
 import org.apache.fory.Fory
 import org.apache.fory.ForyModule
+import org.apache.fory.memory.MemoryBuffer
+import org.apache.fory.reflect.TypeRef
 import org.apache.fory.serializer.kotlin.KotlinSerializers
+
+public inline fun <reified T> BaseFory.deserialize(bytes: ByteArray): T {
+  val raw = T::class.java
+  return if (raw.typeParameters.isEmpty()) {
+    deserialize(bytes, raw)
+  } else {
+    deserialize(bytes, object : TypeRef<T>() {})
+  }
+}
+
+public inline fun <reified T> BaseFory.deserialize(buffer: MemoryBuffer): T {
+  val raw = T::class.java
+  return if (raw.typeParameters.isEmpty()) {
+    deserialize(buffer, raw)
+  } else {
+    deserialize(buffer, object : TypeRef<T>() {})
+  }
+}
 
 public inline fun <reified T : Any> BaseFory.register() {
   registerKotlin(this, T::class.java, null, null, null, null)

@@ -50,13 +50,10 @@ case class User(id: Long, name: String)
 
 object ScalaExample {
   def main(args: Array[String]): Unit = {
-    val fory: Fory = ForyScala.builder()
-      .withXlang(true)
-      .build()
-    fory.register(classOf[User], 1)
+    val fory: Fory = ForyScala.builder().build()
 
     val bytes = fory.serialize(User(1, "Alice"))
-    val decoded = fory.deserialize(bytes).asInstanceOf[User]
+    val decoded = fory.deserialize(bytes, classOf[User])
     println(decoded.name)
   }
 }
@@ -65,6 +62,11 @@ object ScalaExample {
 ```bash
 sbt run
 ```
+
+In Scala 3, `import org.apache.fory.scala.deserialize` also provides `fory.deserialize[User](bytes)`.
+Passing a target type works without registering types; see
+[type registration](../object-serialization/java/type-registration.md) when using polymorphic
+fields, untyped reads, custom serializers, or special native classes.
 
 Use xlang mode when a peer uses a different Fory implementation family; use native mode for data
 within the JVM Fory implementation family. Continue with

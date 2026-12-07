@@ -906,7 +906,7 @@ public class ObjectStreamSerializer extends AbstractObjectSerializer {
             buildFieldInfoFromObjectStreamClass(typeResolver, objectStreamClass, type);
         layerTypeDef =
             NativeTypeDefEncoder.buildTypeDefWithFieldInfos(
-                (ClassResolver) typeResolver, type, fieldInfos);
+                (ClassResolver) typeResolver, type, fieldInfos, false);
       } else {
         // Fallback when ObjectStreamClass is not available (e.g., GraalVM native image)
         layerTypeDef = typeResolver.getTypeDef(type, false);

@@ -58,50 +58,69 @@ func (e Error) Error() string   { return e.message }
 
 **Error**: `unknown type encountered`
 
-**Cause**: Type not registered before serialization/deserialization.
+**Cause**: Deserializing an unregistered struct, unmarked enum, or union into a dynamic `any`/interface target, receiving a wire type ID or name that is not registered on the reader during a dynamic read, or using an unregistered extension type.
 
-**Solution**:
+**Solutions**:
+
+1. **Deserialize into a concrete target pointer** (no registration needed for structs, `fory.EnumMarker` enums, and `fory.UnionDescriptor` unions):
 
 ```go
 f := fory.New()
-
-// Register type before use
-f.RegisterStruct(User{}, 1)
-
-// Now serialization works
 data, _ := f.Serialize(&User{ID: 1})
+
+var user User
+_ = f.Deserialize(data, &user)
 ```
+
+2. **Register concrete types upfront** before the first root operation when deserializing into `any`, Go interfaces, or extension types:
+
+```go
+f := fory.New()
+_ = f.RegisterStruct(User{}, 1)
+
+data, _ := f.Serialize(&User{ID: 1})
+var out any
+_ = f.Deserialize(data, &out)
+```
+
+### ErrRegistrationFrozen
+
+**Error**: `fory: registration is frozen after serialization or deserialization has started`
+
+**Cause**: Calling `RegisterStruct`, `RegisterStructByName`, `RegisterEnum`, `RegisterEnumByName`, `RegisterUnion`, `RegisterUnionByName`, `RegisterExtension`, or `RegisterExtensionByName` after the first root serialization or deserialization call on that instance (even if that first operation failed).
+
+**Solution**: Complete all required registrations right after calling `fory.New(...)` or `threadsafe.New(...)`, before the first `Serialize`, `Deserialize`, `Marshal`, or `Unmarshal` call.
 
 ### ErrKindTypeMismatch
 
 **Error**: `type mismatch: expected X, got Y`
 
-**Cause**: Serialized data has different type than expected.
+**Cause**: Serialized data has a different type kind than the target, or peers performing registered dynamic reads disagree on type IDs.
 
 **Solutions**:
 
 1. **Use correct target type**:
 
 ```go
-// Wrong: Deserializing User into Order
+// Wrong: Deserializing a primitive or incompatible type into Order
 var order Order
-f.Deserialize(userData, &order)  // Error!
+_ = f.Deserialize(intData, &order)  // Error!
 
 // Correct
 var user User
-f.Deserialize(userData, &user)
+_ = f.Deserialize(userData, &user)
 ```
 
-2. **Ensure consistent registration**:
+2. **Ensure consistent registration when using dynamic/interface reads**:
 
 ```go
 // Serializer
 f1 := fory.New()
-f1.RegisterStruct(User{}, 1)
+_ = f1.RegisterStruct(User{}, 1)
 
-// Deserializer - must use same ID
+// Deserializer - must use same ID for dynamic reads
 f2 := fory.New()
-f2.RegisterStruct(User{}, 1)  // Same ID!
+_ = f2.RegisterStruct(User{}, 1)
 ```
 
 ### ErrKindHashMismatch
@@ -275,9 +294,9 @@ Ensure the same field IDs are used across all languages for corresponding fields
 
 ### Name Registration Mismatch
 
-**Symptom**: `unknown type` in other languages.
+**Symptom**: `unknown type` when a peer reads dynamically or polymorphically.
 
-**Solution**: Use identical names:
+**Solution**: Deserialize into concrete target types where possible, or register identical names on every peer for dynamic/polymorphic reads:
 
 ```go
 // Go
@@ -357,7 +376,7 @@ ENABLE_FORY_DEBUG_OUTPUT=1 go test ./...
 ```go
 data, _ := f.Serialize(value)
 fmt.Printf("Serialized %d bytes\n", len(data))
-fmt.Printf("Header: %x\n", data[:4])  // Magic + flags
+fmt.Printf("Header: 0x%02x\n", data[0])
 ```
 
 ### Check Type Registration
@@ -391,7 +410,6 @@ for i := 0; i < t.NumField(); i++ {
 ```go
 func TestRoundTrip(t *testing.T) {
     f := fory.New()
-    f.RegisterStruct(User{}, 1)
 
     original := &User{ID: 1, Name: "Alice"}
 
@@ -419,15 +437,14 @@ FORY_GO_JAVA_CI=1 mvn test -Dtest=org.apache.fory.xlang.GoXlangTest
 ```go
 func TestSchemaEvolution(t *testing.T) {
     f1 := fory.New()
-    f1.RegisterStruct(UserV1{}, 1)
 
-    data, _ := f1.Serialize(&UserV1{ID: 1, Name: "Alice"})
+    data, err := f1.Serialize(&UserV1{ID: 1, Name: "Alice"})
+    require.NoError(t, err)
 
     f2 := fory.New()
-    f2.RegisterStruct(UserV2{}, 1)
 
     var result UserV2
-    err := f2.Deserialize(data, &result)
+    err = f2.Deserialize(data, &result)
     require.NoError(t, err)
 }
 ```

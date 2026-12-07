@@ -25,6 +25,27 @@ import 'package:fory/src/serializer/serializer.dart';
 enum GeneratedTypeKind { enumType, struct }
 
 @internal
+final class RootContainerSpec {
+  final Type containerType;
+  final int containerTypeId;
+  final Type elementType;
+  final bool elementNullable;
+  final Type? keyType;
+  final int? keyTypeId;
+  final Object Function(Object raw) castContainer;
+
+  const RootContainerSpec({
+    required this.containerType,
+    required this.containerTypeId,
+    required this.elementType,
+    required this.elementNullable,
+    this.keyType,
+    this.keyTypeId,
+    required this.castContainer,
+  });
+}
+
+@internal
 final class GeneratedTypeEntry {
   final GeneratedTypeKind kind;
   final Serializer<Object?> Function() serializerFactory;
@@ -33,6 +54,7 @@ final class GeneratedTypeEntry {
   final bool usesNestedTypeDefinitions;
   final bool readDataAlwaysAdvances;
   final List<FieldInfo> fields;
+  final List<RootContainerSpec> rootContainers;
 
   const GeneratedTypeEntry({
     required this.kind,
@@ -42,6 +64,7 @@ final class GeneratedTypeEntry {
     this.usesNestedTypeDefinitions = true,
     this.readDataAlwaysAdvances = false,
     this.fields = const <FieldInfo>[],
+    this.rootContainers = const <RootContainerSpec>[],
   });
 }
 

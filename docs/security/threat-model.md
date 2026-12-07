@@ -43,14 +43,15 @@ authentication, authorization, deadlines, retries, and transport lifecycle.
 Fory's primary security boundary is encoded bytes or streams passed to
 deserialization APIs from untrusted or partially trusted sources. The embedding
 application owns where those bytes come from and which Fory configuration,
-registered types, schemas, and policies are used to read them.
+declared target types, registered types, schemas, and policies are used to read
+them.
 
 The adversary model for untrusted deserialization is a sender that can craft
 encoded bytes or stream behavior presented to a Fory read API. It does not assume
-the sender can change the embedding application's Fory configuration, registered
-type set, `TypeChecker` or equivalent allow-list policy, schema definitions,
-classloader, or other active policy objects unless the application itself exposes
-those controls.
+the sender can change the embedding application's Fory configuration, declared
+target types, registered type set, `TypeChecker` or equivalent allow-list policy,
+schema definitions, classloader, or other active policy objects unless the
+application itself exposes those controls.
 
 Fory security boundaries include:
 
@@ -64,13 +65,25 @@ Fory security boundaries include:
 - Cleanup boundaries, where state created during a failed root operation must
   not leak into later operations.
 
+Explicitly selecting a static target type at a deserialization call—together with
+its statically declared field, container, array, map, and union-case closure—is an
+application authorization boundary alongside explicit type registration and
+`TypeChecker` or allow-list policies. Unbound wire types are accepted only under
+an explicitly authorized static target closure (or during compatible skip of a
+removed field) and are rejected for untyped or dynamic reads; they never populate
+dynamic ID or name registries. In Java and Python native strict modes, static
+target authorization permits unregistered ordinary data classes (POJOs, records,
+dataclasses, enums, unions) while continuing to enforce `DisallowedList` and
+requiring explicit registration for non-data classes such as proxies, lambdas,
+`Externalizable`, custom JDK serialization hooks, and arbitrary Python callables.
+
 Runtime serializer code generation and JIT compilation are not paths for
 executing encoded input. They operate on types and schemas after the active
-registration check, `TypeChecker`, schema check, or policy check has accepted the
-type surface. When class registration is disabled, `TypeChecker` or an
-equivalent allow-list policy is the relevant gate. Generated serializer code is
-derived from checked type descriptors rather than from attacker-controlled byte
-contents.
+static target authorization, registration check, `TypeChecker`, schema check, or
+policy check has accepted the type surface. When class registration is disabled,
+`TypeChecker` or an equivalent allow-list policy is the relevant gate. Generated
+serializer code is derived from checked type descriptors rather than from
+attacker-controlled byte contents.
 
 The `foryc` schema compiler is a build-time tool and is not invoked by runtime
 serialization or deserialization. Schema files and their package, namespace,
@@ -113,8 +126,8 @@ Applications are responsible for:
   deserialization mode.
 - Keeping class or type registration enabled for untrusted data unless another
   explicit Fory policy owns the accepted type surface.
-- Registering only types and serializers that are safe for the application's
-  trust boundary.
+- Selecting declared target types and registering only types and serializers that
+  are safe for the application's trust boundary.
 - Configuring depth and resource limits for the largest data shape the
   application intends to accept.
 - Treating cross-language peers and schemas as part of the application's trust

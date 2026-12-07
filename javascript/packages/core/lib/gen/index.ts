@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { TypeId, Serializer } from "../type";
+import { TypeId, TypeIdentityKind, Serializer } from "../type";
 import { containerDeclaresElementTypes, TypeInfo } from "../typeInfo";
 import { CodegenRegistry } from "./router";
 import { CodecBuilder } from "./builder";
@@ -116,58 +116,72 @@ export class Gen {
     return ser && ser._initialized;
   }
 
-  private traversalContainer(typeInfo: TypeInfo) {
+  private traversalContainer(typeInfo: TypeInfo, visiting = new Set<TypeInfo>()) {
     if (TypeId.userDefinedType(typeInfo.typeId)) {
       if (this.isFullyGenerated(typeInfo)) {
         return;
       }
-      const options = typeInfo.options;
+      const allowDynamicRegistration = this.regOptions.allowDynamicRegistration !== false;
+      if (!allowDynamicRegistration && typeInfo.identityKind !== TypeIdentityKind.UNBOUND) {
+        throw new Error(
+          `Type ${typeInfo.named || typeInfo.userTypeId} must be registered before first use`,
+        );
+      }
+      const owner = typeInfo.schemaOwner;
+      if (visiting.has(owner)) {
+        return;
+      }
+      visiting.add(owner);
+      const options = owner.options;
       const unionType =
-        typeInfo.typeId === TypeId.UNION ||
-        typeInfo.typeId === TypeId.TYPED_UNION ||
-        typeInfo.typeId === TypeId.NAMED_UNION;
+        owner.typeId === TypeId.UNION ||
+        owner.typeId === TypeId.TYPED_UNION ||
+        owner.typeId === TypeId.NAMED_UNION;
       if (unionType && options?.cases && Object.keys(options.cases).length > 0) {
-        this.register(typeInfo);
+        owner.freeze();
+        this.register(owner);
         Object.values(options.cases).forEach((x) => {
-          this.traversalContainer(x);
+          this.traversalContainer(x, visiting);
         });
-        this.register(typeInfo, this.generate(typeInfo));
+        this.register(owner, this.generate(owner));
         return;
       } else if (options?.props && Object.keys(options.props).length > 0) {
-        this.register(typeInfo);
+        owner.freeze();
+        this.register(owner);
         Object.values(options.props).forEach((x) => {
-          this.traversalContainer(x);
+          this.traversalContainer(x, visiting);
         });
-        this.register(typeInfo, this.generate(typeInfo));
+        this.register(owner, this.generate(owner));
       } else if (
-        !this.isRegistered(typeInfo) &&
-        (TypeId.structType(typeInfo.typeId) || TypeId.extType(typeInfo.typeId))
+        !this.isRegistered(owner) &&
+        (TypeId.structType(owner.typeId) || TypeId.extType(owner.typeId))
       ) {
         // Forward reference to a struct or ext type not yet fully defined —
         // register a placeholder so that serializer factories can capture the
         // object reference.  The placeholder will be filled in via
         // Object.assign when the real serializer is generated later.
-        this.register(typeInfo);
-      } else if (TypeId.enumType(typeInfo.typeId) && !this.isRegistered(typeInfo)) {
-        this.register(typeInfo, this.generate(typeInfo));
+        this.register(owner);
+      } else if (TypeId.enumType(owner.typeId) && !this.isRegistered(owner)) {
+        owner.freeze();
+        this.register(owner, this.generate(owner));
       }
     }
     if (typeInfo.typeId === TypeId.LIST) {
-      this.traversalContainer(typeInfo.options!.inner!);
+      this.traversalContainer(typeInfo.options!.inner!, visiting);
     }
     if (typeInfo.typeId === TypeId.SET) {
-      this.traversalContainer(typeInfo.options!.key!);
+      this.traversalContainer(typeInfo.options!.key!, visiting);
     }
     if (typeInfo.typeId === TypeId.MAP) {
       if (!typeInfo.options?.key || !typeInfo.options?.value) {
         throw new Error("map type must have key and value");
       }
-      this.traversalContainer(typeInfo.options!.key!);
-      this.traversalContainer(typeInfo.options!.value!);
+      this.traversalContainer(typeInfo.options!.key!, visiting);
+      this.traversalContainer(typeInfo.options!.value!, visiting);
     }
     if (typeInfo.options?.cases) {
       Object.values(typeInfo.options.cases).forEach((caseTypeInfo) => {
-        this.traversalContainer(caseTypeInfo);
+        this.traversalContainer(caseTypeInfo, visiting);
       });
     }
   }

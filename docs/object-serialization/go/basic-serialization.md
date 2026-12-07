@@ -23,28 +23,35 @@ This guide covers the core serialization APIs in the default xlang mode for Fory
 
 ## Creating a Fory Instance
 
-Create a Fory instance and register your types before serialization:
+Create a Fory instance and start serializing concrete structs immediately without registration:
 
 ```go
-import "github.com/apache/fory/go/fory"
+import "github.com/apache/fory/go/fory/v2"
 
-f := fory.New(fory.WithXlang(true))
-
-// Register struct with a type ID
-f.RegisterStruct(User{}, 1)
-f.RegisterStruct(Order{}, 2)
-
-// Or register with a name (more flexible, less prone to ID conflicts, but higher serialization cost)
-f.RegisterStructByName(User{}, "example.User")
-
-// Register enum types
-f.RegisterEnum(Color(0), 3)
+f := fory.New()
 ```
 
-`fory.New()` uses xlang mode with compatible schema evolution. The example sets
-`fory.WithXlang(true)` explicitly so the mode choice is visible. For Go-only
-payloads that need native mode, configure `fory.WithXlang(false)` explicitly in
-the native-mode examples.
+`fory.New()` defaults to xlang mode (`IsXlang: true`), compatible schema
+evolution (`Compatible: true`), and reference tracking disabled
+(`TrackRef: false`). Concrete structs (including nested structs, generic
+structs, slices, maps, `Set[T]`, and `optional.Optional[T]`), enums
+implementing `fory.EnumMarker`, and unions implementing `fory.UnionDescriptor`
+serialize and deserialize into concrete Go target pointers (`&result`) without
+registration in both xlang and native (`fory.WithXlang(false)`) modes.
+
+Register types upfront before the first root operation when deserializing into
+polymorphic/interface/`any` targets, registering custom extension serializers,
+using enums without `fory.EnumMarker`, using unions without
+`fory.UnionDescriptor`, or emitting explicit wire IDs/names for untyped peers:
+
+```go
+f := fory.New()
+
+// Optional: register types for polymorphic/interface reads or explicit wire identity
+f.RegisterStruct(User{}, 1)
+f.RegisterStructByName(Order{}, "example.Order")
+f.RegisterEnum(Color(0), 3)
+```
 
 **Important**: The Fory instance should be reused across serialization calls. Creating a new instance involves allocating internal buffers, type caches, and resolvers, which is expensive. The default Fory instance is not thread-safe; for concurrent usage, use the thread-safe wrapper (see [Thread Safety](thread-safety.md)).
 
@@ -150,7 +157,8 @@ f.Deserialize(data, &result2)
 
 ### Basic Struct Serialization
 
-Only **exported fields** (starting with uppercase) are serialized:
+Only **exported fields** (starting with uppercase) are serialized. Root structs
+must be passed by pointer (`&user`) to `Serialize`:
 
 ```go
 type User struct {
@@ -159,7 +167,7 @@ type User struct {
     password string  // NOT serialized (unexported)
 }
 
-f.RegisterStruct(User{}, 1)
+f := fory.New()
 
 user := &User{ID: 1, Name: "Alice", password: "secret"}
 data, _ := f.Serialize(user)
@@ -182,11 +190,10 @@ type Person struct {
     Address Address
 }
 
-f.RegisterStruct(Address{}, 1)
-f.RegisterStruct(Person{}, 2)
+f := fory.New()
 
 person := &Person{
-    Name: "Alice",
+    Name:    "Alice",
     Address: Address{City: "NYC", Country: "USA"},
 }
 
@@ -205,9 +212,8 @@ type Node struct {
     Child *Node
 }
 
-// Use WithTrackRef for pointer fields
-f := fory.New(fory.WithXlang(true), fory.WithTrackRef(true))
-f.RegisterStruct(Node{}, 1)
+// Use WithTrackRef when shared or cyclic references are needed
+f := fory.New(fory.WithTrackRef(true))
 
 root := &Node{
     Value: 1,
@@ -254,17 +260,19 @@ f.DeserializeFrom(buf, &result2)
 
 ## Generic API (Type-Safe)
 
-Fory Go provides generic functions for type-safe serialization:
+Fory Go provides generic functions for type-safe serialization without registration:
 
 ```go
-import "github.com/apache/fory/go/fory"
+import "github.com/apache/fory/go/fory/v2"
 
 type User struct {
     ID   int64
     Name string
 }
 
-// Type-safe serialization
+f := fory.New()
+
+// Type-safe serialization (pass pointer for structs)
 user := &User{ID: 1, Name: "Alice"}
 data, err := fory.Serialize(f, user)
 
@@ -350,7 +358,7 @@ package main
 
 import (
     "fmt"
-    "github.com/apache/fory/go/fory"
+    "github.com/apache/fory/go/fory/v2"
 )
 
 type Order struct {
@@ -367,9 +375,7 @@ type Item struct {
 }
 
 func main() {
-    f := fory.New(fory.WithXlang(true))
-    f.RegisterStruct(Order{}, 1)
-    f.RegisterStruct(Item{}, 2)
+    f := fory.New()
 
     order := &Order{
         ID:       12345,
@@ -419,7 +425,7 @@ f := fory.New(fory.WithXlang(true))
 
 ### Type Registration for Xlang
 
-Use consistent type IDs across all languages:
+When both peers know the concrete target type, structs interoperate across languages without registration:
 
 #### Go
 
@@ -430,7 +436,6 @@ type User struct {
 }
 
 f := fory.New(fory.WithXlang(true))
-f.RegisterStruct(User{}, 1)
 data, _ := f.Serialize(&User{ID: 1, Name: "Alice"})
 ```
 
@@ -442,7 +447,6 @@ public class User {
     public String name;
 }
 Fory fory = Fory.builder().withXlang(true).build();
-fory.register(User.class, 1);
 User user = fory.deserialize(data, User.class);
 ```
 
@@ -458,9 +462,10 @@ class User:
     name: str
 
 fory = pyfory.Fory(xlang=True)
-fory.register(User, type_id=1)
-user = fory.deserialize(data)
+user = fory.deserialize(data, User)
 ```
+
+Asymmetric registration (unregistered, numeric ID, or name) also interoperates whenever the reader supplies a concrete target type. Register consistent IDs or names across all languages when either side performs untyped or polymorphic deserialization.
 
 ### Type Mapping
 
@@ -507,7 +512,6 @@ type Order struct {
 }
 
 f := fory.New(fory.WithXlang(true))
-f.RegisterStruct(Order{}, 1)
 
 order := &Order{
     ID:       12345,
@@ -530,8 +534,6 @@ public class Order {
 }
 
 Fory fory = Fory.builder().withXlang(true).build();
-fory.register(Order.class, 1);
-
 Order order = fory.deserialize(data, Order.class);
 ```
 
@@ -550,7 +552,6 @@ class Message:
     timestamp: pyfory.Int64
 
 fory = pyfory.Fory(xlang=True)
-fory.register(Message, type_id=1)
 
 msg = Message(id=1, content="Hello from Python", timestamp=1234567890)
 data = fory.serialize(msg)
@@ -566,7 +567,6 @@ type Message struct {
 }
 
 f := fory.New(fory.WithXlang(true))
-f.RegisterStruct(Message{}, 1)
 
 var msg Message
 f.Deserialize(data, &msg)
@@ -575,7 +575,7 @@ fmt.Println(msg.Content)  // "Hello from Python"
 
 #### Nested Structures
 
-Cross-language nested structures require all types to be registered:
+Nested structs also interoperate without registration when deserialized into concrete target types:
 
 ### Lists and Dense Arrays
 
@@ -615,8 +615,10 @@ type Company struct {
 }
 
 f := fory.New(fory.WithXlang(true))
-f.RegisterStruct(Address{}, 1)
-f.RegisterStruct(Company{}, 2)
+data, _ := f.Serialize(&Company{
+    Name:    "Acme",
+    Address: Address{Street: "1 Main St", City: "NYC", Country: "USA"},
+})
 ```
 
 **Java**:
@@ -633,8 +635,8 @@ public class Company {
     public Address address;
 }
 
-fory.register(Address.class, 1);
-fory.register(Company.class, 2);
+Fory fory = Fory.builder().withXlang(true).build();
+Company company = fory.deserialize(data, Company.class);
 ```
 
 ### Common Issues
@@ -678,9 +680,9 @@ Ensure other languages handle null appropriately.
 
 ### Interoperability Best Practices
 
-1. **Use consistent type IDs**: Same numeric ID for the same type across all languages
-2. **Register all types**: Including nested struct types
-3. **Match field ordering**: Use same snake_case names or explicit field IDs
+1. **Prefer concrete target types**: Deserialize into concrete structs on each peer to avoid unnecessary registration boilerplate
+2. **Use consistent IDs or names when registering**: For polymorphic/interface/dynamic reads, register every concrete type with the same ID or name across all languages
+3. **Match field ordering**: Use matching snake_case names or explicit field IDs
 4. **Test cross-language**: Run integration tests early and often
 5. **Handle type differences**: Be aware of signed/unsigned interpretation differences
 
@@ -697,36 +699,38 @@ Ensure other languages handle null appropriately.
 ```go
 package main
 
-import forygo "github.com/apache/fory/go/fory"
-import "fmt"
+import (
+    "fmt"
+    "github.com/apache/fory/go/fory/v2"
+)
 
 func main() {
-  list := []any{true, false, "str", -1.1, 1, make([]int32, 10), make([]float64, 20)}
-  fory := forygo.NewFory(forygo.WithXlang(true))
-  bytes, err := fory.Marshal(list)
-  if err != nil {
-    panic(err)
-  }
-  var newValue any
-  // bytes can be deserialized by other languages
-  if err := fory.Unmarshal(bytes, &newValue); err != nil {
-    panic(err)
-  }
-  fmt.Println(newValue)
-  dict := map[string]any{
-    "k1": "v1",
-    "k2": list,
-    "k3": -1,
-  }
-  bytes, err = fory.Marshal(dict)
-  if err != nil {
-    panic(err)
-  }
-  // bytes can be deserialized by other languages
-  if err := fory.Unmarshal(bytes, &newValue); err != nil {
-    panic(err)
-  }
-  fmt.Println(newValue)
+    list := []any{true, false, "str", -1.1, 1, make([]int32, 10), make([]float64, 20)}
+    f := fory.New(fory.WithXlang(true))
+    data, err := f.Marshal(list)
+    if err != nil {
+        panic(err)
+    }
+    var newValue any
+    // data can be deserialized by other languages
+    if err := f.Unmarshal(data, &newValue); err != nil {
+        panic(err)
+    }
+    fmt.Println(newValue)
+    dict := map[string]any{
+        "k1": "v1",
+        "k2": list,
+        "k3": -1,
+    }
+    data, err = f.Marshal(dict)
+    if err != nil {
+        panic(err)
+    }
+    // data can be deserialized by other languages
+    if err := f.Unmarshal(data, &newValue); err != nil {
+        panic(err)
+    }
+    fmt.Println(newValue)
 }
 ```
 
@@ -735,61 +739,64 @@ func main() {
 ```go
 package main
 
-import forygo "github.com/apache/fory/go/fory"
-import "fmt"
+import (
+    "fmt"
+    "github.com/apache/fory/go/fory/v2"
+)
 
 func main() {
-  type SomeClass1 struct {
-    F1 any
-    F2 map[int8]int32
-  }
+    type SomeClass1 struct {
+        F1 any
+        F2 map[int8]int32
+    }
 
-  type SomeClass2 struct {
-    F1  any
-    F2  string
-    F3  []any
-    F4  map[int8]int32
-    F5  int8
-    F6  int16
-    F7  int32
-    F8  int64
-    F9  float32
-    F10 float64
-    F11 []int16
-    F12 []int16
-  }
-  serializer := forygo.NewFory(forygo.WithXlang(true))
-  if err := serializer.RegisterStructByName(SomeClass1{}, "example.SomeClass1"); err != nil {
-    panic(err)
-  }
-  if err := serializer.RegisterStructByName(SomeClass2{}, "example.SomeClass2"); err != nil {
-    panic(err)
-  }
-  obj1 := &SomeClass1{F1: true, F2: map[int8]int32{-1: 2}}
-  obj := &SomeClass2{
-    F1:  obj1,
-    F2:  "abc",
-    F3:  []any{"abc", "abc"},
-    F4:  map[int8]int32{1: 2},
-    F5:  127,
-    F6:  32767,
-    F7:  2147483647,
-    F8:  9223372036854775807,
-    F9:  1.0 / 2,
-    F10: 1.0 / 3.0,
-    F11: []int16{1, 2},
-    F12: []int16{-1, 4},
-  }
-  bytes, err := serializer.Marshal(obj)
-  if err != nil {
-    panic(err)
-  }
-  var newValue any
-  // bytes can be deserialized by other languages
-  if err := serializer.Unmarshal(bytes, &newValue); err != nil {
-    panic(err)
-  }
-  fmt.Println(newValue)
+    type SomeClass2 struct {
+        F1  any
+        F2  string
+        F3  []any
+        F4  map[int8]int32
+        F5  int8
+        F6  int16
+        F7  int32
+        F8  int64
+        F9  float32
+        F10 float64
+        F11 []int16
+        F12 []int16
+    }
+    f := fory.New(fory.WithXlang(true))
+    // Register concrete types because F1 is typed `any` and the root target below is `any`.
+    if err := f.RegisterStructByName(SomeClass1{}, "example.SomeClass1"); err != nil {
+        panic(err)
+    }
+    if err := f.RegisterStructByName(SomeClass2{}, "example.SomeClass2"); err != nil {
+        panic(err)
+    }
+    obj1 := &SomeClass1{F1: true, F2: map[int8]int32{-1: 2}}
+    obj := &SomeClass2{
+        F1:  obj1,
+        F2:  "abc",
+        F3:  []any{"abc", "abc"},
+        F4:  map[int8]int32{1: 2},
+        F5:  127,
+        F6:  32767,
+        F7:  2147483647,
+        F8:  9223372036854775807,
+        F9:  1.0 / 2,
+        F10: 1.0 / 3.0,
+        F11: []int16{1, 2},
+        F12: []int16{-1, 4},
+    }
+    data, err := f.Marshal(obj)
+    if err != nil {
+        panic(err)
+    }
+    var newValue any
+    // data can be deserialized by other languages
+    if err := f.Unmarshal(data, &newValue); err != nil {
+        panic(err)
+    }
+    fmt.Println(newValue)
 }
 ```
 
@@ -798,32 +805,31 @@ func main() {
 ```go
 package main
 
-import forygo "github.com/apache/fory/go/fory"
-import "fmt"
+import (
+    "fmt"
+    "github.com/apache/fory/go/fory/v2"
+)
 
 func main() {
-  type SomeClass struct {
-    F1 *SomeClass
-    F2 map[string]string
-    F3 map[string]string
-  }
-  fory := forygo.NewFory(forygo.WithXlang(true), forygo.WithTrackRef(true))
-  if err := fory.RegisterStruct(SomeClass{}, 65); err != nil {
-    panic(err)
-  }
-  value := &SomeClass{F2: map[string]string{"k1": "v1", "k2": "v2"}}
-  value.F3 = value.F2
-  value.F1 = value
-  bytes, err := fory.Marshal(value)
-  if err != nil {
-    panic(err)
-  }
-  var newValue any
-  // bytes can be deserialized by other languages
-  if err := fory.Unmarshal(bytes, &newValue); err != nil {
-    panic(err)
-  }
-  fmt.Println(newValue)
+    type SomeClass struct {
+        F1 *SomeClass        `fory:"ref"`
+        F2 map[string]string `fory:"ref"`
+        F3 map[string]string `fory:"ref"`
+    }
+    f := fory.New(fory.WithXlang(true), fory.WithTrackRef(true))
+    value := &SomeClass{F2: map[string]string{"k1": "v1", "k2": "v2"}}
+    value.F3 = value.F2
+    value.F1 = value
+    data, err := f.Marshal(value)
+    if err != nil {
+        panic(err)
+    }
+    var newValue *SomeClass
+    // data can be deserialized by other languages
+    if err := f.Unmarshal(data, &newValue); err != nil {
+        panic(err)
+    }
+    fmt.Println(newValue.F1 == newValue, newValue.F2["k1"])
 }
 ```
 

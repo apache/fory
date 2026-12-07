@@ -29,8 +29,9 @@ Before deserialization:
 
 - Authenticate the sender and protect message integrity at the transport or storage layer.
 - Enforce request or file size, timeout, and concurrency limits outside Fory.
-- Register only the application types the endpoint accepts and configure the reader before its
-  first root operation.
+- Pass an explicit `target_type` to `deserialize(data, target_type)` for fixed dataclass, enum, or
+  typed container schemas, and register only the additional application types the endpoint accepts
+  for untyped or polymorphic payloads before the first root operation.
 - Validate the deserialized value against application authorization and domain rules before use.
 
 ## Built-in safeguards
@@ -59,9 +60,18 @@ fory = pyfory.Fory(
     max_graph_memory_bytes=128 * 1024 * 1024,
 )
 
-fory.register(UserModel, name="example.User")
-fory.register(OrderModel, name="example.Order")
+# Register any polymorphic, custom-serializer, or untyped-read classes before the first operation:
+# fory.register(OrderModel, name="example.Order")
+# Fixed dataclass/enum schemas can be read directly with target_type under strict=True:
+# user = fory.deserialize(data, UserModel)
 ```
+
+With `strict=True`, passing a plain `@dataclass` or `enum.Enum` as `target_type`
+materializes only the caller-declared target type rather than importing or
+constructing sender-chosen classes. Non-dataclass custom classes, classes with
+custom `__reduce__`/`__reduce_ex__`, and covariant subclasses still require
+explicit registration before the first root operation (which permanently freezes
+registration on that instance).
 
 Use dynamic native-mode deserialization (`strict=False`) only for trusted Python-only payloads:
 
@@ -147,7 +157,8 @@ unchanged.
 ### Security Checklist
 
 - Keep `strict=True` for untrusted data.
-- Register all expected application types before deserialization.
+- Pass an explicit `target_type` (`deserialize(data, ExpectedType)`) for fixed dataclass/enum/container
+  schemas, and register only expected application types upfront for untyped or polymorphic payloads.
 - Use `DeserializationPolicy` when `strict=False` is necessary.
 - Keep `max_depth` low enough to reject unexpectedly deep payloads.
 - Keep `max_graph_memory_bytes` at the fixed `128 MiB` default for most inputs, or set a positive

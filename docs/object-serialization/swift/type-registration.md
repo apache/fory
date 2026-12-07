@@ -19,16 +19,28 @@ license: |
   limitations under the License.
 ---
 
-This page covers registration APIs for user-defined types.
+This page covers when wire-identity registration is needed in Fory Swift and how to register user-defined types and serializers.
 
-## Why Registration Is Required
+## When Registration Is Optional vs Required
 
-Register user-defined structs, classes, enums, unions, and external targets
-before serialization or deserialization.
+Declared-type serialization (`serialize(_:)` / `deserialize(_:as:)` and `serialize(_:with:)` / `deserialize(_:with:)`) works **without** calling `try fory.register(...)` for:
 
-If a type is missing, deserialization fails with:
+- `@ForyStruct` structs and classes (including shared and cyclic class graphs with `Fory(ref: true)`),
+- `@ForyEnum` enums,
+- `@ForyUnion` tagged unions,
+- External structural serializers (`@ForyStruct(target:)`, `@ForyEnum(target:)`, `@ForyUnion(target:)`),
+- Custom `Serializer` implementations (both self-target and separate `with:` serializers),
+- Standard collections (`Optional`, `Array`, `Set`, `Dictionary`) and carrier serializers (`OptionalSerializer`, `ArraySerializer`, `SetSerializer`, `DictionarySerializer`).
 
-- `Type not registered: ...`
+Explicit registration with `try fory.register(...)` is required for:
+
+- `Any`, `AnyObject`, and `AnyHashable` dynamic roots, fields, and containers (`[Any]`, `[String: Any]`, `[Int32: Any]`, `[AnyHashable: Any]`),
+- Application protocol existentials (`any MyProtocol`),
+- Explicitly polymorphic class inheritance nodes (`DynamicSerializer<Base>`),
+- `@ForyUnion` with `@ForyUnknownCase` preserving dynamic user-defined payloads,
+- Cross-peer dynamic or untyped deserialization where the peer does not specify a concrete target type.
+
+If a dynamic path encounters an unregistered type or an unbound payload, serialization or deserialization throws `ForyError` (`Type not registered: ...`).
 
 ## Register by Numeric ID
 
@@ -83,21 +95,21 @@ try fory.register(User.self, name: "com.example.User")
 
 Simple names such as `User` use an empty namespace. Empty names and names ending in `.` are invalid.
 
+## Asymmetric Registration
+
+Concrete declared-type reads (`deserialize(_:as:)` and `deserialize(_:with:)`) interoperate asymmetrically: an unregistered Swift reader can decode payloads produced by a peer that registered the type by ID or name, and a registered reader can decode payloads produced by an unregistered writer. Dynamic reads (`Any`, `AnyObject`, protocol existentials, and `DynamicSerializer`) always require matching registration on both sides.
+
 ## Consistency Rules
 
-Keep registration mapping consistent across peers:
+When registering types for dynamic or untyped reads, keep the mapping consistent across peers:
 
 - ID mode: same type uses same numeric ID on all peers
 - Name mode: same type uses same namespace and type name on all peers
 - Do not mix ID and name mapping for the same logical type across services
 - Register only one serializer for each target type on a `Fory` instance
 
-Registration closes after the first root serialization or deserialization.
-Complete all registrations before the first root operation.
+Registration freezes permanently when the first root `serialize` or `deserialize` call starts on a `Fory` instance (even if that operation throws). Any later `try fory.register(...)` call throws `ForyError.invalidData`. Complete all registrations before the first root operation.
 
 ## Dynamic Types and Registration
 
-When serializing `Any`, `AnyObject`, or application protocol values, register
-each concrete target through its ordinary, external structural, or custom
-serializer. `Any` and `AnyObject` use direct root APIs; application protocols
-select `DynamicSerializer<T>` explicitly.
+When serializing `Any`, `AnyObject`, `AnyHashable`, application protocol values, polymorphic class hierarchies (`DynamicSerializer<Base>`), or `@ForyUnknownCase` dynamic user payloads, register each concrete target through its ordinary, external structural, or custom serializer. `Any` and `AnyObject` use direct root APIs; application protocols and polymorphic class nodes select `DynamicSerializer<T>` explicitly.

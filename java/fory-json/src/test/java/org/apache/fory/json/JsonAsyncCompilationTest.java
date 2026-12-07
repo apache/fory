@@ -1453,6 +1453,7 @@ public class JsonAsyncCompilationTest {
             onContentNullRead,
             false,
             false,
+            false,
             failOnMissingRequiredProperties,
             false,
             Collections.<JsonLenient.Feature>emptySet(),

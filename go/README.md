@@ -30,10 +30,10 @@ type-mapping constraints.
 
 ## Installation
 
-**Requirements**: Go 1.24 or later
+**Requirements**: Go 1.25 or later
 
 ```bash
-go get github.com/apache/fory/go/fory
+go get github.com/apache/fory/go/fory/v2
 ```
 
 ## Quick Start
@@ -43,7 +43,7 @@ package main
 
 import (
     "fmt"
-    "github.com/apache/fory/go/fory"
+    "github.com/apache/fory/go/fory/v2"
 )
 
 type User struct {
@@ -53,15 +53,10 @@ type User struct {
 }
 
 func main() {
-    // Create an xlang Fory instance.
-    f := fory.New(fory.WithXlang(true))
+    // Create a Fory instance (xlang and compatible mode enabled by default).
+    f := fory.New()
 
-    // Register struct with a type ID
-    if err := f.RegisterStruct(User{}, 1); err != nil {
-        panic(err)
-    }
-
-    // Serialize
+    // Serialize (structs must be passed by pointer)
     user := &User{ID: 1, Name: "Alice", Age: 30}
     data, err := f.Serialize(user)
     if err != nil {
@@ -69,7 +64,7 @@ func main() {
     }
     fmt.Printf("Serialized %d bytes\n", len(data))
 
-    // Deserialize
+    // Deserialize directly into a concrete target without registration
     var result User
     if err := f.Deserialize(data, &result); err != nil {
         panic(err)

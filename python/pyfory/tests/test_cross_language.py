@@ -676,7 +676,7 @@ def test_oob_buffer(in_band_file_path, out_of_band_file_path):
         reader_index = out_of_band_buffer.get_reader_index()
         buffers.append(out_of_band_buffer.slice(reader_index, length))
         out_of_band_buffer.set_reader_index(out_of_band_buffer.get_reader_index() + length)
-    new_obj = fory.deserialize(in_band_bytes, buffers)
+    new_obj = fory.deserialize(in_band_bytes, buffers=buffers)
     obj = [bytes(bytearray([0, 1])) for _ in range(10)]
     assert new_obj == obj, (obj, new_obj)
 
@@ -696,8 +696,8 @@ def test_oob_buffer(in_band_file_path, out_of_band_file_path):
     # in_band_bytes size may be different because it may contain language-specific meta.
     debug_print(f"{len(serialized), len(in_band_bytes)}")
     debug_print(f"deserialized from other language {new_obj}")
-    debug_print(f"deserialized from python {fory.deserialize(serialized, [o.getbuffer() for o in buffer_objects])}")
-    fory.deserialize(serialized, [o.getbuffer() for o in buffer_objects])
+    debug_print(f"deserialized from python {fory.deserialize(serialized, buffers=[o.getbuffer() for o in buffer_objects])}")
+    fory.deserialize(serialized, buffers=[o.getbuffer() for o in buffer_objects])
     with open(in_band_file_path, "wb+") as f:
         f.write(serialized)
     out_of_band_buffer.write_int32(len(buffer_objects))

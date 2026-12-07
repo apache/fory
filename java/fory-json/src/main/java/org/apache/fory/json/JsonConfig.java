@@ -47,6 +47,7 @@ public final class JsonConfig {
   private final NullHandling onContentNullRead;
   private final boolean writeLongAsString;
   private final boolean escapeNonAscii;
+  private final boolean allowUnpairedSurrogates;
   private final boolean failOnMissingRequiredProperties;
   private final boolean failOnDuplicateProperties;
   private final Set<JsonLenient.Feature> lenientRead;
@@ -74,6 +75,7 @@ public final class JsonConfig {
       NullHandling onContentNullRead,
       boolean writeLongAsString,
       boolean escapeNonAscii,
+      boolean allowUnpairedSurrogates,
       boolean failOnMissingRequiredProperties,
       boolean failOnDuplicateProperties,
       Set<JsonLenient.Feature> lenientRead,
@@ -98,6 +100,7 @@ public final class JsonConfig {
     this.onContentNullRead = onContentNullRead;
     this.writeLongAsString = writeLongAsString;
     this.escapeNonAscii = escapeNonAscii;
+    this.allowUnpairedSurrogates = allowUnpairedSurrogates;
     this.failOnMissingRequiredProperties = failOnMissingRequiredProperties;
     this.failOnDuplicateProperties = failOnDuplicateProperties;
     EnumSet<JsonLenient.Feature> features = EnumSet.noneOf(JsonLenient.Feature.class);
@@ -153,6 +156,15 @@ public final class JsonConfig {
    */
   public boolean escapeNonAscii() {
     return escapeNonAscii;
+  }
+
+  /**
+   * Returns whether JSON string data may contain unpaired UTF-16 surrogates. Reads decode each
+   * escape independently, and writes escape an unpaired surrogate in values and map keys. Names
+   * declared in code are still validated.
+   */
+  public boolean allowUnpairedSurrogates() {
+    return allowUnpairedSurrogates;
   }
 
   /** Returns whether required creator properties must appear in the input. */

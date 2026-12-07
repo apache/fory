@@ -34,13 +34,17 @@ compose with these conversions, but reference-tracked scalar type changes are in
 
 ## Setup
 
-All examples assume the following setup:
+All examples assume the following setup. `requireClassRegistration(true)` stays enabled by default;
+plain case classes and POJOs work without registration when deserializing with a target class
+(`classOf[T]`, `TypeRef`, or Scala 3 `import org.apache.fory.scala.deserialize` for non-generic
+classes):
 
 ```scala
 import org.apache.fory.Fory
 import org.apache.fory.scala.ForyScala
 
-val fory = ForyScala.builder().withXlang(false)
+val fory: Fory = ForyScala.builder()
+  .withXlang(false)
   .build()
 ```
 
@@ -49,10 +53,8 @@ val fory = ForyScala.builder().withXlang(false)
 ```scala
 case class Person(github: String, age: Int, id: Long)
 
-fory.register(classOf[Person])
-
 val p = Person("https://github.com/chaokunyang", 18, 1)
-println(fory.deserialize(fory.serialize(p)))
+println(fory.deserialize(fory.serialize(p), classOf[Person]))
 ```
 
 ## POJO Class
@@ -62,14 +64,13 @@ class Foo(f1: Int, f2: String) {
   override def toString: String = s"Foo($f1, $f2)"
 }
 
-fory.register(classOf[Foo])
-
-println(fory.deserialize(fory.serialize(new Foo(1, "chaokunyang"))))
+println(fory.deserialize(fory.serialize(new Foo(1, "chaokunyang")), classOf[Foo]))
 ```
 
 ## Object Singleton
 
-Scala `object` singletons are serialized and deserialized to the same instance:
+Scala `object` singletons preserve referential identity after deserialization and require
+registration in native mode when `requireClassRegistration(true)` is enabled:
 
 ```scala
 object MySingleton {
@@ -99,7 +100,9 @@ println(fory.deserialize(fory.serialize(map)))
 
 ## Tuple
 
-All Scala tuple types (Tuple1 through Tuple22) are supported:
+All Scala tuple types (`Tuple1` through `Tuple22`) are supported. Because Scala tuples may use
+specialized runtime subclasses (`Tuple2`, `Tuple2$mcIJ$sp`, etc.), register the tuple runtime classes
+under `requireClassRegistration(true)` when deserializing untyped roots:
 
 ```scala
 val tuple2 = (100, 10000L)
@@ -123,22 +126,33 @@ println(fory.deserialize(fory.serialize(Color.Green)))
 
 ### Scala 2 Enumeration
 
+Scala 2 `Enumeration` values require registering `scala.Enumeration$Val` and the enclosing
+`Enumeration` object in native mode when `requireClassRegistration(true)` is enabled:
+
 ```scala
 object ColorEnum extends Enumeration {
   type ColorEnum = Value
   val Red, Green, Blue = Value
 }
 
-fory.register(Class.forName("scala.Enumeration.Val"))
+fory.register(Class.forName("scala.Enumeration$Val"))
+fory.register(ColorEnum.getClass)
 
 println(fory.deserialize(fory.serialize(ColorEnum.Green)))
 ```
 
-> **Note**: For Scala 2 Enumeration, you may need to register `scala.Enumeration.Val` or enable reference tracking to avoid `StackOverflowError`.
+> **Note**: Enable `.withRefTracking(true)` when serializing Scala 2 `Enumeration` to avoid
+> `StackOverflowError` on circular internal references.
 
 ## Option
 
+Because `Option` is polymorphic (`Some` and the `None` singleton), register `classOf[Some[_]]` and
+`None.getClass` before the first operation when `requireClassRegistration(true)` is enabled:
+
 ```scala
+fory.register(classOf[Some[_]])
+fory.register(None.getClass)
+
 val some: Option[Long] = Some(100)
 println(fory.deserialize(fory.serialize(some)))
 
@@ -148,7 +162,13 @@ println(fory.deserialize(fory.serialize(none)))
 
 ## Either
 
+Because `Either` is polymorphic (`Left` and `Right`), register `classOf[Left[_, _]]` and
+`classOf[Right[_, _]]` before the first operation when `requireClassRegistration(true)` is enabled:
+
 ```scala
+fory.register(classOf[Left[_, _]])
+fory.register(classOf[Right[_, _]])
+
 val right: Either[String, Int] = Right(42)
 println(fory.deserialize(fory.serialize(right)))
 
@@ -158,16 +178,12 @@ println(fory.deserialize(fory.serialize(left)))
 
 ## Nested Types
 
-Complex nested structures are fully supported:
+Nested plain case classes work without registration when deserializing with the root target class:
 
 ```scala
 case class Address(street: String, city: String)
 case class Company(name: String, address: Address)
 case class Employee(name: String, company: Company, tags: List[String])
-
-fory.register(classOf[Address])
-fory.register(classOf[Company])
-fory.register(classOf[Employee])
 
 val employee = Employee(
   "John",
@@ -175,7 +191,7 @@ val employee = Employee(
   List("developer", "scala")
 )
 
-println(fory.deserialize(fory.serialize(employee)))
+println(fory.deserialize(fory.serialize(employee), classOf[Employee]))
 ```
 
 Use native mode for Scala/JVM-only traffic with Scala case classes, collections,

@@ -53,6 +53,7 @@ final class JsonTestSupport {
           false,
           false,
           false,
+          false,
           Collections.<JsonLenient.Feature>emptySet(),
           JsonByteArray.Format.BASE64,
           false,

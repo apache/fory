@@ -953,6 +953,7 @@ void run_test_exact_field_tags(const std::string &data_file);
 void run_test_string_serializer(const std::string &data_file);
 void run_test_cross_language_serializer(const std::string &data_file);
 void run_test_simple_struct(const std::string &data_file);
+void run_test_unregistered_simple_struct(const std::string &data_file);
 void run_test_simple_named_struct(const std::string &data_file);
 void run_test_struct_evolving_override(const std::string &data_file);
 void run_test_list(const std::string &data_file);
@@ -1046,6 +1047,9 @@ int main(int argc, char **argv) {
       run_test_exact_field_tags(data_file);
     } else if (case_name == "test_named_simple_struct") {
       run_test_simple_named_struct(data_file);
+    } else if (case_name == "test_unregistered_simple_struct" ||
+               case_name == "test_asymmetric_simple_struct") {
+      run_test_unregistered_simple_struct(data_file);
     } else if (case_name == "test_struct_evolving_override") {
       run_test_struct_evolving_override(data_file);
     } else if (case_name == "test_list") {
@@ -1578,6 +1582,20 @@ void run_test_simple_struct(const std::string &data_file) {
   auto value = read_next<SimpleStruct>(fory, buffer);
   if (!(value == expected)) {
     fail("SimpleStruct mismatch");
+  }
+  std::vector<uint8_t> out;
+  append_serialized(fory, value, out);
+  write_file(data_file, out);
+}
+
+void run_test_unregistered_simple_struct(const std::string &data_file) {
+  auto bytes = read_file(data_file);
+  auto fory = build_fory(true, true);
+  auto expected = build_simple_struct();
+  Buffer buffer = make_buffer(bytes);
+  auto value = read_next<SimpleStruct>(fory, buffer);
+  if (!(value == expected)) {
+    fail("Unregistered SimpleStruct mismatch");
   }
   std::vector<uint8_t> out;
   append_serialized(fory, value, out);

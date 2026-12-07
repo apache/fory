@@ -52,17 +52,18 @@ This specification defines the Fory xlang binary format. The format is dynamic r
 - float32: a 32-bit floating point number.
 - float64: a 64-bit floating point number including NaN and Infinity.
 - string: a text string encoded using Latin1/UTF16/UTF-8 encoding.
-- enum: a data type consisting of a set of named values. A Rust data-carrying enum is not an xlang
+- enum: an unbound enum value (no wire registration identity) consisting of a set of named values. A Rust data-carrying enum is not an xlang
   enum. It may map to a union only when every case is representable as one union alternative value
   or no value; multi-field tuple or named variants remain host-native shapes.
-- named_enum: an enum whose value will be serialized as the registered name.
-- struct: a dynamic(final) type serialized by Fory Struct serializer. i.e. it doesn't have subclasses. Suppose we're
-  deserializing `List<SomeClass>`, we can save dynamic serializer dispatch since `SomeClass` is dynamic(final).
-- compatible_struct: a dynamic(final) type serialized by Fory compatible Struct serializer.
-- named_struct: a `struct` whose type mapping will be encoded as a name.
-- named_compatible_struct: a `compatible_struct` whose type mapping will be encoded as a name.
-- ext: a type which will be serialized by a custom serializer.
-- named_ext: an `ext` type whose type mapping will be encoded as a name.
+- typed_enum: an enum registered by numeric user type ID.
+- named_enum: an enum registered by namespace and type name.
+- struct: an unbound non-evolving struct serialized by the Fory Struct serializer with no wire registration identity.
+- typed_struct: a non-evolving struct registered by numeric user type ID.
+- named_struct: a non-evolving struct registered by namespace and type name.
+- compatible_struct: an evolving struct carrying a shared TypeDef whose body header encodes `UNBOUND`, `BY_ID`, or `BY_NAME` identity.
+- ext: an unbound type serialized by a custom serializer with no wire registration identity.
+- typed_ext: an `ext` type registered by numeric user type ID.
+- named_ext: an `ext` type registered by namespace and type name.
 - list: a sequence of objects.
 - set: an unordered set of unique elements.
 - map: a map of key-value pairs. Map keys do not allow binary values, floating-point values,
@@ -74,7 +75,7 @@ This specification defines the Fory xlang binary format. The format is dynamic r
 - decimal: an exact decimal value encoded as a signed `scale` and an exact `unscaled` integer.
 - binary: an variable-length array of bytes.
 - array: `array<T>` is dense one-dimensional bool or numeric data. Current xlang emits the canonical specialized
-  `*_ARRAY` type IDs for each supported element domain. `ARRAY (42)` is reserved for a future generic array encoding and
+  `*_ARRAY` type IDs for each supported element domain. `ARRAY (44)` is reserved for a future generic array encoding and
   is not emitted by the current xlang format. `list<T>` remains a separate schema kind.
   - bool_array: canonical wire tag for `array<bool>`.
   - int8_array: canonical wire tag for `array<int8>`.
@@ -146,8 +147,8 @@ wire identity.
   containing schema metadata owns the prior identity validation. The carrier
   serializer itself remains unregistered in every case.
 - A custom serializer that is not the Fory implementation's
-  canonical implementation of an existing built-in MUST use the existing EXT
-  or NAMED_EXT form. This serializer-provider separation does not replace implementation-owned
+  canonical implementation of an existing built-in MUST use the existing EXT,
+  TYPED_EXT, or NAMED_EXT form. This serializer-provider separation does not replace implementation-owned
   built-in mappings.
 - Serializer-provider, external structural serializer, or generated-code type names MUST
   NOT change the encoded type ID, registered user ID or name, TypeDef, field order, schema hash,
@@ -237,7 +238,7 @@ canonical dynamic tags for `array<T>`:
 | `array<float32>`  | `FLOAT32_ARRAY`  |
 | `array<float64>`  | `FLOAT64_ARRAY`  |
 
-`ARRAY (42)` is reserved for a future generic or shaped-array descriptor and is
+`ARRAY (44)` is reserved for a future generic or shaped-array descriptor and is
 not emitted for dense primitive arrays.
 
 In schema-compatible mode only, a matched struct/class field may read between
@@ -437,94 +438,108 @@ Such information can be provided in other languages too:
 
 ### Type ID
 
-All internal data types use an 8-bit internal ID (`0~255`, with `0~56` defined here). Users can
-register types by numeric ID (`0~0xFFFFFFFE` in current implementations). User IDs are encoded
-separately from the internal type ID; there is no bit shifting/packing.
+All internal data types use an 8-bit internal ID (`0~255`, with `0~58` defined here, below `BOUND = 64`).
+User-defined types support three orthogonal wire identity modes:
 
-Named types (`NAMED_*`) do not embed a user ID; their names are carried in metadata instead.
+- **Unbound (`ENUM`, `STRUCT`, `EXT`, `UNION`, or `COMPATIBLE_STRUCT` with `UNBOUND` TypeDef identity)**:
+  no registration ID or name is embedded on the wire; the receiver binds the value using its static
+  declared field type or caller-supplied target type token.
+- **Registered by numeric ID (`TYPED_ENUM`, `TYPED_STRUCT`, `TYPED_EXT`, `TYPED_UNION`, or
+  `COMPATIBLE_STRUCT` with `BY_ID` TypeDef identity)**: carries a separate `varuint32` user type ID
+  (`0~0xFFFFFFFE`) with no bit shifting or packing.
+- **Registered by name (`NAMED_ENUM`, `NAMED_STRUCT`, `NAMED_EXT`, `NAMED_UNION`, or
+  `COMPATIBLE_STRUCT` with `BY_NAME` TypeDef identity)**: carries `(namespace, type_name)` metadata.
 
 #### Internal Type ID Table
 
-| Type ID | Name                    | Description                                            |
-| ------- | ----------------------- | ------------------------------------------------------ |
-| 0       | UNKNOWN                 | Unknown type, used for dynamic typing                  |
-| 1       | BOOL                    | Boolean value                                          |
-| 2       | INT8                    | 8-bit signed integer                                   |
-| 3       | INT16                   | 16-bit signed integer                                  |
-| 4       | INT32                   | 32-bit signed integer                                  |
-| 5       | VARINT32                | Variable-length encoded 32-bit signed integer          |
-| 6       | INT64                   | 64-bit signed integer                                  |
-| 7       | VARINT64                | Variable-length encoded 64-bit signed integer          |
-| 8       | TAGGED_INT64            | Hybrid encoded 64-bit signed integer                   |
-| 9       | UINT8                   | 8-bit unsigned integer                                 |
-| 10      | UINT16                  | 16-bit unsigned integer                                |
-| 11      | UINT32                  | 32-bit unsigned integer                                |
-| 12      | VAR_UINT32              | Variable-length encoded 32-bit unsigned integer        |
-| 13      | UINT64                  | 64-bit unsigned integer                                |
-| 14      | VAR_UINT64              | Variable-length encoded 64-bit unsigned integer        |
-| 15      | TAGGED_UINT64           | Hybrid encoded 64-bit unsigned integer                 |
-| 16      | FLOAT8                  | 8-bit floating point (float8)                          |
-| 17      | FLOAT16                 | 16-bit floating point (half precision)                 |
-| 18      | BFLOAT16                | 16-bit brain floating point                            |
-| 19      | FLOAT32                 | 32-bit floating point (single precision)               |
-| 20      | FLOAT64                 | 64-bit floating point (double precision)               |
-| 21      | STRING                  | UTF-8/UTF-16/Latin1 encoded string                     |
-| 22      | LIST                    | Ordered collection (List, Array, Vector)               |
-| 23      | SET                     | Unordered collection of unique elements                |
-| 24      | MAP                     | Key-value mapping                                      |
-| 25      | ENUM                    | Enum registered by numeric ID                          |
-| 26      | NAMED_ENUM              | Enum registered by namespace + type name               |
-| 27      | STRUCT                  | Struct registered by numeric ID (same-schema)          |
-| 28      | COMPATIBLE_STRUCT       | Struct with schema evolution support (by ID)           |
-| 29      | NAMED_STRUCT            | Struct registered by namespace + type name             |
-| 30      | NAMED_COMPATIBLE_STRUCT | Struct with schema evolution (by name)                 |
-| 31      | EXT                     | Extension type registered by numeric ID                |
-| 32      | NAMED_EXT               | Extension type registered by namespace + type name     |
-| 33      | UNION                   | Union value, schema identity not embedded              |
-| 34      | TYPED_UNION             | Union value with registered numeric type ID            |
-| 35      | NAMED_UNION             | Union value with embedded type name/TypeDef            |
-| 36      | NONE                    | Empty/unit type (no data)                              |
-| 37      | DURATION                | Time duration (seconds + nanoseconds)                  |
-| 38      | TIMESTAMP               | Point in time (seconds + nanoseconds since epoch)      |
-| 39      | DATE                    | Date without timezone (signed varint64 days)           |
-| 40      | DECIMAL                 | Arbitrary precision decimal (scale + unscaled)         |
-| 41      | BINARY                  | Raw binary data                                        |
-| 42      | ARRAY                   | Reserved for future dedicated multi-dimensional arrays |
-| 43      | BOOL_ARRAY              | 1D boolean array                                       |
-| 44      | INT8_ARRAY              | 1D int8 array                                          |
-| 45      | INT16_ARRAY             | 1D int16 array                                         |
-| 46      | INT32_ARRAY             | 1D int32 array                                         |
-| 47      | INT64_ARRAY             | 1D int64 array                                         |
-| 48      | UINT8_ARRAY             | 1D uint8 array                                         |
-| 49      | UINT16_ARRAY            | 1D uint16 array                                        |
-| 50      | UINT32_ARRAY            | 1D uint32 array                                        |
-| 51      | UINT64_ARRAY            | 1D uint64 array                                        |
-| 52      | FLOAT8_ARRAY            | 1D float8 array                                        |
-| 53      | FLOAT16_ARRAY           | 1D float16 array                                       |
-| 54      | BFLOAT16_ARRAY          | 1D bfloat16 array                                      |
-| 55      | FLOAT32_ARRAY           | 1D float32 array                                       |
-| 56      | FLOAT64_ARRAY           | 1D float64 array                                       |
+| Type ID | Name              | Description                                                     |
+| ------- | ----------------- | --------------------------------------------------------------- |
+| 0       | UNKNOWN           | Unknown type, used for dynamic typing                           |
+| 1       | BOOL              | Boolean value                                                   |
+| 2       | INT8              | 8-bit signed integer                                            |
+| 3       | INT16             | 16-bit signed integer                                           |
+| 4       | INT32             | 32-bit signed integer                                           |
+| 5       | VARINT32          | Variable-length encoded 32-bit signed integer                   |
+| 6       | INT64             | 64-bit signed integer                                           |
+| 7       | VARINT64          | Variable-length encoded 64-bit signed integer                   |
+| 8       | TAGGED_INT64      | Hybrid encoded 64-bit signed integer                            |
+| 9       | UINT8             | 8-bit unsigned integer                                          |
+| 10      | UINT16            | 16-bit unsigned integer                                         |
+| 11      | UINT32            | 32-bit unsigned integer                                         |
+| 12      | VAR_UINT32        | Variable-length encoded 32-bit unsigned integer                 |
+| 13      | UINT64            | 64-bit unsigned integer                                         |
+| 14      | VAR_UINT64        | Variable-length encoded 64-bit unsigned integer                 |
+| 15      | TAGGED_UINT64     | Hybrid encoded 64-bit unsigned integer                          |
+| 16      | FLOAT8            | 8-bit floating point (float8)                                   |
+| 17      | FLOAT16           | 16-bit floating point (half precision)                          |
+| 18      | BFLOAT16          | 16-bit brain floating point                                     |
+| 19      | FLOAT32           | 32-bit floating point (single precision)                        |
+| 20      | FLOAT64           | 64-bit floating point (double precision)                        |
+| 21      | STRING            | UTF-8/UTF-16/Latin1 encoded string                              |
+| 22      | LIST              | Ordered collection (List, Array, Vector)                        |
+| 23      | SET               | Unordered collection of unique elements                         |
+| 24      | MAP               | Key-value mapping                                               |
+| 25      | ENUM              | Unbound enum (no wire registration identity)                    |
+| 26      | TYPED_ENUM        | Enum registered by numeric ID                                   |
+| 27      | NAMED_ENUM        | Enum registered by namespace + type name                        |
+| 28      | STRUCT            | Unbound non-evolving struct (same-schema, no wire identity)     |
+| 29      | TYPED_STRUCT      | Non-evolving struct registered by numeric ID                    |
+| 30      | NAMED_STRUCT      | Non-evolving struct registered by namespace + type name         |
+| 31      | COMPATIBLE_STRUCT | Evolving struct carrying shared TypeDef (UNBOUND/BY_ID/BY_NAME) |
+| 32      | EXT               | Unbound extension type (no wire registration identity)          |
+| 33      | TYPED_EXT         | Extension type registered by numeric ID                         |
+| 34      | NAMED_EXT         | Extension type registered by namespace + type name              |
+| 35      | UNION             | Unbound union value (schema identity not embedded)              |
+| 36      | TYPED_UNION       | Union value with registered numeric type ID                     |
+| 37      | NAMED_UNION       | Union value with embedded type name / shared TypeDef            |
+| 38      | NONE              | Empty/unit type (no data)                                       |
+| 39      | DURATION          | Time duration (seconds + nanoseconds)                           |
+| 40      | TIMESTAMP         | Point in time (seconds + nanoseconds since epoch)               |
+| 41      | DATE              | Date without timezone (signed varint64 days)                    |
+| 42      | DECIMAL           | Arbitrary precision decimal (scale + unscaled)                  |
+| 43      | BINARY            | Raw binary data                                                 |
+| 44      | ARRAY             | Reserved for future dedicated multi-dimensional arrays          |
+| 45      | BOOL_ARRAY        | 1D boolean array                                                |
+| 46      | INT8_ARRAY        | 1D int8 array                                                   |
+| 47      | INT16_ARRAY       | 1D int16 array                                                  |
+| 48      | INT32_ARRAY       | 1D int32 array                                                  |
+| 49      | INT64_ARRAY       | 1D int64 array                                                  |
+| 50      | UINT8_ARRAY       | 1D uint8 array                                                  |
+| 51      | UINT16_ARRAY      | 1D uint16 array                                                 |
+| 52      | UINT32_ARRAY      | 1D uint32 array                                                 |
+| 53      | UINT64_ARRAY      | 1D uint64 array                                                 |
+| 54      | FLOAT8_ARRAY      | 1D float8 array                                                 |
+| 55      | FLOAT16_ARRAY     | 1D float16 array                                                |
+| 56      | BFLOAT16_ARRAY    | 1D bfloat16 array                                               |
+| 57      | FLOAT32_ARRAY     | 1D float32 array                                                |
+| 58      | FLOAT64_ARRAY     | 1D float64 array                                                |
 
 #### Type ID Encoding for User Types
 
-When registering user types (struct/ext/enum/union), the internal type ID is written as the 8-bit
-kind. The user type ID is written separately as an unsigned varint32 (small7); there is no bit
-shift or packing.
+The internal type ID is written as an 8-bit unsigned integer (varuint32 small7). For `TYPED_*`
+types, the numeric `user_type_id` follows immediately as an unsigned `varuint32`; there is no bit
+shift or packing. For unbound types (`ENUM`, `STRUCT`, `EXT`, `UNION`), no registration identity
+bytes follow the internal type ID.
 
 **Examples:**
 
-| User ID | Type              | Internal ID | Encoded User ID | Decimal |
-| ------- | ----------------- | ----------- | --------------- | ------- |
-| 0       | STRUCT            | 27          | 0               | 0       |
-| 0       | ENUM              | 25          | 0               | 0       |
-| 1       | STRUCT            | 27          | 1               | 1       |
-| 1       | COMPATIBLE_STRUCT | 28          | 1               | 1       |
-| 2       | NAMED_STRUCT      | 29          | 2               | 2       |
+| User ID | Type         | Internal ID | Encoded User ID |
+| ------- | ------------ | ----------- | --------------- |
+| none    | STRUCT       | 28          | omitted         |
+| 0       | TYPED_STRUCT | 29          | 0               |
+| 0       | TYPED_ENUM   | 26          | 0               |
+| 1       | TYPED_STRUCT | 29          | 1               |
 
 When reading type IDs:
 
-- Read internal type ID from the type ID field.
-- If the internal type is a user-registered kind, read `user_type_id` as varuint32.
+- Read the internal type ID byte.
+- If the internal type is `TYPED_ENUM`, `TYPED_STRUCT`, `TYPED_EXT`, or `TYPED_UNION`, read
+  `user_type_id` as `varuint32`.
+- If the internal type is `COMPATIBLE_STRUCT`, read the shared TypeDef entry (which encodes
+  `UNBOUND`, `BY_ID`, or `BY_NAME` in its body header).
+- If the internal type is `NAMED_*`, read meta strings (when meta share is disabled) or a shared
+  identity-only TypeDef entry (when meta share is enabled).
+- If the internal type is `ENUM`, `STRUCT`, `EXT`, or `UNION`, no identity bytes follow.
 
 ### Type mapping
 
@@ -554,14 +569,16 @@ Detailed byte layout:
 
 ```
 Byte 0:   Bitmap flags
-          - Bit 0: xlang flag (0x01)
-          - Bit 1: oob flag (0x02)
-          - Bits 2-7: reserved
+          - Bit 0:     xlang flag (0x01)
+          - Bit 1:     oob flag (0x02)
+          - Bits 2-5:  reserved (must be 0)
+          - Bits 6-7:  protocol generation (01 = Fory 2.0, i.e., 0x40)
 ```
 
 - **xlang flag** (bit 0): 1 when serialization uses Fory xlang format, 0 when serialization uses a Fory native-mode format.
 - **oob flag** (bit 1): 1 when out-of-band serialization is enabled (BufferCallback is not null), 0 otherwise.
-- **reserved bits** (bits 2-7): must be zero.
+- **reserved bits** (bits 2-5): must be zero.
+- **protocol generation** (bits 6-7): `01` (`0x40`) for Fory 2.0. Standard header bytes are `0x41` (xlang), `0x43` (xlang with OOB), `0x40` (native), and `0x42` (native with OOB). Readers MUST verify that bits 6-7 equal `01` and bits 2-5 equal `0`, rejecting any other generation value.
 
 All data is encoded in little-endian format.
 
@@ -687,42 +704,71 @@ followed by optional type-specific metadata.
 ### Type ID encoding
 
 - The type ID is written as an unsigned varint32 (small7).
-- Internal types use their internal type ID directly (low 8 bits).
-- User-registered types write the internal type ID, then write `user_type_id` as varuint32.
-  - `user_type_id` is a numeric ID (0~0xFFFFFFFE in current implementations).
-  - `internal_type_id` is one of `ENUM`, `STRUCT`, `COMPATIBLE_STRUCT`, `EXT`, or `TYPED_UNION`.
-- Named types do not embed a user ID. They use `NAMED_*` internal type IDs and carry a namespace
-  and type name (or shared TypeDef) instead.
+- Built-in types use their internal type ID directly (low 8 bits).
+- Unbound user-defined types (`ENUM`, `STRUCT`, `EXT`, `UNION`) write only the internal type ID with
+  no following registration identity bytes.
+- Numeric-ID registered user types (`TYPED_ENUM`, `TYPED_STRUCT`, `TYPED_EXT`, `TYPED_UNION`) write
+  the internal type ID followed by `user_type_id` as `varuint32` (`0~0xFFFFFFFE`).
+- Name-registered non-evolving user types (`NAMED_ENUM`, `NAMED_STRUCT`, `NAMED_EXT`, `NAMED_UNION`)
+  carry `(namespace, type_name)` as meta strings (when meta share is disabled) or as an identity-only
+  shared TypeDef (when meta share is enabled).
+- All evolving structs (whether unbound, ID-registered, or name-registered) use the single wire type
+  ID `COMPATIBLE_STRUCT` followed by a shared TypeDef entry whose body header encodes `UNBOUND`,
+  `BY_ID`, or `BY_NAME`.
 
 ### Type meta payload
 
 After the type ID:
 
-- **ENUM / STRUCT / EXT / TYPED_UNION**: no extra bytes beyond the `user_type_id` (registration by ID required on both sides).
-- **COMPATIBLE_STRUCT**:
-  - If meta share is enabled, write a shared TypeDef entry (see below).
-  - If meta share is disabled, no extra bytes.
-- **NAMED_ENUM / NAMED_STRUCT / NAMED_COMPATIBLE_STRUCT / NAMED_EXT / NAMED_UNION**:
+- **ENUM / STRUCT / EXT / UNION**: no extra identity bytes (resolved from declared field type or
+  caller-supplied target type token; rejected at dynamic `Any` positions).
+- **TYPED_ENUM / TYPED_STRUCT / TYPED_EXT / TYPED_UNION**: `varuint32 user_type_id`, no TypeDef body.
+- **COMPATIBLE_STRUCT**: a shared TypeDef entry (see below) carrying `UNBOUND`, `BY_ID`, or `BY_NAME`
+  identity and field metadata.
+- **NAMED_ENUM / NAMED_STRUCT / NAMED_EXT / NAMED_UNION**:
   - If meta share is disabled, write `namespace` and `type_name` as meta strings.
-  - If meta share is enabled, write a shared TypeDef entry (see below).
-- **UNION**: no extra bytes at this layer.
+  - If meta share is enabled, write a shared identity-only TypeDef entry (0 fields).
 - **LIST / SET / MAP / primitives**: no extra bytes at this layer.
 
-Pure id-based enum, ext, and typed-union values therefore do not carry a TypeDef
-body. Receive-side TypeDef resource limits apply only when the stream actually
+Pure id-based `TYPED_*` and unbound non-evolving `ENUM` / `STRUCT` / `EXT` / `UNION` values do not
+carry a TypeDef body. Receive-side TypeDef resource limits apply only when the stream actually
 carries shared TypeDef metadata.
 
-`ARRAY (42)` is reserved for a future xlang extension for dedicated multi-dimensional arrays and
+`ARRAY (44)` is reserved for a future xlang extension for dedicated multi-dimensional arrays and
 is not used in current xlang streams.
 
-Unregistered types are serialized as named types:
+Unregistered user-defined types use unbound wire forms:
 
-- Enums -> `NAMED_ENUM`
-- Struct-like classes -> `NAMED_STRUCT` (or `NAMED_COMPATIBLE_STRUCT` when meta share is enabled)
-- Custom extension types -> `NAMED_EXT`
-- Unions -> `NAMED_UNION`
+- Enums -> `ENUM`
+- Evolving structs (compatible mode) -> `COMPATIBLE_STRUCT` with `IDENTITY_KIND = UNBOUND` (`00`)
+- Non-evolving structs (same-schema mode or `evolving = false`) -> `STRUCT`
+- Custom extension types -> `EXT`
+- Unions -> `UNION`
 
-The namespace is the package/module name and the type name is the simple class name.
+In non-evolving mode (`compatible = false` or `evolving = false`), an unbound struct has no TypeDef
+on the wire; OOP writers require the runtime class of an unregistered struct to match the declared
+target type exactly (subclass projection requires `compatible = true`, and polymorphic subclass
+reconstruction requires explicit registration).
+
+### Target Binding and Asymmetric Registration
+
+- **Static target binding**: When decoding under a concrete expected target type (a caller-supplied
+  root target type token, a statically declared struct field type, a statically declared
+  container/array/map element type, or a statically declared union case type), readers MUST bind
+  `UNBOUND` wire types (`ENUM`, `STRUCT`, `EXT`, `UNION`, and `COMPATIBLE_STRUCT` with
+  `IDENTITY_KIND = UNBOUND`) directly to that expected target type.
+- **Dynamic / `Any` rejection**: At dynamic `Any` positions (untyped root reads, dynamic fields,
+  untyped container elements, or unknown union cases), readers MUST reject `UNBOUND` wire types
+  (`ENUM`, `STRUCT`, `EXT`, `UNION`, and `COMPATIBLE_STRUCT` with `UNBOUND` identity), except when
+  compatible skip consumes a removed field or an explicit opt-in unknown-struct policy applies.
+  `UNBOUND` wire metadata MUST NEVER populate dynamic ID or name registries.
+- **Asymmetric registration**: Under a concrete expected target type, readers MUST accept matching
+  payloads regardless of whether the writer emitted `UNBOUND`, `BY_ID`, or `BY_NAME` wire identity.
+  The reader consumes the wire identity bytes determined by the wire type ID (none for `UNBOUND`,
+  `user_type_id` for `BY_ID`, or name meta strings / identity TypeDef for `BY_NAME`) and decodes the
+  value against the expected local target type (applying compatible TypeDef field mapping when
+  `COMPATIBLE_STRUCT` is used). At dynamic `Any` positions, writer and reader MUST agree on the
+  registered numeric ID or `(namespace, type_name)`.
 
 ### Shared Type Meta (streaming)
 
@@ -756,7 +802,8 @@ TypeDef bytes include the 8-byte global header and optional size extension.
 
 ### TypeDef (schema evolution metadata)
 
-TypeDef describes a struct-like type (or a named enum/ext) for schema evolution and name
+TypeDef describes an evolving struct (`COMPATIBLE_STRUCT`) or a shared identity-only named type
+(`NAMED_ENUM`, `NAMED_STRUCT`, `NAMED_EXT`, or `NAMED_UNION`) for schema evolution and name
 resolution. It is encoded as:
 
 ```
@@ -793,22 +840,25 @@ owner for that identity.
 TypeDef body has a single layer (fields are flattened in class hierarchy order):
 
 ```
-| meta header (1 byte) | type spec | field info ... |
+| meta header (1 byte) | [extra num_fields] | [type spec] | [field info ...] |
 ```
 
-Meta header byte for struct TypeDefs:
+Meta header byte for evolving struct TypeDefs (`COMPATIBLE_STRUCT`):
 
-- Bit 7: `IS_STRUCT` (1).
-- Bit 6: `COMPATIBLE`.
-- Bit 5: `REGISTER_BY_NAME` (1 = namespace + type name, 0 = numeric user type ID).
+- Bit 7: `IS_COMPATIBLE_STRUCT` (`1`).
+- Bits 5-6: `IDENTITY_KIND` (2 bits):
+  - `00`: `UNBOUND` (no user type ID and no namespace/type name)
+  - `01`: `BY_ID` (followed by `varuint32 user_type_id`)
+  - `10`: `BY_NAME` (followed by `namespace` + `type_name` meta strings)
+  - `11`: reserved (MUST be rejected on cold parse)
 - Bits 0-4: `num_fields` (0-30).
   - If `num_fields == 31`, read an extra `varuint32` and add it.
 
-Meta header byte for non-struct TypeDefs:
+Meta header byte for non-evolving identity-only TypeDefs (`NAMED_*` with meta share enabled):
 
-- Bit 7: `IS_STRUCT` (0).
+- Bit 7: `IS_COMPATIBLE_STRUCT` (`0`).
 - Bits 4-6: reserved (must be zero).
-- Bits 0-3: kind code.
+- Bits 0-3: kind code (0 fields; no field info list follows).
 
 Readers may reject a received TypeDef that exceeds runtime resource limits such
 as maximum metadata body bytes or maximum fields in one struct TypeDef. These
@@ -816,24 +866,23 @@ limits are receive-side resource controls and do not change TypeDef wire
 encoding, type identity, dynamic loading, unknown-type handling, registration
 policy, or schema-evolution semantics.
 
-Non-struct kind codes:
+Identity-only kind codes (`bit 7 == 0`):
 
-- `0`: `ENUM`
-- `1`: `NAMED_ENUM`
-- `2`: `EXT`
-- `3`: `NAMED_EXT`
-- `4`: `TYPED_UNION`
-- `5`: `NAMED_UNION`
-- `6-14`: reserved
+- `0`: `NAMED_ENUM`
+- `1`: `NAMED_STRUCT` (non-evolving, 0 fields)
+- `2`: `NAMED_EXT`
+- `3`: `NAMED_UNION`
+- `4-14`: reserved
 - `15`: extended-kind escape, rejected until defined
 
 Type spec:
 
-- If `REGISTER_BY_NAME` is set:
-  - `namespace` meta string
-  - `type_name` meta string
-- Otherwise:
-  - user type ID as `varuint32`
+- For `IS_COMPATIBLE_STRUCT == 1`:
+  - `IDENTITY_KIND == 00` (`UNBOUND`): omitted (0 bytes).
+  - `IDENTITY_KIND == 01` (`BY_ID`): `user_type_id` as `varuint32`.
+  - `IDENTITY_KIND == 10` (`BY_NAME`): `namespace` meta string followed by `type_name` meta string.
+- For `IS_COMPATIBLE_STRUCT == 0`:
+  - `namespace` meta string followed by `type_name` meta string.
 
 Field info list:
 
@@ -865,8 +914,16 @@ Field header layout:
 Field type info:
 
 - The top-level field type is written as `varuint32(type_id)` (small7) without flags.
+- **Registration identity stripping invariant**: All user-defined child field types MUST strip their
+  registration identity before encoding in `field_info[]` so the enclosing struct's TypeDef bytes
+  and 52-bit header hash do not depend on whether nested child types are registered:
+  - `ENUM` / `TYPED_ENUM` / `NAMED_ENUM` -> `ENUM (25)`
+  - `STRUCT` / `TYPED_STRUCT` / `NAMED_STRUCT` -> `STRUCT (28)`
+  - `COMPATIBLE_STRUCT` -> `COMPATIBLE_STRUCT (31)`
+  - `EXT` / `TYPED_EXT` / `NAMED_EXT` -> `EXT (32)`
+  - `UNION` / `TYPED_UNION` / `NAMED_UNION` -> `UNION (35)`
 - For `LIST` / `SET`, an element type follows, encoded as
-  `(nested_type_id << 2) | (nullable << 1) | tracking_ref`.
+  `(nested_type_id << 2) | (nullable << 1) | tracking_ref` (applying the same identity stripping).
 - For `MAP`, key type and value type follow, both encoded the same way.
 - One-dimensional primitive arrays use `*_ARRAY` type IDs; other arrays are encoded as `LIST`.
 
@@ -1504,7 +1561,7 @@ Float array specifics:
 
 Current xlang does not define a dedicated multi-dimensional array/tensor encoding. Multi-dimensional
 arrays are serialized as nested lists, while one-dimensional primitive arrays use the `*_ARRAY`
-type IDs. Internal type ID `ARRAY (42)` is reserved for a future dedicated multi-dimensional array
+type IDs. Internal type ID `ARRAY (44)` is reserved for a future dedicated multi-dimensional array
 encoding and is not used in current xlang streams.
 
 #### object array
@@ -1800,7 +1857,7 @@ MurmurHash3 x64_128 of the struct fingerprint string:
 - Field identifier is the tag ID if present, otherwise the snake_case field name.
 - Sort by the field identifier comparator from [Field order](#field-order) before concatenation.
 - `field_type_fingerprint` is recursive:
-  - Leaf: `<type_id>,<ref>,<nullable>`
+  - Leaf: `<type_id>,<ref>,<nullable>` (all user-defined type IDs — `ENUM`, `TYPED_ENUM`, `NAMED_ENUM`, `STRUCT`, `TYPED_STRUCT`, `NAMED_STRUCT`, `COMPATIBLE_STRUCT`, `EXT`, `TYPED_EXT`, `NAMED_EXT`, `UNION`, `TYPED_UNION`, `NAMED_UNION` — MUST normalize to `UNKNOWN (0)` so schema hashes remain invariant under asymmetric registration)
   - `LIST` / `SET`: `<type_id>,<ref>,<nullable>[<element_fingerprint>]`
   - `MAP`: `<type_id>,<ref>,<nullable>[<key_fingerprint>|<value_fingerprint>]`
 - Nested container element/key/value fingerprints include nested type ID, container shape, and effective integer encoding, but nested `nullable` and `ref` policy are always hashed as `0`. Only the root field `nullable` and `ref` bits participate in schema hash, because nested reads honor the wire null/ref flags directly.
@@ -1815,9 +1872,9 @@ value; polymorphic fields include type meta.
 #### Compatible mode (meta share enabled)
 
 The field value layout is the same as same-schema mode, but the type meta for
-`COMPATIBLE_STRUCT` and `NAMED_COMPATIBLE_STRUCT` uses shared TypeDef entries. Deserializers use
-TypeDef to map fields by name or tag ID and to honor nullable/ref flags from metadata; unknown fields
-are skipped.
+`COMPATIBLE_STRUCT` uses shared TypeDef entries (carrying `UNBOUND`, `BY_ID`, or `BY_NAME` identity).
+Deserializers use TypeDef to map fields by name or tag ID and to honor nullable/ref flags from
+metadata; unknown fields are skipped.
 
 ### Union
 
@@ -1850,15 +1907,15 @@ Rules:
 
 | Type ID | Name        | Meaning                                              |
 | ------: | ----------- | ---------------------------------------------------- |
-|      33 | UNION       | Union value, schema identity not embedded            |
-|      34 | TYPED_UNION | Union value with registered numeric type ID          |
-|      35 | NAMED_UNION | Union value with embedded type name / shared TypeDef |
+|      35 | UNION       | Unbound union value, schema identity not embedded    |
+|      36 | TYPED_UNION | Union value with registered numeric type ID          |
+|      37 | NAMED_UNION | Union value with embedded type name / shared TypeDef |
 
 Type meta encoding:
 
-- `UNION (33)`: no additional type meta payload.
-- `TYPED_UNION (34)`: write `user_type_id` as varuint32 after the type ID.
-- `NAMED_UNION (35)`: followed by named type meta (namespace + type name, or shared TypeDef marker/body).
+- `UNION (35)`: no additional type meta payload.
+- `TYPED_UNION (36)`: write `user_type_id` as varuint32 after the type ID.
+- `NAMED_UNION (37)`: followed by named type meta (namespace + type name, or shared TypeDef marker/body).
 
 Field TypeDef metadata MUST use `UNION` for statically typed union fields,
 including generated typed ADT union fields. It MUST NOT use `TYPED_UNION` or
@@ -1883,7 +1940,9 @@ alternative IDs.
 | field_ref_meta | field_value_type_meta | field_value_bytes |
 ```
 
-This is required even for primitives so unknown alternatives can be skipped safely.
+This is required even for primitives so unknown alternatives can be skipped safely. When reading a
+known `case_id` whose schema declares a concrete case value type, readers MUST supply that declared
+case type as the expected target so unbound case payloads can be decoded without registration.
 
 If a reader sees a `case_id` that is not present in its local union
 schema, it SHOULD preserve the unknown case when the target language has a
@@ -1910,13 +1969,13 @@ unchanged, including `0` if that was the original peer schema case ID.
 **UNION (schema known from context)**
 
 ```
-| ... outer ref meta ... | type_id=UNION(33) | case_id | case_value |
+| ... outer ref meta ... | type_id=UNION(35) | case_id | case_value |
 ```
 
 **TYPED_UNION (schema identified by numeric id)**
 
 ```
-| ... outer ref meta ... | type_id=TYPED_UNION(34) | user_type_id | case_id | case_value |
+| ... outer ref meta ... | type_id=TYPED_UNION(36) | user_type_id | case_id | case_value |
 ```
 
 user_type_id: varuint32 numeric registration ID for the union schema.
@@ -1924,16 +1983,17 @@ user_type_id: varuint32 numeric registration ID for the union schema.
 **NAMED_UNION (schema embedded by name/typedef)**
 
 ```
-| ... outer ref meta ... | type_id=NAMED_UNION(35) | name_or_typedef | case_id | case_value |
+| ... outer ref meta ... | type_id=NAMED_UNION(37) | name_or_typedef | case_id | case_value |
 ```
 
 #### Decoding rules
 
 1. Read outer ref meta and `type_id`.
-2. If `TYPED_UNION`, read `user_type_id` and resolve the union schema by ID.
-3. If `NAMED_UNION`, read named type meta and resolve the union schema.
-4. Read `case_id`.
-5. Read `case_value` as Any-style value (ref meta + type meta + value).
+2. If `UNION (35)`, resolve the union schema from the expected declared union target type; reject if no concrete union target is known (for example, at a dynamic `Any` position).
+3. If `TYPED_UNION (36)`, read `user_type_id` and resolve the union schema by ID (or bind to the expected declared union target).
+4. If `NAMED_UNION (37)`, read named type meta and resolve the union schema by name (or bind to the expected declared union target).
+5. Read `case_id`.
+6. Read `case_value` as an Any-style value (ref meta + type meta + value), supplying the declared case type as the expected target when `case_id` is known.
 
 If `case_id` is unknown, the decoder MUST still consume the case value using `field_value_type_meta` and
 standard `skipValue(type_id)`.

@@ -40,9 +40,7 @@ class ExtSerializerGenerator extends BaseSerializerGenerator {
     super(typeInfo, builder, scope);
     this.typeInfo = typeInfo;
     this.typeMeta = TypeMeta.fromTypeInfo(this.typeInfo, this.builder.resolver);
-    this.serializerExpr = TypeId.isNamedType(typeInfo.typeId)
-      ? `${this.builder.getTypeResolverName()}.getSerializerByName(${CodecBuilder.sourceString(typeInfo.named!)})`
-      : `${this.builder.getTypeResolverName()}.getSerializerById(${typeInfo.typeId}, ${typeInfo.userTypeId})`;
+    this.serializerExpr = this.builder.typeResolver.serializerExpr(typeInfo, this.builder.resolver);
     this.ownTypeInfoExpr = `${this.serializerExpr}.getTypeInfo()`;
   }
 
@@ -92,54 +90,87 @@ class ExtSerializerGenerator extends BaseSerializerGenerator {
 
   readTypeInfo(): string {
     const internalTypeId = this.getInternalTypeId();
-    let namesStmt = "";
-    let typeMetaStmt = "";
-    let readUserTypeIdStmt = "";
+    const wireTypeId = this.scope.uniqueName("wireTypeId");
+    const identityKind = this.typeInfo.identityKind;
+    let bodyStmt = "";
     switch (internalTypeId) {
       case TypeId.EXT:
-        readUserTypeIdStmt = `${this.builder.reader.readVarUint32Small7()};`;
+        bodyStmt = `
+          if (${wireTypeId} !== ${TypeId.EXT}) {
+            ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.EXT, identityKind)};
+          }
+        `;
         break;
-      case TypeId.NAMED_EXT:
-        if (!this.builder.resolver.isCompatible()) {
-          namesStmt = `
-            ${this.builder.metaStringResolver.readNamespace()};
-            ${this.builder.metaStringResolver.readTypeName()};
-          `;
-        } else {
-          typeMetaStmt = `
-          ${this.builder.typeMetaResolver.readNamedTypeMeta(
-            TypeId.NAMED_EXT,
-            this.typeInfo.namespace,
-            this.typeInfo.typeName,
-            "serializer",
-          )};
-          `;
-        }
+      case TypeId.TYPED_EXT: {
+        const wireUserTypeId = this.scope.uniqueName("wireUserTypeId");
+        bodyStmt = `
+          if (${wireTypeId} === ${TypeId.TYPED_EXT}) {
+            const ${wireUserTypeId} = ${this.builder.reader.readVarUint32Small7()};
+            if (${wireUserTypeId} !== ${this.typeInfo.userTypeId}) {
+              ${this.builder.typeMetaResolver.throwUserTypeIdMismatch(TypeId.TYPED_EXT, this.typeInfo.userTypeId, wireUserTypeId)};
+            }
+          } else {
+            ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.TYPED_EXT, identityKind)};
+          }
+        `;
         break;
+      }
+      case TypeId.NAMED_EXT: {
+        const wireNs = this.scope.uniqueName("wireNs");
+        const wireName = this.scope.uniqueName("wireName");
+        bodyStmt = `
+          if (${wireTypeId} === ${TypeId.NAMED_EXT}) {
+            ${
+              !this.builder.resolver.isCompatible()
+                ? `
+                  const ${wireNs} = ${this.builder.metaStringResolver.readNamespace()};
+                  const ${wireName} = ${this.builder.metaStringResolver.readTypeName()};
+                  if (${wireNs} !== ${CodecBuilder.sourceString(this.typeInfo.namespace)} || ${wireName} !== ${CodecBuilder.sourceString(this.typeInfo.typeName)}) {
+                    ${this.builder.typeMetaResolver.throwNamedTypeMismatch(TypeId.NAMED_EXT, this.typeInfo.namespace, this.typeInfo.typeName, wireNs, wireName)};
+                  }
+                `
+                : `${this.builder.typeMetaResolver.readNamedTypeMeta(
+                    TypeId.NAMED_EXT,
+                    this.typeInfo.namespace,
+                    this.typeInfo.typeName,
+                    "serializer",
+                  )};`
+            }
+          } else {
+            ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.NAMED_EXT, identityKind)};
+          }
+        `;
+        break;
+      }
     }
     return `
-      ${this.builder.reader.readUint8()};
-      ${readUserTypeIdStmt}
-      ${namesStmt}
-      ${typeMetaStmt}
+      const ${wireTypeId} = ${this.builder.reader.readUint8()};
+      ${bodyStmt}
     `;
   }
 
   readEmbed() {
+    const scope = this.scope;
+    const builder = this.builder;
+    const serializerExpr = this.serializerExpr;
     return new Proxy(
       {},
       {
         get: (target, prop: string) => {
+          if (prop === "readWithDepth") {
+            return (accessor: (expr: string) => string, refState: string) => {
+              const name = scope.declare("ext_ser", serializerExpr);
+              const result = scope.uniqueName("result");
+              return `
+                ${builder.getReadContextName()}.incReadDepth();
+                let ${result} = ${name}.read(${refState});
+                ${builder.getReadContextName()}.decReadDepth();
+                ${accessor(result)};
+              `;
+            };
+          }
           return (accessor: (expr: string) => string, ...args: string[]) => {
-            const name = this.scope.declare(
-              "ext_ser",
-              TypeId.isNamedType(this.typeInfo.typeId)
-                ? this.builder.typeResolver.getSerializerByName(this.typeInfo.named!)
-                : this.builder.typeResolver.getSerializerById(
-                    this.typeInfo.typeId,
-                    this.typeInfo.userTypeId,
-                  ),
-            );
+            const name = scope.declare("ext_ser", serializerExpr);
             return accessor(`${name}.${prop}(${args.join(",")})`);
           };
         },
@@ -153,15 +184,7 @@ class ExtSerializerGenerator extends BaseSerializerGenerator {
       {
         get: (target, prop: string) => {
           return (accessor: string) => {
-            const name = this.scope.declare(
-              "ext_ser",
-              TypeId.isNamedType(this.typeInfo.typeId)
-                ? this.builder.typeResolver.getSerializerByName(this.typeInfo.named!)
-                : this.builder.typeResolver.getSerializerById(
-                    this.typeInfo.typeId,
-                    this.typeInfo.userTypeId,
-                  ),
-            );
+            const name = this.scope.declare("ext_ser", this.serializerExpr);
             return `${name}.${prop}(${accessor})`;
           };
         },
@@ -175,6 +198,8 @@ class ExtSerializerGenerator extends BaseSerializerGenerator {
     let writeUserTypeIdStmt = "";
     switch (internalTypeId) {
       case TypeId.EXT:
+        break;
+      case TypeId.TYPED_EXT:
         writeUserTypeIdStmt = this.builder.writer.writeVarUint32Small7(this.typeInfo.userTypeId);
         break;
       case TypeId.NAMED_EXT:
@@ -228,4 +253,5 @@ class ExtSerializerGenerator extends BaseSerializerGenerator {
 }
 
 CodegenRegistry.register(TypeId.EXT, ExtSerializerGenerator);
+CodegenRegistry.register(TypeId.TYPED_EXT, ExtSerializerGenerator);
 CodegenRegistry.register(TypeId.NAMED_EXT, ExtSerializerGenerator);

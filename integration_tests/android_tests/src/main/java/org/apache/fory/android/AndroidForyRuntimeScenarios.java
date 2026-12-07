@@ -90,7 +90,7 @@ public final class AndroidForyRuntimeScenarios {
         Fory.builder().withXlang(true).registerGuavaTypes(false).withCompatible(true).build();
 
     Union2<String, Integer> value = Union2.ofT2(26);
-    Object copy = roundTrip(fory, value);
+    Object copy = fory.deserialize(fory.serialize(value), Union2.class);
 
     checkEquals(value, copy);
   }

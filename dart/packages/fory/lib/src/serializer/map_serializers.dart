@@ -239,6 +239,7 @@ final class MapSerializer extends Serializer<Map> {
     FieldType? keyFieldType,
     FieldType? valueFieldType, {
     bool hasPreservedRef = false,
+    bool allowSkipUnknown = false,
   }) {
     return readTypedMapPayload<Object?, Object?>(
       context,
@@ -247,6 +248,7 @@ final class MapSerializer extends Serializer<Map> {
       (value) => value,
       (value) => value,
       hasPreservedRef: hasPreservedRef,
+      allowSkipUnknown: allowSkipUnknown,
     );
   }
 }
@@ -260,17 +262,18 @@ Map<K, V> readTypedMapPayload<K, V>(
   K Function(Object? value) convertKey,
   V Function(Object? value) convertValue, {
   bool hasPreservedRef = false,
+  bool allowSkipUnknown = false,
 }) {
   var remaining = context.buffer.readVarUint32();
   context.reserveGraphMemory(_mapOwnerBytes + remaining * 2 * _referenceBytes);
   final declaredKeyTypeInfo =
       keyFieldType == null || keyFieldType.isDynamic
           ? null
-          : context.typeResolver.resolveFieldType(keyFieldType);
+          : context.typeResolver.tryResolveFieldType(keyFieldType);
   final declaredValueTypeInfo =
       valueFieldType == null || valueFieldType.isDynamic
           ? null
-          : context.typeResolver.resolveFieldType(valueFieldType);
+          : context.typeResolver.tryResolveFieldType(valueFieldType);
   final result = <K, V>{};
   if (hasPreservedRef) {
     context.reference(result);
@@ -281,13 +284,20 @@ Map<K, V> readTypedMapPayload<K, V>(
     final valueHasNull = (header & MapFlags.valueHasNull) != 0;
     if (keyHasNull || valueHasNull) {
       result[convertKey(
-        _readNullChunkKey(context, header, keyFieldType, declaredKeyTypeInfo),
+        _readNullChunkKey(
+          context,
+          header,
+          keyFieldType,
+          declaredKeyTypeInfo,
+          allowSkipUnknown: allowSkipUnknown,
+        ),
       )] = convertValue(
         _readNullChunkValue(
           context,
           header,
           valueFieldType,
           declaredValueTypeInfo,
+          allowSkipUnknown: allowSkipUnknown,
         ),
       );
       remaining -= 1;
@@ -306,8 +316,18 @@ Map<K, V> readTypedMapPayload<K, V>(
     if (chunkSize == 0 || chunkSize > remaining) {
       _throwInvalidMapChunk(chunkSize, remaining);
     }
-    final keyTypeInfo = keyDeclared ? null : context.readTypeMetaValue();
-    final valueTypeInfo = valueDeclared ? null : context.readTypeMetaValue();
+    final keyTypeInfo =
+        keyDeclared
+            ? null
+            : (allowSkipUnknown
+                ? context.readSkipTypeMetaValue()
+                : context.readTypeMetaValue(declaredKeyTypeInfo));
+    final valueTypeInfo =
+        valueDeclared
+            ? null
+            : (allowSkipUnknown
+                ? context.readSkipTypeMetaValue()
+                : context.readTypeMetaValue(declaredValueTypeInfo));
     final resolvedKeyTypeInfo = keyDeclared ? declaredKeyTypeInfo : keyTypeInfo;
     final resolvedValueTypeInfo =
         valueDeclared ? declaredValueTypeInfo : valueTypeInfo;
@@ -336,12 +356,14 @@ Map<K, V> readTypedMapPayload<K, V>(
                 keyFieldType!,
                 declaredKeyTypeInfo!,
                 trackRef: keyTrackRef,
+                allowSkipUnknown: allowSkipUnknown,
               )
               : _readResolvedMapValue(
                 context,
                 keyTypeInfo!,
                 null,
                 trackRef: keyTrackRef,
+                allowSkipUnknown: allowSkipUnknown,
               );
       final value =
           valueDeclared
@@ -350,12 +372,14 @@ Map<K, V> readTypedMapPayload<K, V>(
                 valueFieldType!,
                 declaredValueTypeInfo!,
                 trackRef: valueTrackRef,
+                allowSkipUnknown: allowSkipUnknown,
               )
               : _readResolvedMapValue(
                 context,
                 valueTypeInfo!,
                 null,
                 trackRef: valueTrackRef,
+                allowSkipUnknown: allowSkipUnknown,
               );
       result[convertKey(key)] = convertValue(value);
     }
@@ -474,8 +498,9 @@ Object? _readNullChunkKey(
   ReadContext context,
   int header,
   FieldType? keyFieldType,
-  TypeInfo? declaredKeyTypeInfo,
-) {
+  TypeInfo? declaredKeyTypeInfo, {
+  required bool allowSkipUnknown,
+}) {
   final keyHasNull = (header & MapFlags.keyHasNull) != 0;
   if (keyHasNull) {
     return null;
@@ -488,17 +513,24 @@ Object? _readNullChunkKey(
       keyFieldType,
       declaredKeyTypeInfo!,
       trackRef: trackRef,
+      allowSkipUnknown: allowSkipUnknown,
     );
   }
-  return trackRef ? context.readRef() : context.readNonRef();
+  if (allowSkipUnknown) {
+    return trackRef ? context.readSkipRef() : context.readSkipNonRef();
+  }
+  return trackRef
+      ? context.readRefWithExpected(declaredKeyTypeInfo)
+      : context.readNonRefWithExpected(declaredKeyTypeInfo);
 }
 
 Object? _readNullChunkValue(
   ReadContext context,
   int header,
   FieldType? valueFieldType,
-  TypeInfo? declaredValueTypeInfo,
-) {
+  TypeInfo? declaredValueTypeInfo, {
+  required bool allowSkipUnknown,
+}) {
   final valueHasNull = (header & MapFlags.valueHasNull) != 0;
   if (valueHasNull) {
     return null;
@@ -511,9 +543,15 @@ Object? _readNullChunkValue(
       valueFieldType,
       declaredValueTypeInfo!,
       trackRef: trackRef,
+      allowSkipUnknown: allowSkipUnknown,
     );
   }
-  return trackRef ? context.readRef() : context.readNonRef();
+  if (allowSkipUnknown) {
+    return trackRef ? context.readSkipRef() : context.readSkipNonRef();
+  }
+  return trackRef
+      ? context.readRefWithExpected(declaredValueTypeInfo)
+      : context.readNonRefWithExpected(declaredValueTypeInfo);
 }
 
 FieldType _declaredMapFieldType(FieldType fieldType, {required bool trackRef}) {
@@ -525,15 +563,22 @@ Object? _readDeclaredMapValue(
   FieldType fieldType,
   TypeInfo typeInfo, {
   required bool trackRef,
+  required bool allowSkipUnknown,
 }) {
   if (!trackRef) {
-    return readTypeInfoValue(context, typeInfo, fieldType);
+    return readTypeInfoValue(
+      context,
+      typeInfo,
+      fieldType,
+      allowSkipUnknown: allowSkipUnknown,
+    );
   }
-  return readFieldTypeValue<Object?>(
+  return _readResolvedMapValue(
     context,
-    _declaredMapFieldType(fieldType, trackRef: true),
     typeInfo,
-    true,
+    _declaredMapFieldType(fieldType, trackRef: true),
+    trackRef: true,
+    allowSkipUnknown: allowSkipUnknown,
   );
 }
 
@@ -542,12 +587,21 @@ Object? _readResolvedMapValue(
   TypeInfo typeInfo,
   FieldType? fieldType, {
   required bool trackRef,
+  required bool allowSkipUnknown,
 }) {
   if (!trackRef) {
-    return readTypeInfoValue(context, typeInfo, fieldType);
+    return readTypeInfoValue(
+      context,
+      typeInfo,
+      fieldType,
+      allowSkipUnknown: allowSkipUnknown,
+    );
   }
   final flag = context.refReader.tryPreserveRefId(context.buffer);
   final preservedRefId = flag >= RefWriter.refValueFlag ? flag : null;
+  if (flag == RefWriter.nullFlag) {
+    return null;
+  }
   if (flag == RefWriter.refFlag) {
     return context.refReader.getReadRef();
   }
@@ -556,6 +610,7 @@ Object? _readResolvedMapValue(
     typeInfo,
     fieldType,
     hasPreservedRef: preservedRefId != null,
+    allowSkipUnknown: allowSkipUnknown,
   );
   if (preservedRefId != null &&
       typeInfo.supportsRef &&

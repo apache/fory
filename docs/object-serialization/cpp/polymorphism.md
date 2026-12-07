@@ -19,7 +19,9 @@ license: |
   limitations under the License.
 ---
 
-Apache Fory™ supports polymorphic serialization through smart pointers (`std::shared_ptr` and `std::unique_ptr`), enabling dynamic dispatch and type flexibility for inheritance hierarchies.
+Apache Fory™ supports polymorphic serialization through smart pointers (`std::shared_ptr` and `std::unique_ptr`) and `std::any`, enabling dynamic dispatch and type flexibility for inheritance hierarchies.
+
+While concrete declared types work without registration, polymorphic smart pointers (`std::shared_ptr<Base>` and `std::unique_ptr<Base>` where `Base` has virtual methods) require registering every concrete derived type before the first root `serialize` or `deserialize` call. Enclosing concrete structs (such as `Zoo` below) do not require registration when read by declared type (`deserialize<Zoo>(...)`).
 
 ## Supported Polymorphic Types
 
@@ -65,8 +67,8 @@ FORY_STRUCT(Zoo, star_animal);
 int main() {
   auto fory = Fory::builder().xlang(true).track_ref(true).build();
 
-  // Register all types with unique type IDs
-  fory.register_struct<Zoo>(100);
+  // Register concrete derived types that may appear behind std::shared_ptr<Animal>.
+  // Zoo is deserialized by its concrete declared type and does not need registration.
   fory.register_struct<Dog>(101);
   fory.register_struct<Cat>(102);
 
@@ -97,19 +99,32 @@ int main() {
 
 ## Type Registration for Polymorphism
 
-For polymorphic serialization, register derived types with unique type IDs:
+For polymorphic serialization, register every concrete derived type with a unique numeric ID or name before the first root `serialize` or `deserialize` call (registration freezes permanently on the first root operation):
 
 ```cpp
 // Register with numeric type ID
 fory.register_struct<Derived1>(100);
 fory.register_struct<Derived2>(101);
+
+// Or register with a qualified name on a separate Fory instance:
+// fory.register_struct<Derived1>("com.example.Derived1");
+// fory.register_struct<Derived2>("com.example.Derived2");
 ```
+
+For `std::any`, register the user type on `fory` and also register it for `std::any` dispatch:
+
+```cpp
+fory.register_struct<Derived1>(100);
+register_any_type<Derived1>(fory.type_resolver());
+```
+
+Unregistered payloads are rejected when deserializing into polymorphic base smart pointers or `std::any`.
 
 **Why type ID registration?**
 
 - Compact binary representation
 - Fast type lookup and dispatch
-- Consistent with non-polymorphic type registration
+- Explicit allowlist of concrete types accepted at polymorphic boundaries
 
 ## Automatic Polymorphism Detection
 
@@ -196,7 +211,6 @@ struct Container {
 FORY_STRUCT(Container, pet);
 
 auto fory = Fory::builder().xlang(true).track_ref(true).build();
-fory.register_struct<Container>(200);
 fory.register_struct<Dog>(201);
 
 Container container;
@@ -225,7 +239,6 @@ struct AnimalShelter {
 FORY_STRUCT(AnimalShelter, animals, registry);
 
 auto fory = Fory::builder().xlang(true).track_ref(true).build();
-fory.register_struct<AnimalShelter>(100);
 fory.register_struct<Dog>(101);
 fory.register_struct<Cat>(102);
 
@@ -403,7 +416,7 @@ auto fory = Fory::builder()
    relationship is not declared cannot be deserialized through that base smart
    pointer type.
 
-5. **Register all concrete types** before serialization/deserialization:
+5. **Register all concrete derived types** before the first root `serialize` or `deserialize` call:
 
    ```cpp
    fory.register_struct<Derived1>(100);
@@ -451,7 +464,8 @@ if (!decoded_result.ok()) {
 
 **Common errors:**
 
-- **Type not registered**: Register all concrete types with unique IDs before use
+- **Type not registered**: Register all concrete derived types (and `register_any_type<T>` for `std::any`) before the first root operation
+- **Registration frozen**: Complete all registrations before the first `serialize` or `deserialize` call
 - **Depth exceeded**: Increase `max_dyn_depth` for deeply nested structures
 - **Type ID conflict**: Ensure each type has a unique type ID across all registered types
 

@@ -1036,7 +1036,8 @@ TEST(SchemaEvolutionTest, PimplPropertyNestedNamedStruct) {
   auto type_info = writer.type_resolver().get_type_info<PimplCompatibleA>();
   ASSERT_TRUE(type_info.ok()) << type_info.error().to_string();
   EXPECT_EQ(type_info.value()->type_id,
-            static_cast<uint32_t>(TypeId::NAMED_COMPATIBLE_STRUCT));
+            static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT));
+  EXPECT_EQ(type_info.value()->identity_kind, IdentityKind::BY_NAME);
 
   PimplCompatibleB original;
   original.a.a(2468);

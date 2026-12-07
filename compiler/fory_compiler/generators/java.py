@@ -1028,15 +1028,15 @@ class JavaGenerator(JavaServiceGeneratorMixin, BaseGenerator):
             if isinstance(type_def, Enum):
                 if type_def.type_id is None:
                     return "Types.NAMED_ENUM"
-                return "Types.ENUM"
+                return "Types.TYPED_ENUM"
             if isinstance(type_def, Union):
                 if type_def.type_id is None:
                     return "Types.NAMED_UNION"
-                return "Types.UNION"
+                return "Types.TYPED_UNION"
             if isinstance(type_def, Message):
                 if type_def.type_id is None:
                     return "Types.NAMED_STRUCT"
-                return "Types.STRUCT"
+                return "Types.TYPED_STRUCT"
         return "Types.UNKNOWN"
 
     def get_scalar_type_id_expr(self, field_type: PrimitiveType) -> Optional[str]:

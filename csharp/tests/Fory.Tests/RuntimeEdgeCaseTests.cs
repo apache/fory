@@ -770,8 +770,8 @@ public sealed class RuntimeEdgeCaseTests
     public void ThreadSafeDottedSerializerNameRoundTrip()
     {
         using ThreadSafeFory fory = ForyRuntime.Builder().BuildThreadSafe();
-        _ = fory.Serialize(1);
         fory.Register<CustomPayload, CustomPayloadSerializer>("test.custom_payload");
+        _ = fory.Serialize(1);
 
         CustomPayload decoded = fory.Deserialize<CustomPayload>(
             fory.Serialize(new CustomPayload { Id = 7, Marker = "ignored" }));
@@ -796,7 +796,7 @@ public sealed class RuntimeEdgeCaseTests
     {
         ForyRuntime fory = ForyRuntime.Builder().Build();
         byte[] payload = fory.Serialize(123);
-        payload[0] = 0;
+        payload[0] = ForyHeaderFlag.ProtocolGenV2;
 
         InvalidDataException exception = Assert.Throws<InvalidDataException>(() => fory.Deserialize<int>(payload));
         Assert.Contains("xlang bitmap mismatch", exception.Message, StringComparison.Ordinal);
@@ -808,7 +808,7 @@ public sealed class RuntimeEdgeCaseTests
         ForyRuntime fory = ForyRuntime.Builder().Build();
         byte[] payload = fory.Serialize<string?>(null);
 
-        Assert.Equal(ForyHeaderFlag.IsXlang, payload[0]);
+        Assert.Equal(ForyHeaderFlag.XlangV2, payload[0]);
         Assert.Equal(unchecked((byte)(sbyte)RefFlag.Null), payload[1]);
         Assert.Null(fory.Deserialize<string?>(payload));
     }
@@ -819,7 +819,7 @@ public sealed class RuntimeEdgeCaseTests
         ForyRuntime fory = ForyRuntime.Builder().Build();
         byte[] payload = fory.Serialize(123);
 
-        foreach (byte bitmap in new[] { (byte)0x03, (byte)0x05, (byte)0x81 })
+        foreach (byte bitmap in new[] { (byte)0x43, (byte)0x45 })
         {
             byte[] invalidPayload = [.. payload];
             invalidPayload[0] = bitmap;
@@ -827,6 +827,16 @@ public sealed class RuntimeEdgeCaseTests
             InvalidDataException exception =
                 Assert.Throws<InvalidDataException>(() => fory.Deserialize<int>(invalidPayload));
             Assert.Contains("unsupported root header bitmap", exception.Message, StringComparison.Ordinal);
+        }
+
+        foreach (byte bitmap in new[] { (byte)0x00, (byte)0x01, (byte)0x81, (byte)0xC1 })
+        {
+            byte[] invalidPayload = [.. payload];
+            invalidPayload[0] = bitmap;
+
+            InvalidDataException exception =
+                Assert.Throws<InvalidDataException>(() => fory.Deserialize<int>(invalidPayload));
+            Assert.Contains("unsupported protocol generation", exception.Message, StringComparison.Ordinal);
         }
     }
 
@@ -1127,7 +1137,7 @@ public sealed class RuntimeEdgeCaseTests
     public void TypeMetaHashHitSkipsBody()
     {
         TypeMeta typeMeta = new(
-            (uint)TypeId.Struct,
+            (uint)TypeId.CompatibleStruct,
             902,
             MetaString.Empty('.', '_'),
             MetaString.Empty('$', '_'),
@@ -1165,7 +1175,7 @@ public sealed class RuntimeEdgeCaseTests
         TypeInfo.TypeMetaCacheEntry local = typeInfo.GetTypeMetaCacheEntry(trackRef: false);
         ulong currentHeader = (local.HeaderHash << TypeMetaConstants.TypeMetaHashShift) | 3;
         TypeMeta remote = new(
-            (uint)TypeId.Struct,
+            (uint)TypeId.CompatibleStruct,
             903,
             MetaString.Empty('.', '_'),
             MetaString.Empty('$', '_'),
@@ -1404,7 +1414,7 @@ public sealed class RuntimeEdgeCaseTests
         }
 
         return new TypeMeta(
-            (uint)TypeId.Struct,
+            (uint)TypeId.CompatibleStruct,
             userTypeId,
             MetaString.Empty('.', '_'),
             MetaString.Empty('$', '_'),
@@ -1594,7 +1604,7 @@ public sealed class RuntimeEdgeCaseTests
         ForyRuntime writer = ForyRuntime.Builder().Build();
         writer.Register<CustomPayload, CustomPayloadSerializer>(703);
         byte[] payload = writer.Serialize<object?>(new CustomPayload { Id = 9, Marker = "ignored" });
-        byte[] invalidPayload = RewriteRootUserTypeId(payload, TypeId.Ext, 704);
+        byte[] invalidPayload = RewriteRootUserTypeId(payload, TypeId.TypedExt, 704);
 
         ForyRuntime reader = ForyRuntime.Builder().Build();
         TypeNotRegisteredException exception =

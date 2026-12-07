@@ -834,12 +834,13 @@ public sealed class ForyRuntimeTests
     }
 
     [Fact]
-    public void ThreadSafeForyRegistrationAppliesToInitializedThreadLocalInstance()
+    public void ThreadSafeForyFreezesRegistrationAfterFirstUse()
     {
         using ThreadSafeFory fory = ForyRuntime.Builder().TrackRef(true).BuildThreadSafe();
         _ = fory.Serialize(1);
-        fory.Register<Node>(952);
+        Assert.Throws<InvalidOperationException>(() => fory.Register<Node>(952));
 
+        // Unregistered Node still works cleanly via Fory 2.0 UNBOUND mode.
         Node source = new() { Value = 7 };
         source.Next = source;
         Node decoded = fory.Deserialize<Node>(fory.Serialize(source));
@@ -3088,14 +3089,14 @@ public sealed class ForyRuntimeTests
     }
 
     [Fact]
-    public void TypeResolverVersionHashIncludesUnregisteredTypeBindings()
+    public void TypeResolverVersionHashIsStableAcrossLazyUnregisteredBindings()
     {
         TypeResolver resolver = new();
         ulong baselineHash = resolver.VersionHash();
         _ = resolver.GetTypeInfo<List<int>>();
         ulong boundHash = resolver.VersionHash();
 
-        Assert.NotEqual(baselineHash, boundHash);
+        Assert.Equal(baselineHash, boundHash);
     }
 
     [Fact]
@@ -3134,7 +3135,7 @@ public sealed class ForyRuntimeTests
         writer.Register<OneStringField>(200);
         byte[] payload = writer.Serialize(new OneStringField { F1 = "hello" });
 
-        byte[] tamperedPayload = RewriteCompatibleTypeMetaTypeId(payload, (uint)TypeId.Struct);
+        byte[] tamperedPayload = RewriteCompatibleTypeMetaTypeId(payload, (uint)TypeId.NamedStruct);
 
         ForyRuntime reader = ForyRuntime.Builder().Compatible(true).Build();
         reader.Register<OneStringField>(200);
@@ -3381,14 +3382,23 @@ public sealed class ForyRuntimeTests
     {
         (int typeMetaStart, int typeMetaEnd, TypeMeta originalTypeMeta) = ReadCompatibleTypeMetaRange(payload);
 
-        TypeMeta rewrittenTypeMeta = new(
-            embeddedTypeId,
-            originalTypeMeta.UserTypeId,
-            originalTypeMeta.NamespaceName,
-            originalTypeMeta.TypeName,
-            originalTypeMeta.RegisterByName,
-            originalTypeMeta.Fields,
-            originalTypeMeta.Compressed);
+        TypeMeta rewrittenTypeMeta = embeddedTypeId == (uint)TypeId.CompatibleStruct
+            ? new(
+                embeddedTypeId,
+                originalTypeMeta.UserTypeId,
+                originalTypeMeta.NamespaceName,
+                originalTypeMeta.TypeName,
+                originalTypeMeta.IdentityKind,
+                originalTypeMeta.Fields,
+                originalTypeMeta.Compressed)
+            : new(
+                embeddedTypeId,
+                null,
+                MetaStringEncoder.Namespace.Encode("tampered", TypeMetaEncodings.NamespaceMetaStringEncodings),
+                MetaStringEncoder.TypeName.Encode("TamperedStruct", TypeMetaEncodings.TypeNameMetaStringEncodings),
+                IdentityKind.ByName,
+                [],
+                originalTypeMeta.Compressed);
         byte[] rewrittenTypeMetaBytes = rewrittenTypeMeta.Encode();
 
         byte[] rewrittenPayload = new byte[typeMetaStart + rewrittenTypeMetaBytes.Length + (payload.Length - typeMetaEnd)];

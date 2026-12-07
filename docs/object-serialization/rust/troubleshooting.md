@@ -25,24 +25,23 @@ This page covers common issues and debugging techniques for Apache Fory™ Rust.
 
 ### Type Registry Errors
 
-**Error**: `TypeId ... not found in type_info registry`
+**Error**: `TypeId ... not found in type_info registry` (or unregistered dynamic target error)
 
-**Cause**: The type was never registered with the current `Fory` instance.
+**Cause**: Concrete declared-type `serialize`/`deserialize` works without registration, so this error occurs on dynamic paths (`Box<dyn Any>`, `Rc<dyn Any>`, `Arc<dyn Any + Send + Sync>`, `dyn Trait`, or `ForyUnion` with `#[fory(unknown)] Unknown(UnknownCase)`) when a concrete target was not registered, or when a peer sends a registered wire ID or name that does not match.
 
-**Solution**: Register the type before serialization:
+**Solution**: Register every concrete dynamic target before the first root `serialize` or `deserialize` call:
 
 ```rust
 let mut fory = Fory::default();
-fory.register::<MyStruct>(100)?;  // Register before use
+fory.register::<MyStruct>(100)?;  // Register concrete dynamic targets before first use
 ```
 
 Confirm that:
 
-- Every concrete dynamic target is registered through the matching structural,
-  union, or custom serializer API.
-- The same ID or name mapping is reused on the deserialize side.
+- Every concrete dynamic target (`dyn Any`, `dyn Trait`, `UnknownCase`) is registered through the matching structural, union, or custom serializer API.
+- The same ID or name mapping is reused on peers that resolve types dynamically.
 
-For external-type serialization, register the selected external structural or
+For external-type dynamic serialization, register the selected external structural or
 custom serializer, not its third-party target:
 
 ```rust
@@ -50,8 +49,17 @@ fory.register::<UserSerializer>(100)?;
 ```
 
 Do not register `VecSerializer<UserSerializer>` or another carrier serializer.
-Register `UserSerializer`, then use recursive `list`, `map`, or `tuple`
-annotations at fields, or select the carrier serializer at a root.
+Concrete static uses work without registration; for dynamic uses, register
+`UserSerializer`, then use recursive `list`, `map`, or `tuple` annotations at
+fields, or select the carrier serializer at a root.
+
+### Registration Frozen Errors
+
+**Error**: `Error::NotAllowed` mentioning that type registration is not allowed after the first `serialize`/`deserialize` call.
+
+**Cause**: Starting the first root `serialize` or `deserialize` call permanently freezes the `Fory` instance's type registry (even if that first operation fails).
+
+**Solution**: Complete all `register*` calls before invoking any `serialize`, `serialize_to`, `serialize_with`, `deserialize`, `deserialize_from`, or `deserialize_with` method on that `Fory` instance.
 
 ### Type Mismatch Errors
 
@@ -104,9 +112,7 @@ position:
 users: Vec<third_party::User>
 ```
 
-If registration fails only in xlang mode, check whether the external structural
-serializer contains a native Rust enum variant with multiple fields. That shape
-has no xlang UNION representation; use native mode or change the shared schema.
+If using or registering an external structural serializer fails only in xlang mode, check whether it contains a native Rust enum variant with multiple fields. That shape has no xlang UNION representation; use native mode or change the shared schema.
 
 ## Debugging Techniques
 

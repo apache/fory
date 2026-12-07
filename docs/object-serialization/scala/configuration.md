@@ -24,8 +24,10 @@ This page covers Scala-specific Fory instance configuration and creation.
 ## Xlang Setup
 
 Fory Scala follows the Java builder default: xlang mode with compatible schema
-evolution. Use this path for cross-language Scala payloads, schema IDL generated
-Scala models, and macro-derived xlang serializers.
+evolution and `requireClassRegistration(true)`. Plain case classes work without
+registration when deserializing with a target type (`fory.deserialize(bytes, classOf[Person])`,
+`new TypeRef[List[Person]]() {}`, or in Scala 3 `import org.apache.fory.scala.deserialize` with
+`fory.deserialize[Person](bytes)` for non-generic classes).
 
 ```scala
 import org.apache.fory.scala.ForyScala
@@ -35,21 +37,30 @@ val fory = ForyScala.builder()
   .build()
 ```
 
-Register application classes before serialization:
+Register types explicitly before the first `serialize`, `deserialize`, or `copy` call (registration
+freezes permanently on first use, even if that call fails) when you need:
+
+- Polymorphic fields or elements (`Any`, `AnyRef`, traits, abstract classes)
+- Untyped root deserialization (`fory.deserialize(bytes)`)
+- Custom serializers (`registerSerializer` / `registerSerializerAndType`)
+- Scala 3 macro-derived `ForySerializer[T]` (`@ForyUnion` ADTs, generated schema modules, or opting
+  into macro-derived codecs instead of JVM reflection/JIT)
+- Native-mode non-plain-data classes, Scala `object` singletons, or `scala.Enumeration$Val`
+- GraalVM Native Image AOT (`ensureSerializersCompiled()`)
 
 ```scala
-fory.register(classOf[Person])
-fory.register(classOf[Point])
+fory.register(classOf[Person], 100)
+fory.register(classOf[Point], "example.Point")
 ```
 
 ## Native Mode Setup
 
-For same-language Scala/JVM payloads that need native JVM object behavior, you
-must:
-
-1. Create the Fory instance with `ForyScala.builder().withXlang(false)`, or install
-   `ForyScala` with `Fory.builder().withXlang(false).withModule(ForyScala)`.
-2. Register application classes before serialization.
+For same-language Scala/JVM payloads that need native JVM object behavior, create the Fory instance
+with `ForyScala.builder().withXlang(false)`, or install `ForyScala` with
+`Fory.builder().withXlang(false).withModule(ForyScala)`. Plain case classes and POJOs work without
+registration when deserialized with a target type (`classOf[T]` / `TypeRef`). Register polymorphic
+types, untyped roots, non-plain-data classes, `object` singletons, and Scala internal types such as
+`scala.Enumeration$Val` before the first operation:
 
 ```scala
 import org.apache.fory.scala.ForyScala
@@ -60,10 +71,12 @@ val fory = ForyScala.builder().withXlang(false)
 
 ### Registering Scala Internal Types
 
-Depending on the object types you serialize, you may need to register some Scala internal types:
+In native mode with `requireClassRegistration(true)`, register Scala `object` singletons and
+internal types such as `scala.Enumeration$Val` (along with the enclosing `Enumeration` object) when
+serializing them:
 
 ```scala
-fory.register(Class.forName("scala.Enumeration.Val"))
+fory.register(Class.forName("scala.Enumeration$Val"))
 ```
 
 To avoid such registration, you can disable class registration:

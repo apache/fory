@@ -640,7 +640,8 @@ public abstract class CollectionLikeSerializer<T> extends Serializer<T> {
     if (hasGenericParameters) {
       generics.pushGenericType(elemGenericType, readContext.getDepth());
     }
-    if (elemGenericType.isMonomorphic()) {
+    if (elemGenericType.isMonomorphic()
+        && (flags & CollectionFlags.IS_DECL_ELEMENT_TYPE) == CollectionFlags.IS_DECL_ELEMENT_TYPE) {
       Serializer serializer = elemGenericType.getSerializer(typeResolver);
       readSameTypeElements(readContext, serializer, flags, collection, numElements);
     } else {
@@ -661,14 +662,18 @@ public abstract class CollectionLikeSerializer<T> extends Serializer<T> {
       Serializer serializer;
       TypeResolver typeResolver = this.typeResolver;
       if ((flags & CollectionFlags.IS_DECL_ELEMENT_TYPE) != CollectionFlags.IS_DECL_ELEMENT_TYPE) {
-        serializer =
-            typeResolver.readTypeInfo(readContext, elementTypeInfoReadHolder).getSerializer();
+        Class<?> elemClass = elemGenericType == null ? null : elemGenericType.getCls();
+        TypeInfo elemTypeInfo =
+            (elemClass != null && elemClass != Object.class)
+                ? typeResolver.readTypeInfo(readContext, elemClass)
+                : typeResolver.readTypeInfo(readContext, elementTypeInfoReadHolder);
+        serializer = elemTypeInfo.getSerializer();
       } else {
         serializer = elemGenericType.getSerializer(typeResolver);
       }
       readSameTypeElements(readContext, serializer, flags, collection, numElements);
     } else {
-      readDifferentTypeElements(readContext, flags, collection, numElements);
+      readDifferentTypeElements(readContext, flags, collection, numElements, elemGenericType);
     }
   }
 
@@ -735,25 +740,64 @@ public abstract class CollectionLikeSerializer<T> extends Serializer<T> {
 
   /** Read elements whose type are different. */
   private <T extends Collection> void readDifferentTypeElements(
-      ReadContext readContext, int flags, T collection, int numElements) {
+      ReadContext readContext,
+      int flags,
+      T collection,
+      int numElements,
+      GenericType elemGenericType) {
+    Class<?> elemClass = elemGenericType == null ? null : elemGenericType.getCls();
+    boolean hasTarget = elemClass != null && elemClass != Object.class;
     if ((flags & CollectionFlags.TRACKING_REF) == CollectionFlags.TRACKING_REF) {
       Preconditions.checkState(config.trackingRef(), "Reference tracking is not enabled");
-      for (int i = 0; i < numElements; i++) {
-        collection.add(readContext.readRef());
+      if (hasTarget) {
+        for (int i = 0; i < numElements; i++) {
+          int nextReadRefId = readContext.tryPreserveRefId();
+          if (nextReadRefId >= Fory.NOT_NULL_VALUE_FLAG) {
+            TypeInfo elemTypeInfo = typeResolver.readTypeInfo(readContext, elemClass);
+            Object elem = readContext.readNonRef(elemTypeInfo);
+            readContext.setReadRef(nextReadRefId, elem);
+            collection.add(elem);
+          } else {
+            collection.add(readContext.getReadRef());
+          }
+        }
+      } else {
+        for (int i = 0; i < numElements; i++) {
+          collection.add(readContext.readRef());
+        }
       }
     } else {
       if ((flags & CollectionFlags.HAS_NULL) != CollectionFlags.HAS_NULL) {
-        for (int i = 0; i < numElements; i++) {
-          collection.add(readContext.readNonRef());
+        if (hasTarget) {
+          for (int i = 0; i < numElements; i++) {
+            TypeInfo elemTypeInfo = typeResolver.readTypeInfo(readContext, elemClass);
+            collection.add(readContext.readNonRef(elemTypeInfo));
+          }
+        } else {
+          for (int i = 0; i < numElements; i++) {
+            collection.add(readContext.readNonRef());
+          }
         }
       } else {
         MemoryBuffer buffer = readContext.getBuffer();
-        for (int i = 0; i < numElements; i++) {
-          byte headFlag = buffer.readByte();
-          if (headFlag == Fory.NULL_FLAG) {
-            collection.add(null);
-          } else {
-            collection.add(readContext.readNonRef());
+        if (hasTarget) {
+          for (int i = 0; i < numElements; i++) {
+            byte headFlag = buffer.readByte();
+            if (headFlag == Fory.NULL_FLAG) {
+              collection.add(null);
+            } else {
+              TypeInfo elemTypeInfo = typeResolver.readTypeInfo(readContext, elemClass);
+              collection.add(readContext.readNonRef(elemTypeInfo));
+            }
+          }
+        } else {
+          for (int i = 0; i < numElements; i++) {
+            byte headFlag = buffer.readByte();
+            if (headFlag == Fory.NULL_FLAG) {
+              collection.add(null);
+            } else {
+              collection.add(readContext.readNonRef());
+            }
           }
         }
       }

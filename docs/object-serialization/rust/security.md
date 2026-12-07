@@ -29,16 +29,21 @@ Before deserialization:
 
 - Authenticate the sender and protect message integrity at the transport or storage layer.
 - Enforce request or file size, timeout, and concurrency limits outside Fory.
-- Register only the application types the endpoint accepts and configure the reader before its
-  first root operation.
+- Prefer concrete declared target types (`deserialize::<T>(&bytes)`), which only construct `T` and
+  its statically declared field graph. When using `dyn Any`, `dyn Trait`, or `UnknownCase`,
+  register only the concrete application types the endpoint accepts and configure the reader before
+  its first root operation.
 - Validate the deserialized value against application authorization and domain rules before use.
 
 ## Built-in safeguards
 
 Security-related configuration:
 
-- Register application structs and trait-object implementations before deserializing untrusted
-  payloads.
+- Register only the concrete implementations accepted by `dyn Any`, `dyn Trait`, and `UnknownCase`
+  before the first root operation. Registration freezes permanently on the first `serialize` or
+  `deserialize` call, and unregistered wire payloads are rejected by dynamic carriers.
+- Keep `check_string_read(true)` (the default) so UTF-8 string payloads are validated before
+  constructing Rust `String` values.
 - Use `max_dyn_depth(...)` to reject unexpectedly deep dynamic object graphs.
 - Keep `max_graph_memory_bytes(...)` at the fixed `128 MiB` default for most inputs, or set a
   positive byte gate for trusted workloads with different legitimate collection/map/struct sizes.

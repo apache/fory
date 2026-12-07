@@ -57,8 +57,7 @@ impl Serializer for Point {
     }
 }
 
-let mut fory = Fory::builder().xlang(false).build();
-fory.register_serializer::<Point>(100)?;
+let fory = Fory::builder().xlang(false).build();
 
 let value = Point { value: 42 };
 let bytes = fory.serialize(&value)?;
@@ -67,9 +66,9 @@ assert_eq!(decoded, value);
 # Ok::<(), Error>(())
 ```
 
-`write_data` and `read_data` handle the EXT body. Fory's complete-value
-`write` and `read` operations supply the root or field reference and
-type-information framing.
+`write_data` and `read_data` handle the EXT body. Concrete declared-type roots
+and fields work without registration. Fory's complete-value `write` and `read`
+operations supply the root or field reference and type-information framing.
 
 `default_value` is optional. Implement it only when a null or missing
 compatible field has a meaningful value. It receives the active `ReadContext`,
@@ -109,10 +108,11 @@ impl Serializer for UuidSerializer {
 }
 ```
 
-Register the serializer, then select it at the root or field:
+Select the serializer at the root or field—no registration is required for
+concrete declared targets:
 
 ```rust
-fory.register_serializer::<UuidSerializer>(101)?;
+let fory = Fory::default();
 
 let bytes = fory.serialize_with::<UuidSerializer>(&uuid)?;
 let decoded =
@@ -153,21 +153,29 @@ impl Serializer for Point {
 }
 ```
 
-The target must implement `Send + Sync`. If this method is omitted, typed,
+The target must implement `Send + Sync`, and the serializer must be registered
+on the `Fory` instance before first use. If `read_arc_any` is omitted, typed,
 `Box`, and `Rc` operations remain available, while synchronized `Arc`
 materialization returns an error.
 
-## Registration by Name
+## Registration for Dynamic Use
 
-Use name registration when the serialized identity is a qualified name:
+Concrete declared-type roots and fields work without registration. Register a
+custom serializer by numeric ID or qualified name before the first root
+`serialize` or `deserialize` call when its target appears behind `dyn Any`,
+`dyn Trait`, `UnknownCase`, or untyped cross-peer reads, or when assigning an
+explicit wire identity:
 
 ```rust
-fory.register_serializer_by_name::<UuidSerializer>(
-    "example.Uuid",
-)?;
+let mut fory = Fory::default();
+fory.register_serializer::<UuidSerializer>(101)?;
+
+// Or, on a separate Fory instance, register by qualified name:
+// fory.register_serializer_by_name::<UuidSerializer>("example.Uuid")?;
 ```
 
-One `Fory` instance can register at most one serializer for a target.
+Registration freezes permanently on the first root `serialize` or `deserialize`
+call. One `Fory` instance can register at most one serializer for a target.
 
 ## Context Access
 
