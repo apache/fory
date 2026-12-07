@@ -25,9 +25,12 @@ import org.apache.fory.exception.ForyException;
  * Root runtime exception for JSON syntax, mapping, codec, generated-code, and resource-limit
  * failures reported by Fory JSON.
  *
- * <p>An unchecked exception thrown by application code, such as a custom codec, while a {@code
- * fromJson} root operation reads its value is reported as this exception with the original
- * exception as its cause. A {@link ForyException} or an {@link Error} propagates unchanged. Write
+ * <p>An unchecked exception thrown by application code, such as a custom codec, that reaches the
+ * root value read of a {@code fromJson} operation is reported as this exception with the original
+ * exception as its cause. A {@link ForyException} or an {@link Error} that reaches that boundary
+ * propagates unchanged. Fory JSON may wrap an application exception before it reaches the root
+ * value read, for example when a {@code JsonCreator} or {@code JsonAnySetter} method throws it; the
+ * wrapper is then a {@code ForyJsonException} that keeps the original exception as its cause. Write
  * operations and the operations passed to {@link ForyJson#readUtf8} and {@link ForyJson#writeUtf8}
  * may propagate application exceptions with their own type.
  */

@@ -1098,11 +1098,17 @@ public final class ForyJson {
    * Reports an unchecked failure of the root value read, such as one thrown by a custom codec, as a
    * {@link ForyJsonException} that keeps the failure as its cause. Fory exceptions and errors are
    * not routed here. Wrapping once per root read keeps codec, property, and generated read paths
-   * free of per-value exception handling.
+   * free of per-value exception handling. The message uses only the JSON position and the failure
+   * class name, never the failure's own {@code toString()} or message, so application code that
+   * fails again while describing itself cannot replace the original failure.
    */
   private static ForyJsonException readFailure(JsonReader reader, RuntimeException cause) {
     return new ForyJsonException(
-        "Cannot read JSON value at JSON position " + reader.position() + ": " + cause, cause);
+        "Cannot read JSON value at JSON position "
+            + reader.position()
+            + ": "
+            + cause.getClass().getName(),
+        cause);
   }
 
   private static boolean readOuterNull(JsonReader reader, TypeRef<?> type, JsonTypeInfo typeInfo) {
