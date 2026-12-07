@@ -25,6 +25,7 @@ import marshal
 import os
 import pickle
 import struct
+import sys
 import types
 from typing import Tuple
 
@@ -1363,7 +1364,15 @@ class ReduceSerializer(Serializer):
 
         # Handle different __reduce__ return formats
         if isinstance(reduce_result, str):
-            # Case 1: Just a global name (simple case)
+            # Case 1: Just a global name (simple case).
+            # Standard __reduce__ string results (such as Python 3.15 sentinels like
+            # dataclasses.MISSING) are relative to the object's module.
+            if "." not in reduce_result:
+                module_name = getattr(value, "__module__", None)
+                if isinstance(module_name, str) and module_name:
+                    module = sys.modules.get(module_name)
+                    if module is not None and getattr(module, reduce_result, None) is value:
+                        reduce_result = f"{module_name}.{reduce_result}"
             reduce_data = (0, reduce_result)
         elif isinstance(reduce_result, tuple):
             if len(reduce_result) == 2:
@@ -1943,6 +1952,21 @@ class MethodSerializer(Serializer):
         )
         read_context.reserve_graph_memory(_PY_OBJECT_OWNER_BYTES)
         return method
+
+
+class _StaticOrClassMethodSerializer(Serializer):
+    """Serializer for built-in staticmethod and classmethod descriptors."""
+
+    def write(self, write_context, value):
+        write_context.write_ref(value.__func__)
+
+    def read(self, read_context):
+        # Python 3.15 requires the wrapped callable at construction time because
+        # staticmethod.__new__ and classmethod.__new__ no longer accept zero args.
+        _authorize_callable_materialization(read_context.policy, self.type_)
+        func = read_context.read_ref()
+        read_context.reserve_graph_memory(_PY_OBJECT_OWNER_BYTES)
+        return self.type_(func)
 
 
 class ObjectSerializer(Serializer):

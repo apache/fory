@@ -83,6 +83,7 @@ from pyfory.serializer import (
     ModuleSerializer,
     MappingProxySerializer,
     MethodSerializer,
+    _StaticOrClassMethodSerializer,
     UnsupportedSerializer,
     NativeFuncMethodSerializer,
     PickleBufferSerializer,
@@ -1128,7 +1129,16 @@ class TypeResolver:
         if not self.xlang:
             if isinstance(serializer, EnumSerializer):
                 type_id = TypeId.NAMED_ENUM
-            elif isinstance(serializer, (ObjectSerializer, StatefulSerializer, NamedTupleSerializer, _ContainerSubclassSerializer)):
+            elif isinstance(
+                serializer,
+                (
+                    ObjectSerializer,
+                    StatefulSerializer,
+                    NamedTupleSerializer,
+                    _ContainerSubclassSerializer,
+                    _StaticOrClassMethodSerializer,
+                ),
+            ):
                 type_id = TypeId.NAMED_EXT
             elif self._internal_py_serializer_map.get(type(serializer)) is not None:
                 type_id = self._internal_py_serializer_map.get(type(serializer))[1]
@@ -1519,6 +1529,8 @@ class TypeResolver:
             elif cls is type(self.initialize):
                 # Handle bound method objects
                 serializer = MethodSerializer(serializer_type_resolver, cls)
+            elif cls in (staticmethod, classmethod):
+                serializer = _StaticOrClassMethodSerializer(serializer_type_resolver, cls)
             elif issubclass(cls, type):
                 # Handle Python type objects and metaclass such as numpy._DTypeMeta(i.e. np.dtype)
                 serializer = TypeSerializer(serializer_type_resolver, cls)
