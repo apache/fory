@@ -546,6 +546,14 @@ def test_decimal_reader_scale_limit(scale, accepted):
         fory.read_context.reset()
 
 
+def _decimal_from_int(value: int) -> decimal.Decimal:
+    # Build via digit tuple so tests also run on CPython builds using _pydecimal,
+    # where Decimal(int) hits sys.get_int_max_str_digits() above 4,300 digits.
+    from pyfory.serializer import _decimal_from_parts
+
+    return _decimal_from_parts(0, value)
+
+
 @pytest.mark.parametrize(
     ("magnitude_length", "accepted"),
     [
@@ -556,10 +564,10 @@ def test_decimal_reader_scale_limit(scale, accepted):
 def test_decimal_writer_magnitude_limit(magnitude_length, accepted):
     fory = Fory(xlang=True, compatible=False, ref=False)
     if accepted:
-        value = decimal.Decimal((1 << (8 * magnitude_length)) - 1)
+        value = _decimal_from_int((1 << (8 * magnitude_length)) - 1)
         assert len(value.as_tuple().digits) == 24_083
     else:
-        value = decimal.Decimal(1 << (8 * (magnitude_length - 1)))
+        value = _decimal_from_int(1 << (8 * (magnitude_length - 1)))
     if not accepted:
         with pytest.raises(ValueError, match="Decimal magnitude length"):
             fory.serialize(value)
@@ -574,7 +582,7 @@ def test_decimal_writer_keeps_buffer():
     buffer.write_bytes(b"prefix")
     writer_index = buffer.get_writer_index()
     before = buffer.to_bytes()
-    value = decimal.Decimal(1 << (8 * 10_000))
+    value = _decimal_from_int(1 << (8 * 10_000))
     with pytest.raises(ValueError, match="Decimal magnitude length 10001"):
         serializer.write(buffer, value)
     assert buffer.get_writer_index() == writer_index
@@ -616,7 +624,7 @@ def test_decimal_reader_magnitude_limit(magnitude_length, accepted):
             assert buffer.get_reader_index() == magnitude_offset
             return
         decoded = serializer.read(fory.read_context)
-        assert decoded == decimal.Decimal(1 << (8 * (magnitude_length - 1)))
+        assert decoded == _decimal_from_int(1 << (8 * (magnitude_length - 1)))
     finally:
         fory.read_context.reset()
 

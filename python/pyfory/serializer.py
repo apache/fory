@@ -400,6 +400,21 @@ _MAX_DECIMAL_MAGNITUDE_BYTES = 10_000
 _MAX_DECIMAL_MAGNITUDE_DIGITS = 24_083
 _MAX_DECIMAL_SCALE = 10_000
 _UINT64_MOD = 1 << 64
+_DECIMAL_DIGIT_CHUNK_WIDTH = 1000
+_DECIMAL_DIGIT_CHUNK_BASE = 10**_DECIMAL_DIGIT_CHUNK_WIDTH
+
+
+def _int_to_decimal_digits(magnitude: int):
+    # Pure-Python _pydecimal converts ints via str(), which hits Python's
+    # int_max_str_digits limit (default 4300) for valid Decimals up to
+    # 10,000 bytes (~24,083 digits). Convert in 1,000-digit chunks instead.
+    chunks = []
+    while magnitude >= _DECIMAL_DIGIT_CHUNK_BASE:
+        magnitude, rem = divmod(magnitude, _DECIMAL_DIGIT_CHUNK_BASE)
+        chunks.append(f"{rem:0{_DECIMAL_DIGIT_CHUNK_WIDTH}d}")
+    chunks.append(str(magnitude))
+    chunks.reverse()
+    return tuple(int(ch) for ch in "".join(chunks))
 
 
 def _encode_zigzag64(value: int) -> int:
@@ -449,7 +464,10 @@ def _decimal_from_parts(scale: int, unscaled: int) -> decimal.Decimal:
         if magnitude.bit_length() <= 63:
             digits = tuple(int(ch) for ch in str(magnitude))
         else:
-            digits = decimal.Decimal(magnitude).as_tuple().digits
+            try:
+                digits = decimal.Decimal(magnitude).as_tuple().digits
+            except ValueError:
+                digits = _int_to_decimal_digits(magnitude)
     return decimal.Decimal((sign, digits, -scale))
 
 
