@@ -85,7 +85,35 @@ const bytes = fory.serialize(
 const value = fory.deserialize(bytes);
 ```
 
-This is convenient for built-in dynamic payloads. User-defined structs, enums, and unions carried inside untyped `fory.deserialize(bytes)` or `Type.any()` fields must declare a `typeId` or `typeName` and be registered with `fory.register(...)` before the first root operation. Explicit target schemas are usually simpler and safer for stable interfaces and cross-language contracts.
+This is convenient for built-in dynamic payloads. If you want to deserialize user-defined structs, enums, or unions without passing a schema on every call—or carry them inside `Type.any()` fields—give the schema a `typeName` or `typeId` and register it once with `fory.register(...)` before the first root operation:
+
+```ts
+const registeredAccountType = Type.struct(
+  { typeName: "example.Account" },
+  {
+    id: Type.int64(),
+    owner: Type.string(),
+    active: Type.bool(),
+    nickname: Type.string().setNullable(true),
+  },
+);
+
+const fory = new Fory();
+const { serialize, deserialize } = fory.register(registeredAccountType);
+
+const bytes = serialize({
+  id: 42n,
+  owner: "Alice",
+  active: true,
+  nickname: null,
+});
+
+// Deserialize with the bound helper or directly via untyped fory.deserialize(bytes)
+const fromHelper = deserialize(bytes);
+const fromDynamic = fory.deserialize(bytes);
+```
+
+See [Type Registration](type-registration.md) for numeric ID vs. name registration, registration freeze rules, and asymmetric registration interoperability.
 
 ## Primitive Values
 

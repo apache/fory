@@ -112,7 +112,11 @@ Fory fory = Fory.builder()
     .withXlang(true)
     .build();
 
-fory.register(User.class, "example", "User");
+fory.register(User.class, "example", "User"); // or fory.register(User.class, 1)
+
+byte[] bytes = fory.serialize(user);
+// Deserialize directly without passing a target class (Kryo-style untyped read)
+User decoded = (User) fory.deserialize(bytes);
 ```
 
 Complete all registrations before the first `serialize`, `deserialize`, or `copy` call; registration

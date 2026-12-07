@@ -242,3 +242,20 @@ object Example {
 In Scala 3, you can also import `org.apache.fory.scala.deserialize` and call
 `fory.deserialize[Person](bytes)` for non-generic classes. Generic roots such as `List[Person]`
 still use `TypeRef` because the Scala 3 extension relies on `ClassTag`.
+
+### Registering Types for Untyped or Polymorphic Deserialization
+
+If you prefer calling untyped `fory.deserialize(bytes)` without passing a target class—or when using
+polymorphic fields (`Any`/`AnyRef`/traits/abstract classes), custom serializers, Scala 3
+macro-derived `ForySerializer[T]` / `@ForyUnion` ADTs, or GraalVM Native Image AOT—register types
+before the first `serialize`, `deserialize`, or `copy` call:
+
+```scala
+val fory: Fory = ForyScala.builder()
+  .withXlang(true)
+  .build()
+fory.register(classOf[Person], "example.Person") // or numeric ID: fory.register(classOf[Person], 1)
+
+val bytes = fory.serialize(Person("chaokunyang", 28))
+val decoded = fory.deserialize(bytes).asInstanceOf[Person]
+```

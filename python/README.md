@@ -149,7 +149,18 @@ result = fory.deserialize(data, Person)
 print(result)  # Person(name='Bob', age=25, ...)
 ```
 
-Typed containers (`List[T]`/`list[T]`, `Set[T]`/`set[T]`, `Tuple[T, ...]`, `Dict[K, V]`/`dict[K, V]`, `Optional[T]`), root `typing.Union[A, B]`, and parameterized generic dataclasses (such as `PageResult[Order]`) also work directly via `target_type` with `strict=True` enabled. Register types only for untyped reads (`deserialize(data)` without `target_type`), polymorphic fields, `typing.Union` dataclass fields, `pyfory.union.Union` types, custom serializers, or non-dataclass custom classes.
+Typed containers (`List[T]`/`list[T]`, `Set[T]`/`set[T]`, `Tuple[T, ...]`, `Dict[K, V]`/`dict[K, V]`, `Optional[T]`), root `typing.Union[A, B]`, and parameterized generic dataclasses (such as `PageResult[Order]`) also work directly via `target_type` with `strict=True` enabled.
+
+If you prefer calling `fory.deserialize(data)` without passing `target_type`—or when using polymorphic fields, `typing.Union` dataclass fields, `pyfory.union.Union` types, custom serializers, or non-dataclass classes—register the types once before the first `serialize`/`deserialize` call:
+
+```python
+fory = pyfory.Fory(xlang=True)
+fory.register(Person, name="example.Person")  # or type_id=1
+
+data = fory.serialize(person)
+result = fory.deserialize(data)  # no target_type needed
+print(result)
+```
 
 ## Drop-in Replacement for Pickle/Cloudpickle
 

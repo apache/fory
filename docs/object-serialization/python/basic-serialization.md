@@ -64,7 +64,22 @@ result = fory.deserialize(data, Person)
 print(result)  # Person(name='Bob', age=25, ...)
 ```
 
-`deserialize(data, target_type)` (and `loads(data, target_type)`) accepts `@dataclass` classes, `enum.Enum` subclasses, typed containers (`List[T]`/`list[T]`, `Set[T]`/`set[T]`, `Tuple[T, ...]`, `Dict[K, V]`/`dict[K, V]`, `Optional[T]`), root `typing.Union[A, B]`, and parameterized generic dataclasses (such as `PageResult[Order]`), with `strict=True` enabled in both xlang and native modes. See [Type Registration](type-registration.md) for cases that require registration (untyped reads, polymorphic fields, `typing.Union` dataclass fields, `pyfory.union.Union` subclasses, custom serializers, and non-dataclass classes).
+`deserialize(data, target_type)` (and `loads(data, target_type)`) accepts `@dataclass` classes, `enum.Enum` subclasses, typed containers (`List[T]`/`list[T]`, `Set[T]`/`set[T]`, `Tuple[T, ...]`, `Dict[K, V]`/`dict[K, V]`, `Optional[T]`), root `typing.Union[A, B]`, and parameterized generic dataclasses (such as `PageResult[Order]`), with `strict=True` enabled in both xlang and native modes.
+
+### Untyped Deserialization with Registration
+
+If you prefer pickle-style `fory.deserialize(data)` without passing `target_type` on every call—or when using polymorphic fields, `typing.Union` dataclass fields, `pyfory.union.Union` subclasses, custom serializers, or non-dataclass classes—register the types once before the first root operation:
+
+```python
+fory = pyfory.Fory(xlang=True)
+fory.register(Person, name="example.Person")  # or type_id=1
+
+data = fory.serialize(person)
+result = fory.deserialize(data)  # no target_type needed
+print(result)
+```
+
+See [Type Registration](type-registration.md) for numeric ID vs. name registration, registration freeze rules, and asymmetric registration interoperability.
 
 ## Collection Interfaces
 

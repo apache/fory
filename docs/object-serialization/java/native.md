@@ -127,6 +127,10 @@ Fory fory = Fory.builder()
 
 fory.register(Order.class, 100);
 fory.register(LineItem.class, 101);
+
+byte[] bytes = fory.serialize(order);
+// Deserialize directly without passing a target class
+Order decoded = (Order) fory.deserialize(bytes);
 ```
 
 Explicit numeric IDs avoid registration-order drift. If you use `fory.register(MyClass.class)`

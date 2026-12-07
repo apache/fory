@@ -58,6 +58,21 @@ console.log(user);
 // { id: 1n, name: 'Alice', age: 30 }
 ```
 
+If you prefer not to pass `userType` on each call—or need untyped `fory.deserialize(bytes)` or polymorphic `Type.any()` fields—assign a `typeName` or `typeId` and call `fory.register(...)` once before first use:
+
+```ts
+const registeredUserType = Type.struct(
+  { typeName: "example.User" },
+  { id: Type.int64(), name: Type.string(), age: Type.int32() },
+);
+
+const fory = new Fory();
+const { serialize, deserialize } = fory.register(registeredUserType);
+
+const bytes = serialize({ id: 1n, name: "Alice", age: 30 });
+const user = deserialize(bytes); // or fory.deserialize(bytes)
+```
+
 ## Supported Types
 
 | JavaScript Value | Fory Schema                                                       | Notes                                     |

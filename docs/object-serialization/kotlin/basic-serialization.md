@@ -93,5 +93,14 @@ specifies a concrete target type. Register types before the first `serialize`, `
   custom `Collection`/`Map` subclasses, or non-allowlisted JDK classes)
 - GraalVM Native Image AOT compilation (`ensureSerializersCompiled()`)
 
+```kotlin
+val fory = ForyKotlin.builder().build()
+fory.register(Person::class.java, "example.Person") // or numeric ID: fory.register(Person::class.java, 1)
+
+val bytes = fory.serialize(Person("chaokunyang", 28))
+// Deserialize directly without passing a target type
+val decoded = fory.deserialize(bytes) as Person
+```
+
 See [Java Type Registration](../java/type-registration.md) for ID/name registration, registration
 freeze, and asymmetric interoperability rules.

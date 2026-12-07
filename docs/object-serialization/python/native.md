@@ -79,6 +79,16 @@ data = fory.dumps(person)
 print(fory.loads(data, Person))  # Person(name='Bob', age=25)
 ```
 
+If you want pickle-style `fory.loads(data)` without passing `target_type` while keeping `strict=True` enabled (including for polymorphic fields or non-dataclass classes), register those classes once before first use:
+
+```python
+fory = pyfory.Fory(xlang=False, strict=True)
+fory.register(Person, name="example.Person")  # or type_id=1
+
+data = fory.dumps(Person("Bob", 25))
+print(fory.loads(data))  # Person(name='Bob', age=25)
+```
+
 For trusted pickle/cloudpickle-style untyped workloads (including arbitrary classes, functions, and
 reduction hooks), set `strict=False` (ideally with a `DeserializationPolicy`):
 
