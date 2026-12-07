@@ -159,6 +159,7 @@ without decoding it. It is the read-side counterpart of `JsonRawValue` and of th
 `writeRawValue(String)`, for codecs that pass a nested value to another parser or keep it opaque:
 
 ```java
+import org.apache.fory.json.ForyJsonException;
 import org.apache.fory.json.codec.AbstractJsonValueCodec;
 import org.apache.fory.json.reader.JsonReader;
 import org.apache.fory.json.writer.JsonWriter;
@@ -179,10 +180,19 @@ public final class ObjectTextCodec extends AbstractJsonValueCodec<String> {
     if (reader.tryReadNullToken()) {
       return null;
     }
-    return reader.peekToken() == '"' ? reader.readString() : reader.readRawValue();
+    switch (reader.peekToken()) {
+      case '"':
+        return reader.readString();
+      case '{':
+        return reader.readRawValue();
+      default:
+        throw new ForyJsonException("Expected a JSON object or string");
+    }
   }
 }
 ```
+
+For a quoted value, the downstream parser validates that the decoded string contains a JSON object.
 
 Leading whitespace is skipped and is not part of the result. The value keeps its inner whitespace,
 string quotes, and escape sequences exactly as in the input, and a JSON `null` token is returned as
