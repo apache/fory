@@ -221,18 +221,19 @@ import org.apache.fory.scala.ForyScala
 case class Person(name: String, age: Int)
 
 object Example {
-  def main(args: Array[String]): Unit = {
-    val fory: Fory = ForyScala.builder()
-      .withXlang(true)
-      .build()
+  private val fory: Fory = ForyScala.builder()
+    .withXlang(true)
+    .build()
+  private val PersonListType: TypeRef[List[Person]] = new TypeRef[List[Person]]() {}
 
+  def main(args: Array[String]): Unit = {
     val bytes = fory.serialize(Person("chaokunyang", 28))
     val result = fory.deserialize(bytes, classOf[Person])
     println(s"${result.name} ${result.age}")
 
-    // Generic roots use TypeRef
+    // Generic roots use a reused TypeRef constant
     val listBytes = fory.serialize(List(result))
-    val people = fory.deserialize(listBytes, new TypeRef[List[Person]]() {})
+    val people = fory.deserialize(listBytes, PersonListType)
     println(people)
   }
 }

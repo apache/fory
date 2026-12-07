@@ -75,7 +75,8 @@ fun main() {
 ```
 
 For streams and channels (`ForyInputStream` and `ForyReadableChannel`), use the Java overloads
-`deserialize(inputStream, Person::class.java)` or `deserialize(inputStream, object : TypeRef<List<Person>>() {})`.
+`deserialize(inputStream, Person::class.java)` or `deserialize(inputStream, PERSON_LIST_TYPE)` with
+a cached `TypeRef<List<Person>>` constant.
 
 ### When Registration Is Required
 

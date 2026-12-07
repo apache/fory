@@ -72,20 +72,22 @@ public class User {
   public int age;
 }
 
-Fory fory = Fory.builder()
+// Reuse Fory instances and TypeRef constants across calls
+static final Fory FORY = Fory.builder()
     .withXlang(true)
     .build();
+static final TypeRef<List<User>> USER_LIST_TYPE = new TypeRef<List<User>>() {};
 
 User user = new User();
 user.name = "Alice";
 user.age = 30;
 
-byte[] bytes = fory.serialize(user);
-User decoded = fory.deserialize(bytes, User.class);
+byte[] bytes = FORY.serialize(user);
+User decoded = FORY.deserialize(bytes, User.class);
 
-// Generic root types use TypeRef
-byte[] listBytes = fory.serialize(Arrays.asList(user));
-List<User> decodedList = fory.deserialize(listBytes, new TypeRef<List<User>>() {});
+// Generic root types use a cached TypeRef constant
+byte[] listBytes = FORY.serialize(Arrays.asList(user));
+List<User> decodedList = FORY.deserialize(listBytes, USER_LIST_TYPE);
 ```
 
 Use field IDs for long-lived schemas so field identity is stable even if Java field names change.

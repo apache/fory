@@ -106,6 +106,9 @@ import org.apache.fory.Fory;
 import org.apache.fory.reflect.TypeRef;
 
 public class Example {
+  private static final TypeRef<List<SomeClass>> SOME_CLASS_LIST_TYPE =
+      new TypeRef<List<SomeClass>>() {};
+
   public static void main(String[] args) {
     SomeClass object = new SomeClass();
     // Reuse Fory instances across multiple serializations.
@@ -117,9 +120,9 @@ public class Example {
     SomeClass decoded = fory.deserialize(bytes, SomeClass.class);
     System.out.println(decoded);
 
-    // Use TypeRef for generic root types
+    // Cache TypeRef in a static final constant for generic root types
     byte[] listBytes = fory.serialize(Arrays.asList(object));
-    List<SomeClass> decodedList = fory.deserialize(listBytes, new TypeRef<List<SomeClass>>() {});
+    List<SomeClass> decodedList = fory.deserialize(listBytes, SOME_CLASS_LIST_TYPE);
     System.out.println(decodedList);
   }
 }

@@ -86,15 +86,13 @@ object ScalaExample {
   val fory: Fory = ForyScala.builder()
     .withXlang(true)
     .build()
+  private val PersonListType: TypeRef[List[Person]] = new TypeRef[List[Person]]() {}
 
   def main(args: Array[String]): Unit = {
     val p = Person("Shawn Yang", 1, "https://github.com/chaokunyang")
     val decodedPerson = fory.deserialize(fory.serialize(p), classOf[Person])
     val decodedPoint = fory.deserialize(fory.serialize(Point(1, 2, 3)), classOf[Point])
-    val decodedList = fory.deserialize(
-      fory.serialize(List(p)),
-      new TypeRef[List[Person]]() {}
-    )
+    val decodedList = fory.deserialize(fory.serialize(List(p)), PersonListType)
     println(decodedPerson)
     println(decodedPoint)
     println(decodedList)

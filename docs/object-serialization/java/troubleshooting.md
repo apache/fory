@@ -58,12 +58,15 @@ IncompatibleStruct result = fory.deserialize(bytes, IncompatibleStruct.class);
 **Correct usage:**
 
 ```java
+// Reuse TypeRef as a static final constant for generic root types
+static final TypeRef<List<MyClass>> MY_CLASS_LIST_TYPE = new TypeRef<List<MyClass>>() {};
+
 // Recommended: declared-type deserialization (works without registration for plain data classes)
 byte[] bytes = fory.serialize(object);
 MyClass typedResult = fory.deserialize(bytes, MyClass.class);
 
 // Generic root types
-List<MyClass> listResult = fory.deserialize(listBytes, new TypeRef<List<MyClass>>() {});
+List<MyClass> listResult = fory.deserialize(listBytes, MY_CLASS_LIST_TYPE);
 
 // Untyped deserialization (requires registered types when requireClassRegistration(true) is enabled)
 Object untypedResult = fory.deserialize(registeredBytes);

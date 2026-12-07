@@ -182,18 +182,19 @@ import java.util.List;
 import org.apache.fory.Fory;
 import org.apache.fory.reflect.TypeRef;
 
-// Create a Fory instance (reuse it across operations).
+// Create and reuse Fory instances and TypeRef constants across operations.
 // Defaults: xlang=true, compatible=true, requireClassRegistration=true, trackingRef=false.
-Fory fory = Fory.builder().build();
+static final Fory FORY = Fory.builder().build();
+static final TypeRef<List<MyClass>> MY_CLASS_LIST_TYPE = new TypeRef<List<MyClass>>() {};
 
 // Serialize and deserialize plain data classes without registration
 MyClass object = new MyClass();
-byte[] bytes = fory.serialize(object);
-MyClass result = fory.deserialize(bytes, MyClass.class);
+byte[] bytes = FORY.serialize(object);
+MyClass result = FORY.deserialize(bytes, MyClass.class);
 
-// Generic root types use TypeRef
-byte[] listBytes = fory.serialize(List.of(object));
-List<MyClass> list = fory.deserialize(listBytes, new TypeRef<List<MyClass>>() {});
+// Generic root types use a cached TypeRef constant
+byte[] listBytes = FORY.serialize(List.of(object));
+List<MyClass> list = FORY.deserialize(listBytes, MY_CLASS_LIST_TYPE);
 ```
 
 Register types only when you need polymorphic fields (`Object`, interfaces, abstract classes, or

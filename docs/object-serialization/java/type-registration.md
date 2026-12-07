@@ -30,12 +30,14 @@ import java.util.List;
 import org.apache.fory.Fory;
 import org.apache.fory.reflect.TypeRef;
 
-Fory fory = Fory.builder().build();
-byte[] userBytes = fory.serialize(user);
-User decoded = fory.deserialize(userBytes, User.class);
+static final Fory FORY = Fory.builder().build();
+static final TypeRef<List<User>> USER_LIST_TYPE = new TypeRef<List<User>>() {};
 
-byte[] listBytes = fory.serialize(users);
-List<User> decodedList = fory.deserialize(listBytes, new TypeRef<List<User>>() {});
+byte[] userBytes = FORY.serialize(user);
+User decoded = FORY.deserialize(userBytes, User.class);
+
+byte[] listBytes = FORY.serialize(users);
+List<User> decodedList = FORY.deserialize(listBytes, USER_LIST_TYPE);
 ```
 
 ## When Registration Is Required
