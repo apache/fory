@@ -19,19 +19,31 @@ license: |
   limitations under the License.
 ---
 
-This page explains how to register types for serialization.
+This page explains when type registration is needed and how to register types in Apache Fory™ C++.
 
 ## Overview
 
-Apache Fory™ requires explicit type registration for struct types. This design enables:
+Concrete declared-type serialization and deserialization work **without registration** in both xlang and native modes, and in both compatible and schema-consistent modes. This includes:
 
-- **Xlang compatibility**: Registered type IDs are used across language boundaries
-- **Type Safety**: Detects type mismatches at deserialization time
-- **Polymorphic Serialization**: Enables serialization of polymorphic objects via smart pointers
+- `FORY_STRUCT` types (including nested structs, template structs, `FORY_BASE(Base)`, and `FORY_STRUCT_EVOLVING(T, false)`)
+- Contiguous zero-based enums and sparse/non-zero enums declared with `FORY_ENUM`
+- `std::variant<Ts...>` and `FORY_UNION` types
+- Custom `EXT` serializers using `write_ext_type_info<T>()` and `read_ext_type_info_for<T>(ctx.error())`
+- Standard containers and non-polymorphic smart pointers (`std::shared_ptr<T>`, `std::unique_ptr<T>`, `SharedWeak<T>`)
+
+Explicit type registration is required when Fory must resolve a concrete runtime type dynamically from wire identity:
+
+- **Polymorphic smart pointers**: `std::shared_ptr<Base>` and `std::unique_ptr<Base>` where `Base` has virtual methods (unless marked `fory::F().dynamic(false)`). Register each concrete derived class.
+- **`std::any` values**: Register user types on `fory` and call `register_any_type<T>(fory.type_resolver())`.
+- **Cross-peer dynamic or untyped deserialization**: When another peer reads a payload without a declared target type.
+
+Registration is also optional when you want explicit wire type IDs or names so conflicting registered types are rejected at deserialization time. Asymmetric registration (unregistered, numeric ID, or name) interoperates whenever the reader deserializes into a concrete declared target type (`deserialize<T>(...)`) and registered wire identities do not conflict.
+
+**Registration freeze:** All registrations must be completed before the first root `serialize` or `deserialize` call on a `Fory` or `ThreadSafeFory` instance. Starting either operation permanently freezes registration on that instance, even if the operation fails; any later registration call returns an error.
 
 ## Registering Structs
 
-Use `register_struct<T>(type_id)` to register a struct type:
+Use `register_struct<T>` with a numeric ID or a type name (optionally with a namespace):
 
 ```cpp
 #include "fory/serialization/fory.h"
@@ -47,8 +59,12 @@ FORY_STRUCT(Person, name, age);
 int main() {
   auto fory = Fory::builder().xlang(true).build();
 
-  // Register with a unique type ID
+  // Register with a unique numeric type ID
   fory.register_struct<Person>(100);
+
+  // Or, on a separate Fory instance, register by name:
+  // fory.register_struct<Person>("com.example.Person");
+  // fory.register_struct<Person>("com.example", "Person");
 
   Person person{"Alice", 30};
   auto bytes = fory.serialize(person).value();
@@ -58,10 +74,10 @@ int main() {
 
 ## Type ID Guidelines
 
-Type IDs must be:
+When registering types by numeric ID, IDs must be:
 
 1. **Unique**: Each type must have a unique ID within a Fory instance
-2. **Consistent**: Same ID must be used across all languages and versions
+2. **Consistent**: Same ID must be used across all peers that resolve the type dynamically
 
 User-registered type IDs are in a separate namespace from built-in type IDs, so you can start from 0:
 
@@ -74,14 +90,15 @@ fory.register_struct<Order>(2);
 
 ## Registering Enums
 
-Use `register_enum<T>(type_id)` to register an enum type. For simple enums with continuous values starting from 0, no macro is needed:
+Contiguous zero-based enums and `FORY_ENUM` types serialize and deserialize without registration for concrete declared targets. Use `register_enum<T>` when an enum needs an explicit wire ID or name (for example, for `std::any` or untyped cross-language reads):
 
 ```cpp
 // Simple continuous enum - no FORY_ENUM needed
 enum class Color { RED, GREEN, BLUE };  // Values: 0, 1, 2
 
-// Register with register_enum
+// Register by ID or name
 fory.register_enum<Color>(0);
+// Or: fory.register_enum<Color>("com.example.Color");
 ```
 
 For enums with non-continuous values, use the `FORY_ENUM` macro to map values to ordinals:
@@ -96,7 +113,7 @@ FORY_ENUM(Priority, LOW, MEDIUM, HIGH);
 enum SparseStatus { UNKNOWN = -1, OK = 0, ERROR = 1 };
 FORY_ENUM(::SparseStatus, UNKNOWN, OK, ERROR);
 
-// Register after FORY_ENUM
+// Register when an explicit wire identity is needed
 fory.register_enum<Priority>(1);
 fory.register_enum<SparseStatus>(2);
 ```
@@ -107,14 +124,36 @@ fory.register_enum<SparseStatus>(2);
 - Enum values are not continuous (e.g., 10, 50, 100)
 - You need name-to-value mapping at compile time
 
+## Registering Unions, Extensions, and `std::any`
+
+Fory provides matching registration APIs for unions and custom extension types, by numeric ID or by name:
+
+```cpp
+// Unions
+fory.register_union<MyUnion>(200);
+// Or: fory.register_union<MyUnion>("com.example.MyUnion");
+
+// Custom extension serializers (TypeId::EXT)
+fory.register_extension_type<MyExt>(300);
+// Or: fory.register_extension_type<MyExt>("com.example.MyExt");
+```
+
+To serialize or deserialize a user-defined type inside `std::any`, register the type on `fory` and enable `std::any` dispatch with `register_any_type<T>`:
+
+```cpp
+auto fory = Fory::builder().xlang(true).build();
+fory.register_struct<Person>(100);
+register_any_type<Person>(fory.type_resolver());
+```
+
 ## Thread-Safe Registration
 
-For `ThreadSafeFory`, register types before spawning threads:
+For `ThreadSafeFory`, complete all registrations before the first `serialize` or `deserialize` call and before spawning threads:
 
 ```cpp
 auto fory = Fory::builder().xlang(true).build_thread_safe();
 
-// Register all types first
+// Register all types needed for dynamic/polymorphic dispatch first
 fory.register_struct<TypeA>(100);
 fory.register_struct<TypeB>(101);
 
@@ -129,9 +168,9 @@ std::thread t2([&]() {
 
 ## Xlang Registration
 
-For cross-language compatibility, ensure:
+Concrete declared-type reads work across languages without registration. When any peer deserializes dynamically without a declared target type, or uses polymorphic fields or `std::any`, register matching type IDs or names across all participating languages:
 
-1. **Same Type ID**: Use identical IDs in all languages
+1. **Same Type ID or Name**: Use identical IDs or names in all languages
 2. **Compatible Types**: Use equivalent types across languages
 
 ### Java
@@ -162,93 +201,105 @@ fory.register_struct<Address>(101);
 
 ## Built-in Type IDs
 
-Built-in types have pre-assigned type IDs and don't need registration:
+Built-in types have pre-assigned `fory::TypeId` values:
 
-| Type ID | Type                    |
-| ------- | ----------------------- |
-| 0       | UNKNOWN                 |
-| 1       | BOOL                    |
-| 2       | INT8                    |
-| 3       | INT16                   |
-| 4       | INT32                   |
-| 5       | VARINT32                |
-| 6       | INT64                   |
-| 7       | VARINT64                |
-| 8       | TAGGED_INT64            |
-| 9       | UINT8                   |
-| 10      | UINT16                  |
-| 11      | UINT32                  |
-| 12      | VAR_UINT32              |
-| 13      | UINT64                  |
-| 14      | VAR_UINT64              |
-| 15      | TAGGED_UINT64           |
-| 16      | FLOAT8                  |
-| 17      | FLOAT16                 |
-| 18      | BFLOAT16                |
-| 19      | FLOAT32                 |
-| 20      | FLOAT64                 |
-| 21      | STRING                  |
-| 22      | LIST                    |
-| 23      | SET                     |
-| 24      | MAP                     |
-| 25      | ENUM                    |
-| 26      | NAMED_ENUM              |
-| 27      | STRUCT                  |
-| 28      | COMPATIBLE_STRUCT       |
-| 29      | NAMED_STRUCT            |
-| 30      | NAMED_COMPATIBLE_STRUCT |
-| 31      | EXT                     |
-| 32      | NAMED_EXT               |
-| 33      | UNION                   |
-| 34      | TYPED_UNION             |
-| 35      | NAMED_UNION             |
-| 36      | NONE                    |
-| 37      | DURATION                |
-| 38      | TIMESTAMP               |
-| 39      | DATE                    |
-| 40      | DECIMAL                 |
-| 41      | BINARY                  |
-| 42      | ARRAY                   |
-| 43      | BOOL_ARRAY              |
-| 44      | INT8_ARRAY              |
-| 45      | INT16_ARRAY             |
-| 46      | INT32_ARRAY             |
-| 47      | INT64_ARRAY             |
-| 48      | UINT8_ARRAY             |
-| 49      | UINT16_ARRAY            |
-| 50      | UINT32_ARRAY            |
-| 51      | UINT64_ARRAY            |
-| 52      | FLOAT8_ARRAY            |
-| 53      | FLOAT16_ARRAY           |
-| 54      | BFLOAT16_ARRAY          |
-| 55      | FLOAT32_ARRAY           |
-| 56      | FLOAT64_ARRAY           |
-| 64      | CHAR                    |
-| 65      | CHAR16                  |
-| 66      | CHAR32                  |
+| Type ID | Type              |
+| ------- | ----------------- |
+| 0       | UNKNOWN           |
+| 1       | BOOL              |
+| 2       | INT8              |
+| 3       | INT16             |
+| 4       | INT32             |
+| 5       | VARINT32          |
+| 6       | INT64             |
+| 7       | VARINT64          |
+| 8       | TAGGED_INT64      |
+| 9       | UINT8             |
+| 10      | UINT16            |
+| 11      | UINT32            |
+| 12      | VAR_UINT32        |
+| 13      | UINT64            |
+| 14      | VAR_UINT64        |
+| 15      | TAGGED_UINT64     |
+| 16      | FLOAT8            |
+| 17      | FLOAT16           |
+| 18      | BFLOAT16          |
+| 19      | FLOAT32           |
+| 20      | FLOAT64           |
+| 21      | STRING            |
+| 22      | LIST              |
+| 23      | SET               |
+| 24      | MAP               |
+| 25      | ENUM              |
+| 26      | TYPED_ENUM        |
+| 27      | NAMED_ENUM        |
+| 28      | STRUCT            |
+| 29      | TYPED_STRUCT      |
+| 30      | NAMED_STRUCT      |
+| 31      | COMPATIBLE_STRUCT |
+| 32      | EXT               |
+| 33      | TYPED_EXT         |
+| 34      | NAMED_EXT         |
+| 35      | UNION             |
+| 36      | TYPED_UNION       |
+| 37      | NAMED_UNION       |
+| 38      | NONE              |
+| 39      | DURATION          |
+| 40      | TIMESTAMP         |
+| 41      | DATE              |
+| 42      | DECIMAL           |
+| 43      | BINARY            |
+| 44      | ARRAY             |
+| 45      | BOOL_ARRAY        |
+| 46      | INT8_ARRAY        |
+| 47      | INT16_ARRAY       |
+| 48      | INT32_ARRAY       |
+| 49      | INT64_ARRAY       |
+| 50      | UINT8_ARRAY       |
+| 51      | UINT16_ARRAY      |
+| 52      | UINT32_ARRAY      |
+| 53      | UINT64_ARRAY      |
+| 54      | FLOAT8_ARRAY      |
+| 55      | FLOAT16_ARRAY     |
+| 56      | BFLOAT16_ARRAY    |
+| 57      | FLOAT32_ARRAY     |
+| 58      | FLOAT64_ARRAY     |
+| 64      | CHAR              |
+| 65      | CHAR16            |
+| 66      | CHAR32            |
 
 ## Error Handling
 
-Registration errors are checked at serialization/deserialization time:
+Concrete declared-type serialization (`fory.serialize(obj)` / `fory.deserialize<T>(bytes)`) succeeds without registration. Registration errors occur when a dynamic path encounters an unregistered type, when a registered identity conflicts, or when registering after the first root operation:
 
 ```cpp
-// Attempting to serialize unregistered type
-auto result = fory.serialize(unregistered_obj);
-if (!result.ok()) {
-  // Error: "Type not registered: ..."
-  std::cerr << result.error().to_string() << std::endl;
+// Polymorphic or std::any values with an unregistered concrete type fail
+auto poly_result = fory.serialize(unregistered_base_ptr);
+if (!poly_result.ok()) {
+  std::cerr << poly_result.error().to_string() << std::endl;
 }
 
-// Type ID mismatch during deserialization
-auto result = fory.deserialize<WrongType>(bytes);
-if (!result.ok()) {
-  // Error: "Type mismatch: expected X, got Y"
-  std::cerr << result.error().to_string() << std::endl;
+auto any_result = fory.deserialize<std::any>(bytes);
+if (!any_result.ok()) {
+  std::cerr << any_result.error().to_string() << std::endl;
+}
+
+// Registering after the first serialize or deserialize call fails
+auto reg_result = fory.register_struct<Person>(100);
+if (!reg_result.ok()) {
+  std::cerr << reg_result.error().to_string() << std::endl;
+}
+
+// Conflicting registered wire identities fail during deserialization
+auto mismatch = fory.deserialize<WrongRegisteredType>(bytes);
+if (!mismatch.ok()) {
+  std::cerr << mismatch.error().to_string() << std::endl;
 }
 ```
 
 ## Related Topics
 
-- [Basic Serialization](basic-serialization.md) - Using registered types
+- [Basic Serialization](basic-serialization.md) - Declared-type object serialization
+- [Polymorphic Serialization](polymorphism.md) - Registering derived classes for smart pointers
 - [Cross-Language Interoperability](basic-serialization.md#cross-language-interoperability) - Cross-language considerations
 - [Supported Types](supported-types.md) - All supported types

@@ -100,23 +100,29 @@ identifies the serializer and, when needed, carries class names or ClassDef
 metadata.
 
 ```text
-| varuint32 type_id | [type-specific metadata] |
+| uint8 type_id | [type-specific metadata] |
 ```
 
-Registered Java classes, Java native built-ins, and Fory internal serializers
-use numeric type IDs. Unregistered classes or classes registered by name carry
-name metadata. Schema-evolution classes may carry a ClassDef.
+Java native built-ins and Fory internal serializers use single-byte internal type IDs (`1..21`,
+`45..58`, and `69..249`). User-defined classes use the user-type IDs `25..37`, which carry one of
+three wire identity kinds: `UNBOUND` (no ID or name on the wire), `BY_ID` (separate `varuint32`
+`user_type_id`), or `BY_NAME` (package/namespace and type name meta strings or shared ClassDef).
+Evolving structs in compatible mode use `COMPATIBLE_STRUCT (31)` followed by a shared ClassDef whose
+`class_header` encodes `UNBOUND`, `BY_ID`, or `BY_NAME`.
 
 ### Native Type ID Ranges
 
-| Range    | Meaning                                                            |
-| -------- | ------------------------------------------------------------------ |
-| `0`      | `UNKNOWN`, used in metadata for dynamic or object-typed positions. |
-| `1..21`  | Shared scalar IDs from `BOOL` through `STRING`.                    |
-| `22..63` | Reserved in Java native mode for the xlang internal ID range.      |
-| `64..68` | Reserved for future Java native internal IDs.                      |
-| `69..98` | Java native built-ins listed below.                                |
-| `99+`    | User and Fory class IDs assigned by the Java `ClassResolver`.      |
+| Range     | Meaning                                                                                                                                                                                      |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `0`       | `UNKNOWN`, used in metadata for dynamic or object-typed positions.                                                                                                                           |
+| `1..21`   | Shared scalar IDs from `BOOL` through `STRING`.                                                                                                                                              |
+| `22..24`  | Reserved in Java native mode for xlang collection/map IDs.                                                                                                                                   |
+| `25..37`  | User-defined type IDs (`ENUM`/`STRUCT`/`EXT`/`UNION` in unbound, `TYPED_*`, `NAMED_*`, and `COMPATIBLE_STRUCT` forms). ID-registered user classes carry a separate `varuint32 user_type_id`. |
+| `38..44`  | Reserved in Java native mode for xlang internal IDs.                                                                                                                                         |
+| `45..58`  | Shared dense primitive-array / primitive-list type IDs (`BOOL_ARRAY` through `FLOAT64_ARRAY`).                                                                                               |
+| `59..68`  | Reserved for future internal IDs (`64..68` reserved at the start of the native range).                                                                                                       |
+| `69..98`  | Fixed Java native built-in IDs listed below.                                                                                                                                                 |
+| `99..249` | Additional Fory built-in JDK class IDs assigned by `ClassResolver` during initialization.                                                                                                    |
 
 The shared scalar IDs are:
 
@@ -181,15 +187,36 @@ Java native built-ins start at ID `69`:
 
 ### Registered, Named, and Unregistered Classes
 
-Java native mode supports three class identity forms:
+Java native mode supports three user-class wire identity kinds, matching the `class_header` identity
+bits in [Class Metadata Body](#class-metadata-body):
 
-- ID registration: the type ID is the registered numeric class ID.
-- Name registration: the type metadata carries namespace and type name strings.
-- Unregistered class: the type metadata carries the package name as namespace
-  and the simple Java class name as type name.
+- **Unbound (`UNBOUND`)**: writes `ENUM (25)`, `STRUCT (28)`, `EXT (32)`, `UNION (35)`, or
+  `COMPATIBLE_STRUCT (31)` with `identity_kind == 00`, omitting numeric ID, package name, and class
+  name bytes. Used for unregistered ordinary data classes (POJOs, records, enums, unions) when
+  `requireClassRegistration` is enabled. Readers bind unbound values to the expected static target
+  type (root target `Class<?>`/`TypeRef<?>`, declared field type, declared container/array element
+  type, or declared union case type) and MUST reject unbound wire types at untyped roots and
+  dynamic/polymorphic positions (except compatible skip of a removed field).
+- **ID registration (`BY_ID`)**: writes `TYPED_ENUM (26)`, `TYPED_STRUCT (29)`, `TYPED_EXT (33)`,
+  `TYPED_UNION (36)`, or `COMPATIBLE_STRUCT (31)` with `identity_kind == 01`, followed by a separate
+  `varuint32 user_type_id` (`0..0xFFFFFFFE`). This is the fastest and most compact form for dynamic
+  and polymorphic positions.
+- **Name registration (`BY_NAME`)**: writes `NAMED_ENUM (27)`, `NAMED_STRUCT (30)`,
+  `NAMED_EXT (34)`, `NAMED_UNION (37)`, or `COMPATIBLE_STRUCT (31)` with `identity_kind == 10`,
+  carrying namespace and type name meta strings (or a shared ClassDef). Used for name-registered
+  classes and for unregistered classes when `requireClassRegistration` is disabled (using the Java
+  package name as namespace and the simple class name as type name).
 
-Class registration is the fastest and most compact form. Name-based forms are
-used when stable names are required or class registration is disabled.
+Under `requireClassRegistration = true`, static target authorization permits unregistered ordinary
+data classes (POJOs, records, enums, unions, and their statically declared data-class fields) while
+still enforcing `DisallowedList` and any configured `TypeChecker`. Non-data native classes —
+including `Throwable` subclasses, `Externalizable`, classes with custom JDK serialization hooks
+(`writeObject`/`readObject`/`writeReplace`/`readResolve`), JDK proxies, lambdas, custom
+collection/map subclasses, and restricted JDK package classes — require explicit registration.
+
+Under a concrete static target type, readers accept matching payloads encoded with `UNBOUND`,
+`BY_ID`, or `BY_NAME` identity interchangeably by consuming the wire identity bytes and resolving
+the payload against the expected local target class.
 
 ### Meta Sharing
 
@@ -214,8 +241,11 @@ Java native mode has two object schema modes.
 
 Same-schema mode is used when compatible mode is disabled. The writer and
 reader must have matching fields and field order. No per-object ClassDef is
-required for ordinary registered classes. Field values are written directly in
-protocol order.
+required for either registered classes (`TYPED_*`/`NAMED_*`) or unregistered
+ordinary data classes (`STRUCT`/`ENUM`/`EXT`/`UNION` with `UNBOUND` identity).
+In same-schema mode, an unregistered struct's runtime class must match the
+declared target class exactly; field values are written directly in protocol
+order.
 
 ### Compatible Mode
 
@@ -379,7 +409,7 @@ Header bits:
 | root_kind_and_layer_count | class_layer_0 | class_layer_1 | ... |
 
 class_layer:
-| varuint32 class_header | [registered type IDs or names] | field_info... |
+| varuint32 class_header | [type identity: omitted for UNBOUND, type IDs for BY_ID, or names for BY_NAME] | field_info... |
 ```
 
 `root_kind_and_layer_count` stores the root TypeDef kind in the high four bits

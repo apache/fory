@@ -59,8 +59,6 @@ final class AnimalPair {
 }
 
 let fory = Fory(ref: true)
-try fory.register(Animal.self, id: 200)
-try fory.register(AnimalPair.self, id: 201)
 
 let shared = Animal(name: "cat")
 let input = AnimalPair(first: shared, second: shared)
@@ -93,7 +91,6 @@ final class Node {
 }
 
 let fory = Fory(ref: true)
-try fory.register(Node.self, id: 300)
 
 let node = Node(value: 7)
 node.next = node

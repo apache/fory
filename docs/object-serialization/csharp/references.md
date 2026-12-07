@@ -53,7 +53,6 @@ public sealed class Node
 Fory fory = Fory.Builder()
     .TrackRef(true)
     .Build();
-fory.Register<Node>(200);
 
 Node node = new() { Value = 7 };
 node.Next = node;

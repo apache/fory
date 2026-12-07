@@ -56,6 +56,30 @@ surface.
 | Data exchanged across Fory implementation families            | Xlang            |
 | A long-lived contract intended to remain language-independent | Xlang            |
 
+## Declared-Type Deserialization and Registration
+
+Keep strict security defaults enabled (`requireClassRegistration(true)` in Java, `strict=True` in
+Python) for untrusted data. Under strict mode, ordinary data classes—Java POJOs, Java records,
+Python dataclasses, enums, unions, and their statically declared nested data fields—can be
+serialized and deserialized without explicit registration by passing the expected target type
+(`fory.deserialize(bytes, User.class)`, `fory.deserialize(data, User)`, `fory.deserialize<User>(bytes)`).
+
+Explicit registration (before the first root `serialize` or `deserialize` call) is required when
+using:
+
+- **Polymorphic fields and heterogeneous collections**: `Object`, `Any`, interfaces, abstract base
+  classes, trait objects, or subtype values whose concrete class differs from the declared target;
+- **Untyped or dynamic root deserialization**: calling `deserialize(bytes)` without a target type;
+- **Non-data native classes under strict mode**: Java `Throwable` subclasses, `Externalizable`,
+  classes with custom JDK serialization hooks (`writeObject`/`readObject`/`writeReplace`/`readResolve`),
+  JDK proxies, lambdas, custom collection/map subclasses, or non-dataclass Python classes and
+  callables (`__reduce__`, functions, methods); or
+- **Custom serializers** bound on a `Fory` instance, or AOT targets such as GraalVM Native Image.
+
+When the reader supplies a concrete static target type, unregistered, ID-registered, and
+name-registered peers interoperate cleanly. Registration is frozen once the first root operation
+begins.
+
 ## Java
 
 Choose [Java native serialization](java/native.md) for Java/JVM-only payloads that need a broader
@@ -159,6 +183,7 @@ has readers using a different native wire format.
 | -------- | ----------------------------------------- |
 | Java     | `Fory.builder().withXlang(false).build()` |
 | Python   | `pyfory.Fory(xlang=False)`                |
+| Go       | `fory.New(fory.WithXlang(false))`         |
 | C++      | `Fory::builder().xlang(false).build()`    |
 | Rust     | `Fory::builder().xlang(false).build()`    |
 

@@ -32,8 +32,8 @@ polymorphism concepts shared by xlang and native modes.
 Use xlang serialization when bytes cross language boundaries, including polyglot services, data
 pipelines, and frontend/backend communication. It provides:
 
-- Direct serialization of native language models without requiring an IDL.
-- Coordinated numeric or named identities for application types.
+- Direct declared-type serialization of native language models without requiring an IDL or type registration.
+- Coordinated numeric or named identities when serializing polymorphic, dynamic, or untyped values.
 - Compatible schema evolution for independently deployed peers.
 - Optional shared-reference and circular-reference preservation.
 - Polymorphic values when every concrete type has a portable mapping.
@@ -50,7 +50,7 @@ serialization hooks or Python pickle-compatible objects.
 | Java                  | `org.apache.fory:fory-core`                | xlang/native |
 | Python                | `pyfory`                                   | xlang/native |
 | C++                   | Fory C++ CMake or Bazel target             | xlang/native |
-| Go                    | `github.com/apache/fory/go/fory`           | xlang/native |
+| Go                    | `github.com/apache/fory/go/fory/v2`        | xlang/native |
 | Rust                  | `fory` crate                               | xlang/native |
 | JavaScript/TypeScript | `@apache-fory/core`                        | xlang        |
 | C#                    | `Apache.Fory`                              | xlang        |
@@ -61,8 +61,8 @@ serialization hooks or Python pickle-compatible objects.
 
 ### First Cross-Language Round Trip
 
-Register the same logical type identity and compatible fields on every peer. The following example
-uses a shared type name.
+With a declared target type, peers only need matching field schemas (or compatible mode, which is
+enabled by default) and do not need to register types.
 
 Rust producer:
 
@@ -75,8 +75,7 @@ struct Person {
     age: i32,
 }
 
-let mut fory = Fory::builder().xlang(true).build();
-fory.register_by_name::<Person>("example.Person").unwrap();
+let fory = Fory::builder().build();
 
 let person = Person {
     name: "Alice".to_string(),
@@ -89,20 +88,23 @@ Python consumer:
 
 ```python
 from dataclasses import dataclass
+
 import pyfory
+
 
 @dataclass
 class Person:
     name: str
     age: pyfory.Int32
 
-fory = pyfory.Fory(xlang=True)
-fory.register_type(Person, name="example.Person")
-person = fory.deserialize(bytes_from_rust)
+
+fory = pyfory.Fory()
+person = fory.deserialize(bytes_from_rust, Person)
 ```
 
-Although xlang is the default, examples often select it explicitly so the transport contract is
-visible in application code.
+Xlang and compatible mode are the defaults in both runtimes. Register types explicitly by numeric ID
+or name only when serializing polymorphic fields, reading without a target type, or using custom
+serializers.
 
 ### Native Models or Fory IDL
 
@@ -132,9 +134,11 @@ metadata across those targets.
 ### Built-in and Custom Types
 
 Primitive numeric values, strings, binary values, temporal values, lists, sets, maps, dense numeric
-arrays, enums, structs, and unions have shared xlang schemas. Built-in values do not require user
-registration. Application structs, enums, unions, and extension types require a coordinated
-identity.
+arrays, enums, structs, and unions have shared xlang schemas. Built-in values never require user
+registration. Application structs, enums, unions, and extension types also serialize and deserialize
+without registration whenever the reader supplies the declared target type; coordinated ID or name
+registration is only required for dynamic, polymorphic, or untyped positions (or custom serializers
+bound on a `Fory` instance).
 
 The normative [type mapping](../specification/xlang_type_mapping.md) defines the exact host-language
 carrier for every xlang type. Important cases include:
@@ -152,19 +156,30 @@ Use the mapping specification instead of inferring compatibility from similar ho
 
 ### Coordinate Type Identity
 
-Every peer must register a custom type with either the same numeric ID or the same namespace and type
-name. Numeric IDs produce smaller metadata; names are easier to coordinate across independently
-owned services. Do not register one peer by ID and another by name for the same contract.
+For statically typed reads—where the reader supplies the root target type and nested fields,
+collections, maps, or union cases declare concrete types—no type registration is required.
+Asymmetric registration also interoperates cleanly under a concrete declared target type: an
+unregistered peer can exchange payloads with an ID-registered or name-registered peer as long as the
+reader provides the declared target type.
 
-Registration must happen before the first root serialization or deserialization operation. Keep a
-small contract registry or use generated Fory IDL modules when multiple teams own the peers.
+When a payload carries a dynamic or polymorphic value (such as `Object`, `Any`, interfaces, trait
+objects, protocol existentials, heterogeneous collections, or an untyped root `deserialize` call),
+every peer must register each concrete type with either the same numeric ID or the same namespace
+and type name. Numeric IDs produce smaller metadata; names are easier to coordinate across
+independently owned services. Do not register one peer by ID and another by name for the same
+dynamic contract.
+
+Any registration must happen before the first root serialization or deserialization operation; the
+first root operation freezes the registry. Keep a small contract registry or use generated Fory IDL
+modules when multiple teams share dynamic contracts.
 
 ### Static and Dynamic Fields
 
-A statically known field uses its declared serializer without writing a concrete type. A
-dynamic field carries enough type information to select the concrete registered type. Dynamic
-metadata is needed for interfaces, abstract types, trait objects, and other polymorphic positions;
-it is unnecessary for primitives and exact final types.
+A statically known field uses its declared type and serializer directly without writing a concrete
+registered identity, so nested concrete structs, enums, and unions do not require registration. A
+dynamic field carries concrete wire type metadata to select a registered type. Dynamic metadata is
+needed for interfaces, abstract types, trait objects, and other polymorphic positions; it is
+unnecessary for primitives and exact final types.
 
 | Language | Dynamic field model                                               |
 | -------- | ----------------------------------------------------------------- |
@@ -259,7 +274,7 @@ adaptations.
 Keep compatible mode when peers may deploy separately. Select same-schema mode only when every
 reader and writer uses the same:
 
-- Type identity and field IDs or names.
+- Field IDs or names, plus registered type identities for dynamic or polymorphic positions.
 - Field types and nested generic shapes.
 - Nullability and reference metadata.
 - Polymorphic alternatives.
@@ -310,24 +325,24 @@ copying. The application owns buffer ordering, lifetime, and transport framing. 
 
 ## Troubleshooting
 
-| Symptom                                  | Likely cause                                        | Resolution                                                                |
-| ---------------------------------------- | --------------------------------------------------- | ------------------------------------------------------------------------- |
-| Type is not registered                   | Registration missing or performed too late          | Register every custom type before the first root operation                |
-| Type ID or name mismatch                 | Peers use different identities                      | Use the same numeric ID or the same namespace and type name               |
-| Integer overflow or float precision loss | Host carriers use different numeric widths          | Follow the type mapping and use explicit width metadata                   |
-| Fields decode incorrectly                | Field IDs, names, or types differ                   | Align field metadata or regenerate all peers from the same IDL            |
-| Stack overflow on a cyclic graph         | Reference tracking is disabled                      | Enable global and field-level reference tracking                          |
-| Shared objects become duplicates         | The value position does not track references        | Enable reference tracking for that carrier or field                       |
-| Unsupported host type                    | The type has no portable xlang representation       | Use a portable model or native mode within one Fory implementation family |
-| Schema/hash mismatch                     | Same-schema peers have different schemas            | Align every peer or restore compatible mode                               |
-| Failure after an upgrade                 | Peers run incompatible protocol versions            | Align supported Fory versions and review release notes                    |
-| Payload rejected immediately             | One peer wrote native bytes and another reads xlang | Keep all peers on xlang for a cross-language contract                     |
+| Symptom                                  | Likely cause                                                                                       | Resolution                                                                                                       |
+| ---------------------------------------- | -------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| Type is not registered                   | Dynamic, polymorphic, or untyped read lacks registration, or registration happened after first use | Pass a declared target type for static reads, or register concrete dynamic types before the first root operation |
+| Type ID or name mismatch                 | Peers registered a dynamic or polymorphic type with different identities                           | Use the same numeric ID or the same namespace and type name across peers                                         |
+| Integer overflow or float precision loss | Host carriers use different numeric widths                                                         | Follow the type mapping and use explicit width metadata                                                          |
+| Fields decode incorrectly                | Field IDs, names, or types differ                                                                  | Align field metadata or regenerate all peers from the same IDL                                                   |
+| Stack overflow on a cyclic graph         | Reference tracking is disabled                                                                     | Enable global and field-level reference tracking                                                                 |
+| Shared objects become duplicates         | The value position does not track references                                                       | Enable reference tracking for that carrier or field                                                              |
+| Unsupported host type                    | The type has no portable xlang representation                                                      | Use a portable model or native mode within one Fory implementation family                                        |
+| Schema/hash mismatch                     | Same-schema peers have different schemas                                                           | Align every peer or restore compatible mode                                                                      |
+| Failure after an upgrade                 | Peers run incompatible protocol versions                                                           | Align supported Fory versions and review release notes                                                           |
+| Payload rejected immediately             | One peer wrote native bytes and another reads xlang                                                | Keep all peers on xlang for a cross-language contract                                                            |
 
 ### Diagnostic Checklist
 
 1. Confirm that every peer uses xlang mode and a mutually supported Fory version.
-2. Compare the registered type identity, field IDs or names, numeric widths, nullability, and
-   reference metadata.
+2. Compare field IDs or names, numeric widths, nullability, reference metadata, and—for dynamic or
+   polymorphic positions—registered type identity.
 3. Reproduce a local round trip in each Fory implementation before testing the cross-language direction.
 4. Test both directions for every language pair used in production.
 5. Reduce the value to one type and field, then add fields back until the mismatch appears.
@@ -360,7 +375,8 @@ hex dump or internal flag value as a stable application API.
 
 ## Operational Best Practices
 
-1. Coordinate one type identity and field contract across every peer.
+1. Pass declared target types for static reads, and coordinate one type identity contract across
+   peers for dynamic, polymorphic, or untyped positions.
 2. Keep compatible mode unless all readers and writers deploy the same schema together.
 3. Enable reference tracking only for identity-bearing or cyclic graphs.
 4. Reuse configured Fory instances instead of rebuilding them for each operation.

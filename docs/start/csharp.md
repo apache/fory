@@ -56,7 +56,6 @@ public static class Program
     public static void Main()
     {
         Fory fory = Fory.Builder().Build();
-        fory.Register<User>(1);
 
         byte[] bytes = fory.Serialize(new User { Id = 1, Name = "Alice" });
         User decoded = fory.Deserialize<User>(bytes);
@@ -68,6 +67,10 @@ public static class Program
 ```bash
 dotnet run
 ```
+
+`fory.Deserialize<User>(bytes)` deserializes concrete `[ForyStruct]` types without registering them;
+see [type registration](../object-serialization/csharp/type-registration.md) when using polymorphic
+fields, untyped reads, or custom serializers.
 
 C# uses xlang mode. Continue with
 [C# Object Serialization](../object-serialization/csharp/index.md),

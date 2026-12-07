@@ -80,25 +80,31 @@ exposure boundary or `ignoreInheritedPrivateFields`.
 
 ## Step 3 — Register and Use
 
-The generator creates a Fory module class (named after your file) with a `register` function. Call it before serializing:
+The generator creates a Fory module class (named after your file) with `register` and `registerAll` methods. Because Dart and Flutter AOT disallow runtime reflection, bind the generated schemas onto your `Fory` instance before the first root operation.
+
+For declared-type serialization (`deserialize<User>(bytes)`), omit `id:` and `name:`:
 
 ```dart
 final fory = Fory();
-ModelsForyModule.register(fory, Address, id: 1);
-ModelsForyModule.register(fory, User, id: 2);
+
+// Binds User and automatically cascades nested same-library generated types (Address):
+ModelsForyModule.register(fory, User);
+
+// Or bind every generated type in the library at once:
+// ModelsForyModule.registerAll(fory);
 ```
 
-Or use a stable name instead of a numeric ID (useful for cross-language scenarios):
+Pass an explicit `id:` or `name:` only when the type is used in dynamic `Object?` payloads, polymorphic `@ForyField(dynamic: true)` fields, or untyped cross-peer deserialization:
 
 ```dart
-ModelsForyModule.register(
-  fory,
-  User,
-  name: 'example.User',
-);
+ModelsForyModule.register(fory, Address, id: 1);
+ModelsForyModule.register(fory, User, id: 2);
+
+// Or name-based wire identity:
+ModelsForyModule.register(fory, User, name: 'example.User');
 ```
 
-See [Type Registration](type-registration.md) for guidance on choosing between IDs and names.
+See [Type Registration](type-registration.md) for details on unbound binding vs explicit wire IDs and names.
 
 ## Schema Evolution: `evolving`
 

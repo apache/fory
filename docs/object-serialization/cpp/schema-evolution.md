@@ -46,26 +46,16 @@ struct PersonV2 {
 FORY_STRUCT(PersonV2, name, age, email);
 
 int main() {
-  // Create separate Fory instances for each schema version
-  auto fory_v1 = Fory::builder()
+  auto fory = Fory::builder()
       .xlang(true)
       .build();
-
-  auto fory_v2 = Fory::builder()
-      .xlang(true)
-      .build();
-
-  // Register with the SAME type ID for schema evolution
-  constexpr uint32_t PERSON_TYPE_ID = 100;
-  fory_v1.register_struct<PersonV1>(PERSON_TYPE_ID);
-  fory_v2.register_struct<PersonV2>(PERSON_TYPE_ID);
 
   // Serialize with V1
   PersonV1 v1{"Alice", 30};
-  auto bytes = fory_v1.serialize(v1).value();
+  auto bytes = fory.serialize(v1).value();
 
-  // Deserialize as V2 - email gets default value (empty string)
-  auto v2 = fory_v2.deserialize<PersonV2>(bytes).value();
+  // Deserialize as V2 without registration - email gets default value
+  auto v2 = fory.deserialize<PersonV2>(bytes).value();
   assert(v2.name == "Alice");
   assert(v2.age == 30);
   assert(v2.email == "");  // Default value for missing field
@@ -120,10 +110,10 @@ FORY_STRUCT(ProductV2, name, price, tags, attributes);
 
 // Serialize V1
 ProductV1 v1{"Laptop", 999.99};
-auto bytes = fory_v1.serialize(v1).value();
+auto bytes = fory.serialize(v1).value();
 
 // Deserialize as V2
-auto v2 = fory_v2.deserialize<ProductV2>(bytes).value();
+auto v2 = fory.deserialize<ProductV2>(bytes).value();
 assert(v2.name == "Laptop");
 assert(v2.price == 999.99);
 assert(v2.tags.empty());        // Default: empty vector
@@ -154,10 +144,10 @@ FORY_STRUCT(UserMinimal, id, username);
 
 // Serialize full version
 UserFull full{12345, "johndoe", "john@example.com", "hash123", 42};
-auto bytes = fory_full.serialize(full).value();
+auto bytes = fory.serialize(full).value();
 
 // Deserialize as minimal - extra fields are skipped
-auto minimal = fory_minimal.deserialize<UserMinimal>(bytes).value();
+auto minimal = fory.deserialize<UserMinimal>(bytes).value();
 assert(minimal.id == 12345);
 assert(minimal.username == "johndoe");
 // email, password_hash, login_count are skipped
@@ -188,10 +178,10 @@ FORY_STRUCT(ConfigReordered, enable_ssl, protocol, host, port);
 
 // Serialize with original order
 ConfigOriginal orig{"localhost", 8080, true, "https"};
-auto bytes = fory_orig.serialize(orig).value();
+auto bytes = fory.serialize(orig).value();
 
 // Deserialize with different field order - works correctly
-auto reordered = fory_reord.deserialize<ConfigReordered>(bytes).value();
+auto reordered = fory.deserialize<ConfigReordered>(bytes).value();
 assert(reordered.host == "localhost");
 assert(reordered.port == 8080);
 assert(reordered.enable_ssl == true);
@@ -234,21 +224,12 @@ struct EmployeeV2 {
 };
 FORY_STRUCT(EmployeeV2, name, home_address, employee_id);
 
-// Register types with same IDs
-constexpr uint32_t ADDRESS_TYPE_ID = 100;
-constexpr uint32_t EMPLOYEE_TYPE_ID = 101;
-
-fory_v1.register_struct<AddressV1>(ADDRESS_TYPE_ID);
-fory_v1.register_struct<EmployeeV1>(EMPLOYEE_TYPE_ID);
-fory_v2.register_struct<AddressV2>(ADDRESS_TYPE_ID);
-fory_v2.register_struct<EmployeeV2>(EMPLOYEE_TYPE_ID);
-
 // Serialize V1
 EmployeeV1 emp_v1{"Jane Doe", {"123 Main St", "NYC"}};
-auto bytes = fory_v1.serialize(emp_v1).value();
+auto bytes = fory.serialize(emp_v1).value();
 
 // Deserialize as V2
-auto emp_v2 = fory_v2.deserialize<EmployeeV2>(bytes).value();
+auto emp_v2 = fory.deserialize<EmployeeV2>(bytes).value();
 assert(emp_v2.name == "Jane Doe");
 assert(emp_v2.home_address.street == "123 Main St");
 assert(emp_v2.home_address.city == "NYC");
@@ -264,9 +245,9 @@ Schema evolution works in both directions:
 ```cpp
 // V2 -> V1 (downgrade)
 PersonV2 v2{"Charlie", 35, "charlie@example.com"};
-auto bytes = fory_v2.serialize(v2).value();
+auto bytes = fory.serialize(v2).value();
 
-auto v1 = fory_v1.deserialize<PersonV1>(bytes).value();
+auto v1 = fory.deserialize<PersonV1>(bytes).value();
 assert(v1.name == "Charlie");
 assert(v1.age == 35);
 // email field is discarded during deserialization
@@ -331,22 +312,21 @@ FORY_STRUCT_EVOLVING(SameSchemaMessage, false);
 
 ## Type ID Requirements
 
-For schema evolution to work:
+Schema evolution on concrete declared types (`fory.deserialize<PersonV2>(bytes)`) works without registering matching type IDs or names on either peer. In compatible mode, Fory writes inline field metadata and adapts the incoming fields to the declared target struct.
 
-1. **Same Type ID**: Different versions of the same struct must use the same type ID
-2. **Consistent IDs**: Type IDs must be consistent across all Fory instances
-3. **Register All Versions**: Each Fory instance registers its own struct version
+Coordinated type IDs or names are only required when evolving types read dynamically—for example, through polymorphic smart pointers (`std::shared_ptr<Base>` / `std::unique_ptr<Base>`), `std::any`, or untyped cross-language reads:
+
+1. **Same Type ID or Name**: Different versions of the same logical type must share the same registered ID or name
+2. **Register Local Versions**: Each peer registers its own struct version before the first `serialize` or `deserialize` call
 
 ```cpp
-constexpr uint32_t PERSON_TYPE_ID = 100;
+constexpr uint32_t ANIMAL_TYPE_ID = 100;
 
-// Instance 1 uses PersonV1
-fory_v1.register_struct<PersonV1>(PERSON_TYPE_ID);
+// Service 1 registers DogV1 for polymorphic reads
+fory_v1.register_struct<DogV1>(ANIMAL_TYPE_ID);
 
-// Instance 2 uses PersonV2
-fory_v2.register_struct<PersonV2>(PERSON_TYPE_ID);
-
-// Same type ID enables schema evolution
+// Service 2 registers DogV2 with the same ID for polymorphic reads
+fory_v2.register_struct<DogV2>(ANIMAL_TYPE_ID);
 ```
 
 ## Best Practices
