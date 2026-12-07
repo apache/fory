@@ -395,12 +395,16 @@ alternating output policies. Pretty output remains a per-call choice, and readin
 Disabling the option preserves the existing output representation, including any escapes it
 already uses.
 
+Caller-supplied raw JSON, including `@JsonRawValue`, is preserved verbatim. A document containing
+raw JSON can therefore still contain non-ASCII characters. Custom codecs should use structured
+string-writing methods to honor the option. Raw writes remain the codec author's responsibility.
+
 ## Unpaired surrogates
 
-By default, reading or writing a string or name that contains a UTF-16 surrogate without its
-partner fails with `ForyJsonException`. Some producers emit such strings, for example after
-truncating text in the middle of a surrogate pair. Allow them when the application must accept or
-pass on that text:
+By default, Fory JSON throws `ForyJsonException` when it encounters an unpaired UTF-16 surrogate
+while reading a string or name or writing one through a structured API. Some producers emit such
+strings after truncating text in the middle of a surrogate pair. Enable `allowUnpairedSurrogates`
+to accept and preserve that text.
 
 ```java
 import org.apache.fory.json.ForyJson;
@@ -415,16 +419,13 @@ partner becomes that single `char`. A raw unpaired surrogate in `String` input i
 and stream input must still be valid UTF-8, which has no encoding for a surrogate. Writing emits
 an unpaired surrogate in string and `char` values and map keys as a lowercase `\uXXXX` escape
 through all String, UTF-8, stream, and pretty write APIs, so the output is valid UTF-8 and reads
-back to the same value with the option enabled. Property names read from input may contain unpaired
-surrogates; such a name matches no declared property. Surrogate pairs are read and written as
-before. Raw JSON values supplied by the caller and names declared in code, such as `@JsonProperty`
-and subtype names, are still validated.
+back to the same value with the option enabled. Fory JSON treats an input property name containing
+an unpaired surrogate as an unknown name. Surrogate pairs are read and written as before. Property
+names and subtype names declared in code still reject unpaired surrogates.
+
+Callers must supply a complete, valid JSON value for raw writes such as `@JsonRawValue`.
 
 The setting defaults to `false` and is fixed for each built instance.
-
-Caller-supplied raw JSON, including `@JsonRawValue`, is preserved verbatim. A document containing
-raw JSON can therefore still contain non-ASCII characters. Custom codecs should use structured
-string-writing methods to honor the option; raw writes remain the codec author's responsibility.
 
 ## Pretty printing
 

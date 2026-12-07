@@ -190,8 +190,8 @@ public final class ForyJsonBuilder {
   }
 
   /**
-   * Accepts unpaired UTF-16 surrogates in JSON strings and names. Disabled by default, so an
-   * unpaired surrogate fails the read or write.
+   * Accepts unpaired UTF-16 surrogates in JSON strings and names. By default, reads and structured
+   * writes reject unpaired surrogates.
    *
    * <p>When enabled, reading decodes each <code>&#92;uXXXX</code> escape independently: an escaped
    * surrogate without its partner becomes that single {@code char} in the decoded value, and a raw
@@ -199,8 +199,11 @@ public final class ForyJsonBuilder {
    * which cannot encode a surrogate. Writing emits an unpaired surrogate in a {@code String} or
    * {@code char} value or map key as a lowercase <code>&#92;uXXXX</code> escape, so String, UTF-8,
    * stream, and pretty output all read back to the same value. Paired surrogates are read and
-   * written as before. Raw JSON supplied by the caller and names declared in code, such as {@code
-   * JsonProperty} and subtype names, are still validated.
+   * written as before. Property names and subtype names declared in code still reject unpaired
+   * surrogates.
+   *
+   * <p>Callers must supply a complete, valid JSON value for raw writes such as {@code
+   * @JsonRawValue}.
    *
    * <p>The setting is fixed when {@link #build()} is called.
    */
