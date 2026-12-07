@@ -60,6 +60,8 @@ public final class SharedRegistry {
   private static final int MAX_CACHED_TYPE_CHECKER_CLASSES = 8192;
   private static final int MIN_REMOTE_TYPE_DEF_LIMIT = 8192;
   private static final int MAX_REMOTE_TYPE_DEF_KEYS = 8192;
+  static final Object ANONYMOUS_UNBOUND_QUOTA_KEY = new Object();
+  private static final int MAX_ANONYMOUS_SCHEMA_VERSIONS = 64;
 
   final ConcurrentIdentityMap<Class<?>, TypeDef> typeDefMap = new ConcurrentIdentityMap<>();
   final ConcurrentIdentityMap<Class<?>, TypeDef> currentLayerTypeDef =
@@ -251,8 +253,11 @@ public final class SharedRegistry {
     if (versionsForType == 0 && remoteTypeDefVersionsByType.size() >= MAX_REMOTE_TYPE_DEF_KEYS) {
       return -1;
     }
-    int maxSchemaVersionsPerType = maxSchemaVersionsPerType();
-    if (versionsForType >= maxSchemaVersionsPerType) {
+    int maxForKey =
+        remoteTypeKey == ANONYMOUS_UNBOUND_QUOTA_KEY
+            ? MAX_ANONYMOUS_SCHEMA_VERSIONS
+            : maxSchemaVersionsPerType();
+    if (versionsForType >= maxForKey) {
       return -1;
     }
     int acceptedRemoteTypeCount =

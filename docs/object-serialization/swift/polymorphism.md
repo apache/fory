@@ -112,7 +112,7 @@ struct Zoo {
 }
 ```
 
-Register `Zoo` and every concrete target that may appear.
+Register every concrete `Animal` target that may appear in `featured` or `animals`. `Zoo` itself does not require registration when read as a concrete root (`try fory.deserialize(data, as: Zoo.self)`), though you should register `Zoo` if it can appear dynamically.
 
 Use an optional when the field needs a nil default:
 
@@ -184,7 +184,7 @@ struct DynamicHolder {
 
 ## Concrete Type Registration Still Applies
 
-If dynamic values contain user-defined types, register those concrete types.
+While concrete declared-type serialization works without registration, dynamic paths (`Any`, `AnyObject`, `AnyHashable`, application protocols, and `DynamicSerializer<Base>`) always reject unbound user-defined payloads. Register every concrete user-defined type that may appear dynamically before the first root operation.
 
 ```swift
 @ForyStruct

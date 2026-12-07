@@ -26,8 +26,7 @@ Apache Fory™ supports schema evolution in **Compatible mode**, allowing serial
 Compatible mode is enabled by default:
 
 ```rust
-use fory::Fory;
-use fory::ForyStruct;
+use fory::{Fory, ForyStruct};
 use std::collections::HashMap;
 
 #[derive(ForyStruct, Debug)]
@@ -47,11 +46,7 @@ struct PersonV2 {
     metadata: HashMap<String, String>,
 }
 
-let mut fory1 = Fory::builder().xlang(false).build();
-fory1.register::<PersonV1>(1)?;
-
-let mut fory2 = Fory::builder().xlang(false).build();
-fory2.register::<PersonV2>(1)?;
+let fory = Fory::builder().xlang(false).build();
 
 let person_v1 = PersonV1 {
     name: "Alice".to_string(),
@@ -60,10 +55,10 @@ let person_v1 = PersonV1 {
 };
 
 // Serialize with V1
-let bytes = fory1.serialize(&person_v1)?;
+let bytes = fory.serialize(&person_v1)?;
 
-// Deserialize with V2 - missing fields get default values
-let person_v2: PersonV2 = fory2.deserialize(&bytes)?;
+// Deserialize with V2 without registration - missing fields get default values
+let person_v2: PersonV2 = fory.deserialize(&bytes)?;
 assert_eq!(person_v2.name, "Alice");
 assert_eq!(person_v2.age, 30);
 assert_eq!(person_v2.phone, None);
@@ -92,14 +87,16 @@ conversions fail during deserialization.
 - Field names must match (case-sensitive)
 - Type changes are supported only for nullable/non-nullable changes and selected lossless scalar
   conversions
-- Nested struct types must be registered on both sides
+- Nested concrete structs evolve automatically without registration; matching IDs or names are only
+  required when evolving types behind dynamic carriers (`dyn Any`, `dyn Trait`) or untyped
+  cross-peer reads
 
 ## Same-Schema Optimization
 
 Use `.compatible(false)` only when the schema used to deserialize every payload is always the same as the schema used to serialize it, and you want faster serialization and smaller size. For xlang payloads, use `.compatible(false)` only after verifying that every language uses the same schema, or when native types are generated from Fory schema IDL.
 
 ```rust
-let mut fory = Fory::builder()
+let fory = Fory::builder()
     .xlang(false)
     .compatible(false)
     .build();
@@ -131,17 +128,17 @@ struct UserSerializer {
     age: u32,
 }
 
-let mut fory = Fory::builder().xlang(false).compatible(true).build();
-fory.register::<UserSerializer>(100)?;
+let fory = Fory::builder().xlang(false).compatible(true).build();
 
 let decoded: third_party::User =
     fory.deserialize_with::<UserSerializer>(&bytes)?;
 ```
 
-Peers must use the same numeric ID or registered name for the logical type.
-Adding or removing fields follows the normal compatible-mode rules. A custom
-serializer owns an opaque EXT body instead, so its implementation must define
-any versioning inside that body.
+Concrete declared-type reads evolve without registering matching IDs or names on either peer.
+Coordinated numeric IDs or registered names are only required when evolving the external target
+behind `dyn Any`, `dyn Trait`, or untyped cross-peer reads. Adding or removing fields follows the
+normal compatible-mode rules. A custom serializer owns an opaque EXT body instead, so its
+implementation must define any versioning inside that body.
 
 ## Enum Support
 
@@ -166,8 +163,7 @@ enum Value {
     Object { name: String, value: i32 },
 }
 
-let mut fory = Fory::builder().xlang(false).build();
-fory.register::<Value>(1)?;
+let fory = Fory::builder().xlang(false).build();
 
 let value = Value::Object { name: "score".to_string(), value: 100 };
 let bytes = fory.serialize(&value)?;
@@ -214,17 +210,13 @@ enum NewEvent {
     KeyPress(String),  // New variant
 }
 
-let mut writer = Fory::builder().xlang(false).build();
-writer.register::<OldEvent>(100)?;
-
-let mut reader = Fory::builder().xlang(false).build();
-reader.register::<NewEvent>(100)?;
+let fory = Fory::builder().xlang(false).build();
 
 // Serialize with old schema
-let old_bytes = writer.serialize(&OldEvent::Click { x: 100, y: 200 })?;
+let old_bytes = fory.serialize(&OldEvent::Click { x: 100, y: 200 })?;
 
-// Deserialize with new schema - timestamp gets default value (0)
-let new_event: NewEvent = reader.deserialize(&old_bytes)?;
+// Deserialize with new schema without registration - timestamp gets default value (0)
+let new_event: NewEvent = fory.deserialize(&old_bytes)?;
 assert!(matches!(new_event, NewEvent::Click { x: 100, y: 200, timestamp: 0 }));
 ```
 
@@ -257,9 +249,9 @@ Apache Fory™ supports tuples up to 22 elements out of the box with efficient s
 2. **Compatible mode**: Uses collection protocol with type metadata for schema evolution
 
 ```rust
-use fory::{Fory, Error};
+use fory::Fory;
 
-let mut fory = Fory::builder().xlang(false).build();
+let fory = Fory::builder().xlang(false).build();
 
 // Tuple with heterogeneous types
 let data: (i32, String, bool, Vec<i32>) = (

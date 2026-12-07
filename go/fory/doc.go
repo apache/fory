@@ -29,7 +29,7 @@ Go 1.24 or later is required.
 
 # Installation
 
-	go get github.com/apache/fory/go/fory
+	go get github.com/apache/fory/go/fory/v2
 
 # Quick Start
 
@@ -39,7 +39,7 @@ Create a Fory instance, register your types, and serialize:
 
 	import (
 		"fmt"
-		"github.com/apache/fory/go/fory"
+		"github.com/apache/fory/go/fory/v2"
 	)
 
 	type User struct {
@@ -231,7 +231,7 @@ For cross-language compatibility:
 The default Fory instance is NOT thread-safe. For concurrent use, use the
 threadsafe package:
 
-	import "github.com/apache/fory/go/fory/threadsafe"
+	import "github.com/apache/fory/go/fory/v2/threadsafe"
 
 	// Create thread-safe instance
 	f := threadsafe.New()

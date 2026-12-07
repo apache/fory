@@ -376,15 +376,17 @@ func TestDynamicCollectionRegistrationError(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		source any
+		target func() any
 	}{
-		{name: "slice", source: []any{unregisteredBinding{Value: 1}}},
-		{name: "set", source: Set[any]{unregisteredBinding{Value: 1}: {}}},
+		{name: "slice", source: []any{unregisteredBinding{Value: 1}}, target: func() any { return new([]any) }},
+		{name: "set", source: Set[any]{unregisteredBinding{Value: 1}: {}}, target: func() any { return new(Set[any]) }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := New(WithXlang(true), WithCompatible(false), WithTrackRef(false))
-			_, err := f.Serialize(test.source)
+			data, err := f.Serialize(test.source)
+			require.NoError(t, err)
+			err = f.Deserialize(data, test.target())
 			require.Error(t, err)
-			require.Contains(t, err.Error(), "must be registered explicitly")
 		})
 	}
 }

@@ -112,12 +112,12 @@ To serialize circular references like parent-child relationships or doubly-linke
 
 ### Circular References with RcWeak
 
+Concrete types inside `Rc`, `Arc`, `RcWeak`, and `ArcWeak` work without registration. Enable `.track_ref(true)` when serializing weak pointers or cyclic graphs:
+
 ```rust
-use fory::{Fory, Error};
-use fory::ForyStruct;
-use fory::RcWeak;
-use std::rc::Rc;
+use fory::{Fory, ForyStruct, RcWeak};
 use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(ForyStruct, Debug)]
 struct Node {
@@ -126,8 +126,7 @@ struct Node {
     children: Vec<Rc<RefCell<Node>>>,
 }
 
-let mut fory = Fory::builder().xlang(false).build();
-fory.register::<Node>(2000)?;
+let fory = Fory::builder().xlang(false).track_ref(true).build();
 
 // Build a parent-child tree
 let parent = Rc::new(RefCell::new(Node {
@@ -166,9 +165,7 @@ for child in &decoded.borrow().children {
 ### Thread-Safe Circular Graphs with Arc
 
 ```rust
-use fory::{Fory, Error};
-use fory::ForyStruct;
-use fory::ArcWeak;
+use fory::{ArcWeak, Fory, ForyStruct};
 use std::sync::{Arc, Mutex};
 
 #[derive(ForyStruct)]
@@ -178,8 +175,7 @@ struct Node {
     children: Vec<Arc<Mutex<Node>>>,
 }
 
-let mut fory = Fory::builder().xlang(false).build();
-fory.register::<Node>(6000)?;
+let fory = Fory::builder().xlang(false).track_ref(true).build();
 
 let parent = Arc::new(Mutex::new(Node {
     val: 10,

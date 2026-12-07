@@ -33,13 +33,16 @@ compose with these conversions, but reference-tracked scalar type changes are in
 
 ## Setup
 
-All examples assume the following setup:
+All examples assume the following setup. `requireClassRegistration(true)` stays enabled by default;
+plain data classes work without registration when deserializing with `deserialize<T>`, and Kotlin
+standard library types below are registered by `ForyKotlin`:
 
 ```kotlin
 import org.apache.fory.kotlin.ForyKotlin
+import org.apache.fory.kotlin.deserialize
 
-val fory = ForyKotlin.builder().withXlang(false)
-    .requireClassRegistration(false)
+val fory = ForyKotlin.builder()
+    .withXlang(false)
     .build()
 ```
 
@@ -48,10 +51,8 @@ val fory = ForyKotlin.builder().withXlang(false)
 ```kotlin
 data class Person(val name: String, val age: Int, val id: Long)
 
-fory.register(Person::class.java)
-
 val p = Person("John", 30, 1L)
-println(fory.deserialize(fory.serialize(p)))
+println(fory.deserialize<Person>(fory.serialize(p)))
 ```
 
 ## Unsigned Primitives
@@ -78,10 +79,10 @@ val uShortArray = ushortArrayOf(1u, 2u, 65535u)
 val uIntArray = uintArrayOf(1u, 2u, 4294967295u)
 val uLongArray = ulongArrayOf(1u, 2u, 18446744073709551615u)
 
-println(fory.deserialize(fory.serialize(uByteArray)).contentToString())
-println(fory.deserialize(fory.serialize(uShortArray)).contentToString())
-println(fory.deserialize(fory.serialize(uIntArray)).contentToString())
-println(fory.deserialize(fory.serialize(uLongArray)).contentToString())
+println(fory.deserialize<UByteArray>(fory.serialize(uByteArray)).contentToString())
+println(fory.deserialize<UShortArray>(fory.serialize(uShortArray)).contentToString())
+println(fory.deserialize<UIntArray>(fory.serialize(uIntArray)).contentToString())
+println(fory.deserialize<ULongArray>(fory.serialize(uLongArray)).contentToString())
 ```
 
 ## Stdlib Types
@@ -98,12 +99,21 @@ println(fory.deserialize(fory.serialize(triple)))
 
 ### Result
 
+Enable `.withRefTracking(true)` when serializing `Result.failure(...)` because `Throwable` causes
+can contain self-references. Register custom `Throwable` subclasses explicitly under
+`requireClassRegistration(true)`:
+
 ```kotlin
+val refFory = ForyKotlin.builder()
+    .withXlang(false)
+    .withRefTracking(true)
+    .build()
+
 val success: Result<Int> = Result.success(42)
 val failure: Result<Int> = Result.failure(Exception("error"))
 
-println(fory.deserialize(fory.serialize(success)))
-println(fory.deserialize(fory.serialize(failure)))
+println(refFory.deserialize(refFory.serialize(success)))
+println(refFory.deserialize(refFory.serialize(failure)))
 ```
 
 ## Ranges and Progressions
@@ -191,6 +201,10 @@ The following types work with the default Fory Java implementation:
 Use `ForyKotlin.builder()` for Kotlin-specific types such as unsigned values, ranges, and `Duration`.
 
 Use native mode for Kotlin/JVM-only traffic with Kotlin data classes, nullable
-types, ranges, unsigned values, or Kotlin collections. Choose registration and
-thread-safety settings for the application in
+types, ranges, unsigned values, or Kotlin collections. Register classes
+explicitly only for polymorphic fields (`Any`, interfaces, sealed/abstract
+types), untyped `fory.deserialize(bytes)`, custom serializers, non-plain-data
+classes (`Throwable`, `Externalizable`, custom JDK serialization hooks, custom
+`Collection`/`Map` subclasses, or non-allowlisted JDK classes), or GraalVM AOT.
+Choose registration and thread-safety settings for the application in
 [Kotlin Configuration](configuration.md).

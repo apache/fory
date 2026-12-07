@@ -174,28 +174,32 @@ Use the Fory core module name when Fory is on the module path:
 
 ### Quick Start
 
-Create a Fory instance, register your classes, and start serializing objects. Remember to reuse the Fory instance for optimal performance:
+Create and reuse a `Fory` instance, serialize your object, and deserialize it with a target type.
+Plain data classes work without registration even when `requireClassRegistration(true)` (the default) is enabled:
 
 ```java
+import java.util.List;
 import org.apache.fory.Fory;
+import org.apache.fory.reflect.TypeRef;
 
-// Create Fory instance (should be reused). Java defaults to xlang mode with
-// compatible schema evolution.
-Fory fory = Fory.builder()
-  .withXlang(true)
-  .requireClassRegistration(true)
-  .build();
+// Create and reuse Fory instances and TypeRef constants across operations.
+// Defaults: xlang=true, compatible=true, requireClassRegistration=true, trackingRef=false.
+static final Fory FORY = Fory.builder().build();
+static final TypeRef<List<MyClass>> MY_CLASS_LIST_TYPE = new TypeRef<List<MyClass>>() {};
 
-// Register the same type identity on every xlang peer
-fory.register(MyClass.class, "example.MyClass");
-
-// Serialize
+// Serialize and deserialize plain data classes without registration
 MyClass object = new MyClass();
-byte[] bytes = fory.serialize(object);
+byte[] bytes = FORY.serialize(object);
+MyClass result = FORY.deserialize(bytes, MyClass.class);
 
-// Deserialize
-MyClass result = fory.deserialize(bytes, MyClass.class);
+// Generic root types use a cached TypeRef constant
+byte[] listBytes = FORY.serialize(List.of(object));
+List<MyClass> list = FORY.deserialize(listBytes, MY_CLASS_LIST_TYPE);
 ```
+
+Register types only when you need polymorphic fields (`Object`, interfaces, abstract classes, or
+`@ForyField(dynamic = ForyField.Dynamic.TRUE)`), untyped deserialization (`fory.deserialize(bytes)`),
+custom serializers, native-mode non-plain-data classes, or GraalVM Native Image AOT compilation.
 
 ### Thread-Safe Usage
 
@@ -205,19 +209,13 @@ For multi-threaded environments, use `ThreadSafeFory` which maintains a pool of 
 import org.apache.fory.Fory;
 import org.apache.fory.ThreadSafeFory;
 
-// Create thread-safe xlang Fory instance
+// Create thread-safe Fory instance
 private static final ThreadSafeFory fory = Fory.builder()
-    .withXlang(true)
-    .requireClassRegistration(true)
     .buildThreadSafeFory();
-
-static {
-    fory.register(MyClass.class, "example.MyClass");
-}
 
 // Use in multiple threads
 byte[] bytes = fory.serialize(object);
-Object result = fory.deserialize(bytes);
+MyClass result = fory.deserialize(bytes, MyClass.class);
 ```
 
 ### Native Mode
@@ -265,7 +263,8 @@ byte[] bytes = fory.serialize(node);
 ### Cross-Language Serialization
 
 Use xlang mode, the Java default, to serialize data that can be deserialized by other languages
-(Python, Rust, Go, etc.):
+(Python, Rust, Go, etc.). Declared-type deserialization works without registration across peers; register
+types by ID or name when peers use polymorphic fields, untyped deserialization, or explicit wire identities:
 
 ```java
 Fory fory = Fory.builder()
@@ -273,12 +272,13 @@ Fory fory = Fory.builder()
   .withRefTracking(true)
   .build();
 
-// Register with cross-language type id/name
-fory.register(MyClass.class, 1);
+// Optional: register with a cross-language type ID or name for polymorphic/untyped reads
+// fory.register(MyClass.class, 1);
 // fory.register(MyClass.class, "com.example.MyClass");
 
-// Bytes can be deserialized by Python, Go, etc.
+// Bytes can be deserialized by Python, Go, Rust, etc.
 byte[] bytes = fory.serialize(object);
+MyClass decoded = fory.deserialize(bytes, MyClass.class);
 ```
 
 ### Configuration
@@ -300,7 +300,7 @@ Fory fory = Fory.builder()
   .requireClassRegistration(true)
   .withMaxDepth(50)
   // Performance options
-  .withCodeGen(true)
+  .withCodegen(true)
   .withAsyncCompilation(true)
   // Class loader
   .withClassLoader(classLoader)
@@ -383,8 +383,9 @@ java --add-modules=jdk.incubator.vector ...
 
 1. Reuse `Fory` or `ThreadSafeFory` instances instead of rebuilding runtime
    state for each operation.
-2. Register application classes to avoid repeated type metadata and keep type
-   identity explicit.
+2. Use declared-type deserialization (`Class<T>` or `TypeRef<T>`) by default;
+   register types with explicit numeric IDs when using polymorphic fields,
+   untyped reads, or shared cross-service type contracts.
 3. Use native mode for Java-only payloads; use xlang mode only when payloads
    must cross language boundaries.
 4. Keep compatible mode enabled when schemas may differ. Disable it only when

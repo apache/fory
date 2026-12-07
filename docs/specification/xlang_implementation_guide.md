@@ -1205,17 +1205,38 @@ is published after a non-local metadata miss. `maxTypeFields`
 applies only to struct field lists.
 
 The miss-only local candidate must be derived inside the metadata owner from
-the decoded identity, after the existing class, registration, and policy
-checks. Compare only its 52-bit header hash with the validated received hash.
-Do not retain or compare metadata bytes or fields, thread extra expected-type
-parameters through callers for revalidation, or add parallel accepted-header
-state. Cache hits never repeat miss-time work.
+the decoded identity (or from the explicitly supplied static target type when the
+decoded identity is `UNBOUND` or locally unregistered), after the existing class,
+registration, and policy checks. Compare only its 52-bit header hash with the
+validated received hash. Do not retain or compare metadata bytes or fields or add
+parallel accepted-header state. Cache hits never repeat miss-time work.
 
-In Java, the header hash identifies the wire schema, while a requested target class can require a
-different `TypeInfo` for that same schema. Hash-only metadata caches and depth hints retain the
-source `TypeInfo`. The existing target-conversion cache retains the result for each target class,
-source class, and header hash. Local-schema selection occurs only on a metadata or target-conversion
-cache miss; subsequent hits reuse the selected result without querying local TypeDef metadata.
+Because distinct unbound structs with identical field layouts produce the same
+52-bit wire header hash, runtimes MUST decouple target-independent wire `TypeDef`
+caching (L1) and stream-local `MetaReadContext` slots from target-bound adapted
+layouts (L2):
+
+- **L0 (Target-owned local entry)**: each statically reached local type `T` holds
+  its precomputed `local_header_hash` and `local_type_def`. A direct match
+  (`header_hash == T.local_header_hash`) skips the body and runs `T`'s direct
+  same-schema reader with zero map lookup or allocation.
+- **L1 (Checked wire `TypeDef` cache & `MetaReadContext`)**: caches validated,
+  target-independent `TypeDef` metadata keyed by 52-bit `header_hash`. For
+  `BY_ID` / `BY_NAME` identities it may carry the canonical registered `TypeInfo`;
+  for `UNBOUND` identities that registered owner MUST remain null so unbound
+  metadata can never leak into dynamic `Any` dispatch. When
+  `scopedMetaShareEnabled` is true, root reset logically clears `MetaReadContext`
+  (`size = 0`); when `scopedMetaShareEnabled` is false (external cross-call
+  sharing), root reset only detaches the external `MetaReadContext` without
+  clearing its slots and enforces a session-level slot cap.
+- **L2 (Target-bound adapted layout cache)**: mounted directly on the target
+  `TypeInfo` / `LocalTypeEntry` as a compact primitive `long`/`u64` header-hash
+  linear array (bounded by `maxSchemaVersionsPerType`; never allocate composite
+  tuple keys or boxed integers). Cold fallback without a pre-held `TypeInfo` uses
+  the existing target-class identity map with primitive header-hash entries. When
+  cold field matching finds that a remote schema (for example, under asymmetric
+  registration) is structurally identical to target `T`, L2 promotes that entry to
+  `T`'s direct same-schema reader.
 
 When a statically declared compatible named enum, ext, or union field reads
 shared metadata, the decoded metadata must match the declared type id,

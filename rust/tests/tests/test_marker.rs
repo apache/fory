@@ -114,18 +114,18 @@ fn test_nested_struct_with_phantom_data() {
 // TypeId Tests for UNION and NONE
 // ============================================================================
 
-/// Test that UNION TypeId matches xlang spec (33)
+/// Test that UNION TypeId matches Fory 2.0 xlang spec (35)
 #[test]
 fn test_union_type_id() {
-    assert_eq!(TypeId::UNION as i16, 33);
-    assert_eq!(fory_core::type_id::UNION, 33);
+    assert_eq!(TypeId::UNION as i16, 35);
+    assert_eq!(fory_core::type_id::UNION, 35);
 }
 
-/// Test that NONE TypeId matches xlang spec (36)
+/// Test that NONE TypeId matches Fory 2.0 xlang spec (38)
 #[test]
 fn test_none_type_id() {
-    assert_eq!(TypeId::NONE as i16, 36);
-    assert_eq!(fory_core::type_id::NONE, 36);
+    assert_eq!(TypeId::NONE as i16, 38);
+    assert_eq!(fory_core::type_id::NONE, 38);
 }
 
 /// Test that PhantomData uses NONE TypeId (no runtime data)

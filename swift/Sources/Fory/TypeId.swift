@@ -44,48 +44,52 @@ public enum TypeId: UInt32, CaseIterable, Sendable {
     case set = 23
     case map = 24
     case enumType = 25
-    case namedEnum = 26
-    case structType = 27
-    case compatibleStruct = 28
-    case namedStruct = 29
-    case namedCompatibleStruct = 30
-    case ext = 31
-    case namedExt = 32
-    case union = 33
-    case typedUnion = 34
-    case namedUnion = 35
-    case none = 36
-    case duration = 37
-    case timestamp = 38
-    case date = 39
-    case decimal = 40
-    case binary = 41
-    case array = 42
-    case boolArray = 43
-    case int8Array = 44
-    case int16Array = 45
-    case int32Array = 46
-    case int64Array = 47
-    case uint8Array = 48
-    case uint16Array = 49
-    case uint32Array = 50
-    case uint64Array = 51
-    case float8Array = 52
-    case float16Array = 53
-    case bfloat16Array = 54
-    case float32Array = 55
-    case float64Array = 56
+    case typedEnum = 26
+    case namedEnum = 27
+    case structType = 28
+    case typedStruct = 29
+    case namedStruct = 30
+    case compatibleStruct = 31
+    case ext = 32
+    case typedExt = 33
+    case namedExt = 34
+    case union = 35
+    case typedUnion = 36
+    case namedUnion = 37
+    case none = 38
+    case duration = 39
+    case timestamp = 40
+    case date = 41
+    case decimal = 42
+    case binary = 43
+    case array = 44
+    case boolArray = 45
+    case int8Array = 46
+    case int16Array = 47
+    case int32Array = 48
+    case int64Array = 49
+    case uint8Array = 50
+    case uint16Array = 51
+    case uint32Array = 52
+    case uint64Array = 53
+    case float8Array = 54
+    case float16Array = 55
+    case bfloat16Array = 56
+    case float32Array = 57
+    case float64Array = 58
 
     @inlinable
     public var isUserTypeKind: Bool {
         switch self {
         case .enumType,
+            .typedEnum,
             .namedEnum,
             .structType,
-            .compatibleStruct,
+            .typedStruct,
             .namedStruct,
-            .namedCompatibleStruct,
+            .compatibleStruct,
             .ext,
+            .typedExt,
             .namedExt,
             .union,
             .typedUnion,
@@ -99,10 +103,11 @@ public enum TypeId: UInt32, CaseIterable, Sendable {
     public static func needsTypeInfoForField(_ typeId: TypeId) -> Bool {
         switch typeId {
         case .structType,
-            .compatibleStruct,
+            .typedStruct,
             .namedStruct,
-            .namedCompatibleStruct,
+            .compatibleStruct,
             .ext,
+            .typedExt,
             .namedExt,
             .unknown:
             return true
@@ -116,10 +121,11 @@ public enum TypeId: UInt32, CaseIterable, Sendable {
         switch self {
         case .unknown,
             .structType,
-            .compatibleStruct,
+            .typedStruct,
             .namedStruct,
-            .namedCompatibleStruct,
+            .compatibleStruct,
             .ext,
+            .typedExt,
             .namedExt,
             .none:
             return false
@@ -192,6 +198,26 @@ public enum TypeId: UInt32, CaseIterable, Sendable {
             return 4
         default:
             return nil
+        }
+    }
+
+    /// Strips registration identity from a serializer's static TypeId for TypeMeta field metadata.
+    @inlinable
+    public static func compatibleFieldTypeID<S: Serializer>(for type: S.Type) -> TypeId {
+        switch S.staticTypeId {
+        case .structType, .typedStruct, .namedStruct, .compatibleStruct:
+            if let structural = type as? any StructSerializer.Type, !structural.foryEvolving {
+                return .structType
+            }
+            return .compatibleStruct
+        case .enumType, .typedEnum, .namedEnum:
+            return .enumType
+        case .ext, .typedExt, .namedExt:
+            return .ext
+        case .union, .typedUnion, .namedUnion:
+            return .union
+        default:
+            return S.staticTypeId
         }
     }
 }

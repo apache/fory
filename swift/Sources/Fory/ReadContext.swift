@@ -40,7 +40,7 @@ public final class ReadContext {
     public let checkClassVersion: Bool
     public let maxDepth: Int
     public let refReader: RefReader
-    private let compatibleTypeDefTypeInfos = ReusableArray<TypeInfo?>(defaultValue: nil, reserve: 2)
+    private let compatibleTypeDefEntries = ReusableArray<CheckedTypeMeta?>(defaultValue: nil, reserve: 2)
     private let metaStrings = ReusableArray<MetaString?>(defaultValue: nil, reserve: 16)
     @usableFromInline
     internal var readDepth = 0
@@ -183,7 +183,7 @@ public final class ReadContext {
         if lastTypeInfo.serializerTypeID == typeID {
             return lastTypeInfo
         }
-        let info = try typeResolver.requireTypeInfo(for: type)
+        let info = try typeResolver.resolveStaticTypeInfo(for: type)
         lastTypeInfo = info
         return info
     }
@@ -207,11 +207,11 @@ public final class ReadContext {
         }
 
         switch wireTypeID {
-        case .compatibleStruct, .namedCompatibleStruct:
-            return try readCompatibleTypeInfo()
+        case .compatibleStruct:
+            return try readDynamicCompatibleTypeInfo()
         case .namedEnum, .namedStruct, .namedExt, .namedUnion:
             if compatible {
-                return try readCompatibleTypeInfo()
+                return try readDynamicCompatibleTypeInfo()
             }
             let namespace = try readMetaString(
                 context: self,
@@ -224,9 +224,73 @@ public final class ReadContext {
                 encodings: typeNameMetaStringEncodings
             )
             return try typeResolver.requireTypeInfo(namespace: namespace.value, typeName: typeName.value)
-        case .structType, .enumType, .ext, .typedUnion, .union:
+        case .typedEnum, .typedStruct, .typedExt, .typedUnion:
             let userTypeID = try buffer.readVarUInt32()
             return try typeResolver.requireTypeInfo(userTypeID: userTypeID)
+        case .enumType, .structType, .ext, .union:
+            throw ForyError.typeNotRegistered(
+                "cannot dynamically deserialize UNBOUND type \(wireTypeID) without a declared target type"
+            )
+        default:
+            return typeResolver.builtinTypeInfo(for: wireTypeID)
+        }
+    }
+
+    func readSkipTypeInfo() throws -> TypeInfo {
+        let rawTypeID = UInt32(try buffer.readUInt8())
+        guard let wireTypeID = TypeId(rawValue: rawTypeID) else {
+            throw ForyError.invalidData("unknown skipped type id \(rawTypeID)")
+        }
+
+        switch wireTypeID {
+        case .compatibleStruct:
+            return try readSkipCompatibleTypeInfo(wireTypeID: .compatibleStruct)
+        case .namedEnum, .namedStruct, .namedExt, .namedUnion:
+            if compatible {
+                return try readSkipCompatibleTypeInfo(wireTypeID: wireTypeID)
+            }
+            let namespace = try readMetaString(
+                context: self,
+                decoder: .namespace,
+                encodings: namespaceMetaStringEncodings
+            )
+            let typeName = try readMetaString(
+                context: self,
+                decoder: .typeName,
+                encodings: typeNameMetaStringEncodings
+            )
+            if let registered = try? typeResolver.requireTypeInfo(
+                namespace: namespace.value, typeName: typeName.value)
+            {
+                return registered
+            }
+            if wireTypeID == .namedEnum {
+                return TypeInfo.skippedEnum()
+            }
+            if wireTypeID == .namedUnion {
+                return TypeInfo.skippedUnion()
+            }
+            throw ForyError.typeNotRegistered("namespace=\(namespace.value), type=\(typeName.value)")
+        case .typedEnum, .typedStruct, .typedExt, .typedUnion:
+            let userTypeID = try buffer.readVarUInt32()
+            if let registered = try? typeResolver.requireTypeInfo(userTypeID: userTypeID) {
+                return registered
+            }
+            if wireTypeID == .typedEnum {
+                return TypeInfo.skippedEnum()
+            }
+            if wireTypeID == .typedUnion {
+                return TypeInfo.skippedUnion()
+            }
+            throw ForyError.typeNotRegistered("user_type_id=\(userTypeID)")
+        case .enumType:
+            return TypeInfo.skippedEnum()
+        case .union:
+            return TypeInfo.skippedUnion()
+        case .structType, .ext:
+            throw ForyError.typeNotRegistered(
+                "cannot skip UNBOUND non-evolving type \(wireTypeID) without field metadata"
+            )
         default:
             return typeResolver.builtinTypeInfo(for: wireTypeID)
         }
@@ -248,10 +312,9 @@ public final class ReadContext {
         let localTypeInfo = try typeInfo(for: type)
         let expectedWireTypeID = localTypeInfo.wireTypeID(compatible: compatible)
         if typeID != expectedWireTypeID
-            && !isAllowedRegisteredWireTypeID(
+            && !isAllowedWireTypeID(
                 typeID,
                 declaredTypeID: localTypeInfo.typeID,
-                registerByName: localTypeInfo.registerByName,
                 compatible: compatible,
                 evolving: localTypeInfo.evolving
             )
@@ -260,20 +323,19 @@ public final class ReadContext {
         }
 
         switch typeID {
-        case .compatibleStruct, .namedCompatibleStruct:
+        case .compatibleStruct:
             return try readCompatibleTypeInfoIfNeeded(
                 for: localTypeInfo,
-                wireTypeID: typeID
+                wireTypeID: .compatibleStruct
             )
         case .namedEnum, .namedStruct, .namedExt, .namedUnion:
             if compatible {
-                let remoteTypeInfo = try readCompatibleTypeInfoIfNeeded(
+                // Identity-only NAMED_* TypeMeta carries zero fields on the wire; always use readData.
+                _ = try readCompatibleTypeInfoIfNeeded(
                     for: localTypeInfo,
                     wireTypeID: typeID
                 )
-                // Only named structs use remote field metadata while reading their body. Enum,
-                // extension, and union bodies remain ordinal-, codec-, or case-ID-driven.
-                return typeID == .namedStruct ? remoteTypeInfo : nil
+                return nil
             } else {
                 let namespace = try readMetaString(
                     context: self,
@@ -285,30 +347,38 @@ public final class ReadContext {
                     decoder: .typeName,
                     encodings: typeNameMetaStringEncodings
                 )
-                guard localTypeInfo.registerByName else {
-                    throw ForyError.invalidData(
-                        "received name-registered type info for id-registered local type")
-                }
-                if namespace.value != localTypeInfo.namespace.value
-                    || typeName.value != localTypeInfo.typeName.value
-                {
-                    let expectedTypeName = "\(localTypeInfo.namespace.value)::\(localTypeInfo.typeName.value)"
-                    let actualTypeName = "\(namespace.value)::\(typeName.value)"
-                    throw ForyError.invalidData(
-                        "type name mismatch: expected \(expectedTypeName), got \(actualTypeName)"
-                    )
+                if localTypeInfo.isRegistered {
+                    guard localTypeInfo.identityKind == .byName else {
+                        throw ForyError.invalidData(
+                            "received name-registered type info for id-registered local type")
+                    }
+                    if namespace.value != localTypeInfo.namespace.value
+                        || typeName.value != localTypeInfo.typeName.value
+                    {
+                        let expectedTypeName = "\(localTypeInfo.namespace.value)::\(localTypeInfo.typeName.value)"
+                        let actualTypeName = "\(namespace.value)::\(typeName.value)"
+                        throw ForyError.invalidData(
+                            "type name mismatch: expected \(expectedTypeName), got \(actualTypeName)"
+                        )
+                    }
                 }
             }
-        default:
-            if !localTypeInfo.registerByName && registeredWireTypeNeedsUserTypeID(typeID) {
-                guard let localUserTypeID = localTypeInfo.userTypeID else {
-                    throw ForyError.invalidData("missing user type id for id-registered type")
+        case .typedEnum, .typedStruct, .typedExt, .typedUnion:
+            let remoteUserTypeID = try buffer.readVarUInt32()
+            if localTypeInfo.isRegistered {
+                guard localTypeInfo.identityKind == .byID,
+                    let localUserTypeID = localTypeInfo.userTypeID
+                else {
+                    throw ForyError.invalidData(
+                        "received id-registered type info for name-registered local type")
                 }
-                let remoteUserTypeID = try buffer.readVarUInt32()
                 if remoteUserTypeID != localUserTypeID {
                     throw ForyError.typeMismatch(expected: localUserTypeID, actual: remoteUserTypeID)
                 }
             }
+        default:
+            // UNBOUND non-evolving user types (.enumType, .structType, .ext, .union) carry no identity bytes.
+            break
         }
         return nil
     }
@@ -319,11 +389,10 @@ public final class ReadContext {
         wireTypeID: TypeId
     ) throws -> TypeInfo? {
         let buffer = self.buffer
-        let compatibleTypeDefTypeInfos = self.compatibleTypeDefTypeInfos
+        let compatibleTypeDefEntries = self.compatibleTypeDefEntries
         if !checkClassVersion,
-            compatibleTypeDefTypeInfos.isEmpty,
-            !localTypeInfo.typeDefHasUserTypeFields,
-            let localTypeDefHeaderHash = localTypeInfo.typeDefHeaderHash
+            compatibleTypeDefEntries.isEmpty,
+            !localTypeInfo.typeDefHasUserTypeFields
         {
             let indexMarker = try buffer.readVarUInt32()
             if indexMarker == 0 {
@@ -334,39 +403,37 @@ public final class ReadContext {
                 if bodySize == typeMetaSizeMask {
                     bodySize += Int(try buffer.readVarUInt32())
                 }
-                if headerHash == localTypeDefHeaderHash {
+                if headerHash == localTypeInfo.typeDefHeaderHashRaw,
+                    let localChecked = localTypeInfo.checkedTypeMeta
+                {
                     // The declared local type owns this protocol-defined 52-bit hash, so this is a
                     // local-schema hit rather than a remote cache publish. Keep it allocation-free:
-                    // skip the body, add the local type to the per-read table, and do not parse/hash.
-                    // A later value of this same type may refer back to this table index even when
-                    // none of the type's fields require nested TypeDef metadata.
+                    // skip the body, add the local checked entry to the per-read table, and do not parse/hash.
                     try buffer.skip(bodySize)
-                    compatibleTypeDefTypeInfos.push(localTypeInfo)
+                    compatibleTypeDefEntries.pushIfDifferent(localChecked)
                     return nil
                 }
-                if let cached = typeResolver.getTypeInfo(forHeaderHash: headerHash) {
-                    // Header-cache hits intentionally skip without rehashing. Entries reach this cache only
-                    // after a successful TypeDef parse and 52-bit metadata-hash validation. Do not add
-                    // body, hash, schema-limit, or local-identity checks here; the miss path owns them.
+                if headerHash == localTypeInfo.lastRemoteHeaderHash,
+                    let lastChecked = localTypeInfo.lastRemoteChecked,
+                    let lastAdapted = localTypeInfo.lastRemoteAdapted
+                {
                     try buffer.skip(bodySize)
-                    compatibleTypeDefTypeInfos.push(cached)
-                    return try requireCompatibleOwner(cached, for: localTypeInfo)
+                    compatibleTypeDefEntries.pushIfDifferent(lastChecked)
+                    return lastAdapted === localTypeInfo ? nil : lastAdapted
                 }
-                let cachedTypeInfo = try readTypeInfoBody(
-                    start: headerStart,
+                return try readCompatibleTypeInfoMissIfNeeded(
+                    headerStart: headerStart,
                     headerHash: headerHash,
+                    bodySize: bodySize,
                     for: localTypeInfo,
-                    wireTypeID: wireTypeID)
-                compatibleTypeDefTypeInfos.push(cachedTypeInfo)
-                if cachedTypeInfo === localTypeInfo {
-                    return nil
-                }
-                return cachedTypeInfo
+                    wireTypeID: wireTypeID
+                )
             }
-            return try readCompatibleTypeInfo(
+            let adapted = try readCompatibleTypeInfo(
                 afterMarker: indexMarker,
                 for: localTypeInfo,
                 wireTypeID: wireTypeID)
+            return adapted === localTypeInfo ? nil : adapted
         }
         return try readCompatibleTypeInfo(
             for: localTypeInfo,
@@ -374,21 +441,60 @@ public final class ReadContext {
         )
     }
 
-    private func readCompatibleTypeInfo() throws -> TypeInfo {
+    @inline(never)
+    private func readCompatibleTypeInfoMissIfNeeded(
+        headerStart: Int,
+        headerHash: UInt64,
+        bodySize: Int,
+        for localTypeInfo: TypeInfo,
+        wireTypeID: TypeId
+    ) throws -> TypeInfo? {
+        if let cached = typeResolver.getCheckedTypeMeta(forHeaderHash: headerHash) {
+            try buffer.skip(bodySize)
+            compatibleTypeDefEntries.pushIfDifferent(cached)
+            let adapted: TypeInfo
+            if let existing = cached.adaptedTypeInfo(for: localTypeInfo.serializerTypeID) {
+                adapted = existing
+                localTypeInfo.recordLastRemoteAdaptation(
+                    headerHash: headerHash,
+                    checked: cached,
+                    adapted: adapted
+                )
+            } else {
+                adapted = try resolveCheckedTypeMeta(
+                    cached,
+                    for: localTypeInfo,
+                    wireTypeID: wireTypeID
+                )
+            }
+            return adapted === localTypeInfo ? nil : adapted
+        }
+        let (entry, adapted) = try readTypeInfoBody(
+            start: headerStart,
+            headerHash: headerHash,
+            for: localTypeInfo,
+            wireTypeID: wireTypeID)
+        compatibleTypeDefEntries.pushIfDifferent(entry)
+        return adapted === localTypeInfo ? nil : adapted
+    }
+}
+
+extension ReadContext {
+    private func readDynamicCompatibleTypeInfo() throws -> TypeInfo {
         let indexMarker = try buffer.readVarUInt32()
-        return try readCompatibleTypeInfo(afterMarker: indexMarker)
+        return try readDynamicCompatibleTypeInfo(afterMarker: indexMarker)
     }
 
-    private func readCompatibleTypeInfo(afterMarker indexMarker: UInt32) throws -> TypeInfo {
+    private func readDynamicCompatibleTypeInfo(afterMarker indexMarker: UInt32) throws -> TypeInfo {
         let buffer = self.buffer
-        let compatibleTypeDefTypeInfos = self.compatibleTypeDefTypeInfos
+        let compatibleTypeDefEntries = self.compatibleTypeDefEntries
         let isRef = (indexMarker & 1) == 1
         let index = Int(indexMarker >> 1)
         if isRef {
-            guard let typeInfo = compatibleTypeDefTypeInfos.get(index) else {
+            guard let entry = compatibleTypeDefEntries.get(index) else {
                 throw ForyError.invalidData("unknown compatible type definition ref index \(index)")
             }
-            return typeInfo
+            return try resolveDynamicOwner(for: entry)
         }
 
         let typeMetaStart = buffer.getCursor()
@@ -398,21 +504,122 @@ public final class ReadContext {
         if bodySize == typeMetaSizeMask {
             bodySize += Int(try buffer.readVarUInt32())
         }
-        if let cached = typeResolver.getTypeInfo(forHeaderHash: headerHash) {
-            // Header-cache hits intentionally skip without rehashing. Entries reach this cache only
-            // after a successful TypeDef parse and 52-bit metadata-hash validation. Do not add
-            // body, hash, schema-limit, or local-identity checks here; the miss path owns them.
+        if let cached = typeResolver.getCheckedTypeMeta(forHeaderHash: headerHash) {
             try buffer.skip(bodySize)
-            compatibleTypeDefTypeInfos.push(cached)
-            return cached
+            compatibleTypeDefEntries.push(cached)
+            return try resolveDynamicOwner(for: cached)
         }
 
-        let cachedTypeInfo = try readTypeInfoBody(
+        let (entry, adapted) = try readDynamicTypeInfoBody(
             start: typeMetaStart,
             headerHash: headerHash
         )
-        compatibleTypeDefTypeInfos.push(cachedTypeInfo)
-        return cachedTypeInfo
+        compatibleTypeDefEntries.push(entry)
+        return adapted
+    }
+
+    private func readSkipCompatibleTypeInfo(wireTypeID: TypeId) throws -> TypeInfo {
+        let buffer = self.buffer
+        let compatibleTypeDefEntries = self.compatibleTypeDefEntries
+        let indexMarker = try buffer.readVarUInt32()
+        let isRef = (indexMarker & 1) == 1
+        let index = Int(indexMarker >> 1)
+        if isRef {
+            guard let entry = compatibleTypeDefEntries.get(index) else {
+                throw ForyError.invalidData("unknown compatible type definition ref index \(index)")
+            }
+            return try resolveSkippedTypeInfo(for: entry, wireTypeID: wireTypeID)
+        }
+
+        let typeMetaStart = buffer.getCursor()
+        let header = try buffer.readUInt64()
+        let headerHash = typeMetaHashFromHeader(header)
+        var bodySize = Int(header & UInt64(typeMetaSizeMask))
+        if bodySize == typeMetaSizeMask {
+            bodySize += Int(try buffer.readVarUInt32())
+        }
+        if let cached = typeResolver.getCheckedTypeMeta(forHeaderHash: headerHash) {
+            try buffer.skip(bodySize)
+            compatibleTypeDefEntries.push(cached)
+            return try resolveSkippedTypeInfo(for: cached, wireTypeID: wireTypeID)
+        }
+
+        let (entry, resolved) = try readSkipTypeInfoBody(
+            start: typeMetaStart,
+            headerHash: headerHash,
+            wireTypeID: wireTypeID
+        )
+        compatibleTypeDefEntries.push(entry)
+        return resolved
+    }
+
+    @inline(__always)
+    private func resolveDynamicOwner(for entry: CheckedTypeMeta) throws -> TypeInfo {
+        guard let owner = entry.owner else {
+            throw missingDynamicCompatibleOwner(entry.wireTypeMeta)
+        }
+        if let adapted = entry.adaptedTypeInfo(for: owner.serializerTypeID) {
+            return adapted
+        }
+        return try resolveDynamicOwnerSlow(entry, owner: owner)
+    }
+
+    @inline(never)
+    private func resolveDynamicOwnerSlow(
+        _ entry: CheckedTypeMeta,
+        owner: TypeInfo
+    ) throws -> TypeInfo {
+        let adapted = try typeResolver.adaptWireTypeMeta(entry.wireTypeMeta, for: owner)
+        typeResolver.tryCacheTargetAdaptation(
+            entry,
+            targetTypeInfo: owner,
+            adaptedTypeInfo: adapted,
+            config: config
+        )
+        return adapted
+    }
+
+    @inline(never)
+    private func missingDynamicCompatibleOwner(_ wireTypeMeta: TypeMeta) -> ForyError {
+        switch wireTypeMeta.identityKind {
+        case .unbound:
+            return ForyError.typeNotRegistered(
+                "cannot dynamically deserialize UNBOUND type without a declared target type")
+        case .byName:
+            return ForyError.typeNotRegistered(
+                "namespace=\(wireTypeMeta.namespace.value), type=\(wireTypeMeta.typeName.value)")
+        case .byID:
+            return ForyError.typeNotRegistered("user_type_id=\(wireTypeMeta.userTypeID ?? 0)")
+        }
+    }
+
+    @inline(never)
+    private func resolveSkippedTypeInfo(
+        for entry: CheckedTypeMeta,
+        wireTypeID: TypeId
+    ) throws -> TypeInfo {
+        if let owner = entry.owner {
+            if let adapted = entry.adaptedTypeInfo(for: owner.serializerTypeID) {
+                return adapted
+            }
+            return try resolveDynamicOwnerSlow(entry, owner: owner)
+        }
+        if wireTypeID == .compatibleStruct {
+            let skipKey = ObjectIdentifier(SkippedUnknownStruct.self)
+            if let cachedSkip = entry.adaptedTypeInfo(for: skipKey) {
+                return cachedSkip
+            }
+            let skipped = TypeInfo.skippedStruct(wireTypeMeta: entry.wireTypeMeta)
+            entry.storeAdapted(skipped, for: skipKey)
+            return skipped
+        }
+        if wireTypeID == .namedEnum {
+            return TypeInfo.skippedEnum()
+        }
+        if wireTypeID == .namedUnion {
+            return TypeInfo.skippedUnion()
+        }
+        throw missingDynamicCompatibleOwner(entry.wireTypeMeta)
     }
 
     @inline(never)
@@ -422,14 +629,21 @@ public final class ReadContext {
         wireTypeID: TypeId
     ) throws -> TypeInfo {
         let buffer = self.buffer
-        let compatibleTypeDefTypeInfos = self.compatibleTypeDefTypeInfos
+        let compatibleTypeDefEntries = self.compatibleTypeDefEntries
         let isRef = (indexMarker & 1) == 1
         let index = Int(indexMarker >> 1)
         if isRef {
-            guard let typeInfo = compatibleTypeDefTypeInfos.get(index) else {
+            guard let entry = compatibleTypeDefEntries.get(index) else {
                 throw ForyError.invalidData("unknown compatible type definition ref index \(index)")
             }
-            return try requireCompatibleOwner(typeInfo, for: localTypeInfo)
+            if let adapted = entry.adaptedTypeInfo(for: localTypeInfo.serializerTypeID) {
+                return adapted
+            }
+            return try resolveCheckedTypeMeta(
+                entry,
+                for: localTypeInfo,
+                wireTypeID: wireTypeID
+            )
         }
 
         let typeMetaStart = buffer.getCursor()
@@ -439,29 +653,48 @@ public final class ReadContext {
         if bodySize == typeMetaSizeMask {
             bodySize += Int(try buffer.readVarUInt32())
         }
-        if headerHash == localTypeInfo.typeDefHeaderHash {
+        if headerHash == localTypeInfo.typeDefHeaderHashRaw,
+            let localChecked = localTypeInfo.checkedTypeMeta
+        {
             // A nonempty per-root TypeDef table still uses the expected local 52-bit identity.
             // The current frame's low bits own only its body length and bounded skip.
             try buffer.skip(bodySize)
-            compatibleTypeDefTypeInfos.push(localTypeInfo)
+            compatibleTypeDefEntries.pushIfDifferent(localChecked)
             return localTypeInfo
         }
-        if let cached = typeResolver.getTypeInfo(forHeaderHash: headerHash) {
-            // Header-cache hits intentionally skip without rehashing. Entries reach this cache only
-            // after a successful TypeDef parse and 52-bit metadata-hash validation. Do not add
-            // body, hash, schema-limit, or local-identity checks here; the miss path owns them.
+        if headerHash == localTypeInfo.lastRemoteHeaderHash,
+            let lastChecked = localTypeInfo.lastRemoteChecked,
+            let lastAdapted = localTypeInfo.lastRemoteAdapted
+        {
             try buffer.skip(bodySize)
-            compatibleTypeDefTypeInfos.push(cached)
-            return try requireCompatibleOwner(cached, for: localTypeInfo)
+            compatibleTypeDefEntries.pushIfDifferent(lastChecked)
+            return lastAdapted
+        }
+        if let cached = typeResolver.getCheckedTypeMeta(forHeaderHash: headerHash) {
+            try buffer.skip(bodySize)
+            compatibleTypeDefEntries.pushIfDifferent(cached)
+            if let adapted = cached.adaptedTypeInfo(for: localTypeInfo.serializerTypeID) {
+                localTypeInfo.recordLastRemoteAdaptation(
+                    headerHash: headerHash,
+                    checked: cached,
+                    adapted: adapted
+                )
+                return adapted
+            }
+            return try resolveCheckedTypeMeta(
+                cached,
+                for: localTypeInfo,
+                wireTypeID: wireTypeID
+            )
         }
 
-        let cachedTypeInfo = try readTypeInfoBody(
+        let (entry, adapted) = try readTypeInfoBody(
             start: typeMetaStart,
             headerHash: headerHash,
             for: localTypeInfo,
             wireTypeID: wireTypeID)
-        compatibleTypeDefTypeInfos.push(cachedTypeInfo)
-        return cachedTypeInfo
+        compatibleTypeDefEntries.pushIfDifferent(entry)
+        return adapted
     }
 
     @inline(__always)
@@ -470,10 +703,8 @@ public final class ReadContext {
         wireTypeID: TypeId
     ) throws -> TypeInfo {
         let buffer = self.buffer
-        let compatibleTypeDefTypeInfos = self.compatibleTypeDefTypeInfos
-        if compatibleTypeDefTypeInfos.isEmpty,
-            let localTypeDefHeaderHash = localTypeInfo.typeDefHeaderHash
-        {
+        let compatibleTypeDefEntries = self.compatibleTypeDefEntries
+        if compatibleTypeDefEntries.isEmpty {
             let indexMarker = try buffer.readVarUInt32()
             if indexMarker != 0 {
                 return try readCompatibleTypeInfo(
@@ -489,31 +720,30 @@ public final class ReadContext {
                     bodySize += Int(try buffer.readVarUInt32())
                 }
 
-                if headerHash == localTypeDefHeaderHash {
-                    // The declared local type owns this protocol-defined 52-bit hash, so this is a
-                    // local-schema hit rather than a remote cache publish. Keep it allocation-free:
-                    // skip the body, add the local type to the per-read table, and do not parse/hash.
+                if headerHash == localTypeInfo.typeDefHeaderHashRaw,
+                    let localChecked = localTypeInfo.checkedTypeMeta
+                {
                     try buffer.skip(bodySize)
-                    compatibleTypeDefTypeInfos.push(localTypeInfo)
+                    compatibleTypeDefEntries.pushIfDifferent(localChecked)
                     return localTypeInfo
                 }
 
-                if let cached = typeResolver.getTypeInfo(forHeaderHash: headerHash) {
-                    // Header-cache hits intentionally skip without rehashing. Entries reach this cache only
-                    // after a successful TypeDef parse and 52-bit metadata-hash validation. Do not add
-                    // body, hash, schema-limit, or local-identity checks here; the miss path owns them.
+                if headerHash == localTypeInfo.lastRemoteHeaderHash,
+                    let lastChecked = localTypeInfo.lastRemoteChecked,
+                    let lastAdapted = localTypeInfo.lastRemoteAdapted
+                {
                     try buffer.skip(bodySize)
-                    compatibleTypeDefTypeInfos.push(cached)
-                    return try requireCompatibleOwner(cached, for: localTypeInfo)
-                } else {
-                    let remoteTypeInfo = try readTypeInfoBody(
-                        start: headerStart,
-                        headerHash: headerHash,
-                        for: localTypeInfo,
-                        wireTypeID: wireTypeID)
-                    compatibleTypeDefTypeInfos.push(remoteTypeInfo)
-                    return remoteTypeInfo
+                    compatibleTypeDefEntries.pushIfDifferent(lastChecked)
+                    return lastAdapted
                 }
+
+                return try readCompatibleTypeInfoMiss(
+                    headerStart: headerStart,
+                    headerHash: headerHash,
+                    bodySize: bodySize,
+                    for: localTypeInfo,
+                    wireTypeID: wireTypeID
+                )
             }
         }
         let indexMarker = try buffer.readVarUInt32()
@@ -524,19 +754,127 @@ public final class ReadContext {
     }
 
     @inline(never)
-    private func readTypeInfoBody(start: Int, headerHash: UInt64) throws -> TypeInfo {
+    private func readCompatibleTypeInfoMiss(
+        headerStart: Int,
+        headerHash: UInt64,
+        bodySize: Int,
+        for localTypeInfo: TypeInfo,
+        wireTypeID: TypeId
+    ) throws -> TypeInfo {
+        if let cached = typeResolver.getCheckedTypeMeta(forHeaderHash: headerHash) {
+            try buffer.skip(bodySize)
+            compatibleTypeDefEntries.pushIfDifferent(cached)
+            if let adapted = cached.adaptedTypeInfo(for: localTypeInfo.serializerTypeID) {
+                localTypeInfo.recordLastRemoteAdaptation(
+                    headerHash: headerHash,
+                    checked: cached,
+                    adapted: adapted
+                )
+                return adapted
+            }
+            return try resolveCheckedTypeMeta(
+                cached,
+                for: localTypeInfo,
+                wireTypeID: wireTypeID
+            )
+        }
+        let (entry, adapted) = try readTypeInfoBody(
+            start: headerStart,
+            headerHash: headerHash,
+            for: localTypeInfo,
+            wireTypeID: wireTypeID)
+        compatibleTypeDefEntries.pushIfDifferent(entry)
+        return adapted
+    }
+
+    @inline(never)
+    private func resolveCheckedTypeMeta(
+        _ entry: CheckedTypeMeta,
+        for localTypeInfo: TypeInfo,
+        wireTypeID: TypeId
+    ) throws -> TypeInfo {
+        try validateCompatibleTypeMeta(
+            entry.wireTypeMeta,
+            for: localTypeInfo,
+            wireTypeID: wireTypeID
+        )
+        let adapted = try typeResolver.adaptWireTypeMeta(entry.wireTypeMeta, for: localTypeInfo)
+        typeResolver.tryCacheTargetAdaptation(
+            entry,
+            targetTypeInfo: localTypeInfo,
+            adaptedTypeInfo: adapted,
+            config: config
+        )
+        return adapted
+    }
+
+    @inline(never)
+    private func readDynamicTypeInfoBody(
+        start: Int,
+        headerHash: UInt64
+    ) throws -> (CheckedTypeMeta, TypeInfo) {
         buffer.setCursor(start)
         let decoded = try TypeMeta.decode(
             buffer,
             maxTypeFields: config.maxTypeFields,
             maxTypeMetaBytes: config.maxTypeMetaBytes)
-        let localTypeInfo = try typeResolver.requireTypeInfo(for: decoded)
-        return try typeResolver.cacheTypeInfo(
+        let owner = try typeResolver.requireTypeInfo(for: decoded)
+        if let localHeaderHash = owner.typeDefHeaderHash,
+            localHeaderHash == headerHash,
+            let localChecked = owner.checkedTypeMeta
+        {
+            typeResolver.storeLocalCheckedTypeMeta(localChecked, forHeaderHash: headerHash)
+            return (localChecked, owner)
+        }
+        let adapted = try typeResolver.adaptWireTypeMeta(decoded, for: owner)
+        let entry = typeResolver.storeRemoteCheckedTypeMeta(
             decoded,
-            forHeaderHash: headerHash,
-            localTypeInfo: localTypeInfo,
+            owner: owner,
+            targetTypeInfo: owner,
+            adaptedTypeInfo: adapted,
             config: config
         )
+        return (entry, adapted)
+    }
+
+    @inline(never)
+    private func readSkipTypeInfoBody(
+        start: Int,
+        headerHash: UInt64,
+        wireTypeID: TypeId
+    ) throws -> (CheckedTypeMeta, TypeInfo) {
+        buffer.setCursor(start)
+        let decoded = try TypeMeta.decode(
+            buffer,
+            maxTypeFields: config.maxTypeFields,
+            maxTypeMetaBytes: config.maxTypeMetaBytes)
+        if let owner = typeResolver.tryLookupRegisteredTypeInfo(for: decoded) {
+            if let localHeaderHash = owner.typeDefHeaderHash,
+                localHeaderHash == headerHash,
+                let localChecked = owner.checkedTypeMeta
+            {
+                typeResolver.storeLocalCheckedTypeMeta(localChecked, forHeaderHash: headerHash)
+                return (localChecked, owner)
+            }
+            let adapted = try typeResolver.adaptWireTypeMeta(decoded, for: owner)
+            let entry = typeResolver.storeRemoteCheckedTypeMeta(
+                decoded,
+                owner: owner,
+                targetTypeInfo: owner,
+                adaptedTypeInfo: adapted,
+                config: config
+            )
+            return (entry, adapted)
+        }
+        let entry = typeResolver.storeRemoteCheckedTypeMeta(
+            decoded,
+            owner: nil,
+            targetTypeInfo: nil,
+            adaptedTypeInfo: nil,
+            config: config
+        )
+        let skipped = try resolveSkippedTypeInfo(for: entry, wireTypeID: wireTypeID)
+        return (entry, skipped)
     }
 
     @inline(never)
@@ -545,41 +883,29 @@ public final class ReadContext {
         headerHash: UInt64,
         for localTypeInfo: TypeInfo,
         wireTypeID: TypeId
-    ) throws -> TypeInfo {
+    ) throws -> (CheckedTypeMeta, TypeInfo) {
         buffer.setCursor(start)
         let decoded = try TypeMeta.decode(
             buffer,
             maxTypeFields: config.maxTypeFields,
             maxTypeMetaBytes: config.maxTypeMetaBytes)
         try validateCompatibleTypeMeta(decoded, for: localTypeInfo, wireTypeID: wireTypeID)
-        // The typed path is owned by the declared local type. After identity validation, the
-        // decoded metadata must describe this same TypeInfo; do not resolve another owner here.
-        return try typeResolver.cacheTypeInfo(
+        if let localHeaderHash = localTypeInfo.typeDefHeaderHash,
+            localHeaderHash == headerHash,
+            let localChecked = localTypeInfo.checkedTypeMeta
+        {
+            return (localChecked, localTypeInfo)
+        }
+        let owner = typeResolver.tryLookupRegisteredTypeInfo(for: decoded)
+        let adapted = try typeResolver.adaptWireTypeMeta(decoded, for: localTypeInfo)
+        let entry = typeResolver.storeRemoteCheckedTypeMeta(
             decoded,
-            forHeaderHash: headerHash,
-            localTypeInfo: localTypeInfo,
+            owner: owner,
+            targetTypeInfo: localTypeInfo,
+            adaptedTypeInfo: adapted,
             config: config
         )
-    }
-
-    @inline(__always)
-    private func requireCompatibleOwner(
-        _ remoteTypeInfo: TypeInfo,
-        for localTypeInfo: TypeInfo
-    ) throws -> TypeInfo {
-        // This routes an already checked cache/ref owner; it must never reopen or inspect metadata.
-        // Miss publication permanently binds the concrete target and serializer identities.
-        if remoteTypeInfo.targetTypeID != localTypeInfo.targetTypeID
-            || remoteTypeInfo.serializerTypeID != localTypeInfo.serializerTypeID
-        {
-            throw incompatibleTypeInfoOwner()
-        }
-        return remoteTypeInfo
-    }
-
-    @inline(never)
-    private func incompatibleTypeInfoOwner() -> ForyError {
-        ForyError.invalidData("compatible metadata belongs to a different registered type")
+        return (entry, adapted)
     }
 
     @inline(never)
@@ -593,43 +919,48 @@ public final class ReadContext {
         {
             return
         }
-        if remoteTypeMeta.registerByName {
-            guard localTypeInfo.registerByName else {
-                throw ForyError.invalidData(
-                    "received name-registered compatible metadata for id-registered local type")
-            }
-            if remoteTypeMeta.namespace.value != localTypeInfo.namespace.value {
-                throw ForyError.invalidData(
-                    "namespace mismatch: expected \(localTypeInfo.namespace.value), got \(remoteTypeMeta.namespace.value)"
-                )
-            }
-            if remoteTypeMeta.typeName.value != localTypeInfo.typeName.value {
-                throw ForyError.invalidData(
-                    "type name mismatch: expected \(localTypeInfo.typeName.value), got \(remoteTypeMeta.typeName.value)"
-                )
-            }
-        } else {
-            guard !localTypeInfo.registerByName else {
-                throw ForyError.invalidData(
-                    "received id-registered compatible metadata for name-registered local type")
-            }
-            guard let remoteUserTypeID = remoteTypeMeta.userTypeID else {
-                throw ForyError.invalidData("missing user type id in compatible type metadata")
-            }
-            guard let localUserTypeID = localTypeInfo.userTypeID else {
-                throw ForyError.invalidData("missing local user type id metadata for id-registered type")
-            }
-            if remoteUserTypeID != localUserTypeID {
-                throw ForyError.typeMismatch(expected: localUserTypeID, actual: remoteUserTypeID)
+        if localTypeInfo.isRegistered {
+            switch remoteTypeMeta.identityKind {
+            case .unbound:
+                // Asymmetric Registered reader <- Unregistered writer is allowed.
+                break
+            case .byName:
+                guard localTypeInfo.identityKind == .byName else {
+                    throw ForyError.invalidData(
+                        "received name-registered compatible metadata for id-registered local type")
+                }
+                if remoteTypeMeta.namespace.value != localTypeInfo.namespace.value {
+                    throw ForyError.invalidData(
+                        "namespace mismatch: expected \(localTypeInfo.namespace.value), got \(remoteTypeMeta.namespace.value)"
+                    )
+                }
+                if remoteTypeMeta.typeName.value != localTypeInfo.typeName.value {
+                    throw ForyError.invalidData(
+                        "type name mismatch: expected \(localTypeInfo.typeName.value), got \(remoteTypeMeta.typeName.value)"
+                    )
+                }
+            case .byID:
+                guard localTypeInfo.identityKind == .byID else {
+                    throw ForyError.invalidData(
+                        "received id-registered compatible metadata for name-registered local type")
+                }
+                guard let remoteUserTypeID = remoteTypeMeta.userTypeID else {
+                    throw ForyError.invalidData("missing user type id in compatible type metadata")
+                }
+                guard let localUserTypeID = localTypeInfo.userTypeID else {
+                    throw ForyError.invalidData("missing local user type id metadata for id-registered type")
+                }
+                if remoteUserTypeID != localUserTypeID {
+                    throw ForyError.typeMismatch(expected: localUserTypeID, actual: remoteUserTypeID)
+                }
             }
         }
 
         if let remoteTypeID = remoteTypeMeta.typeID,
             let remoteWireTypeID = TypeId(rawValue: remoteTypeID),
-            !isAllowedRegisteredWireTypeID(
+            !isAllowedWireTypeID(
                 remoteWireTypeID,
                 declaredTypeID: localTypeInfo.typeID,
-                registerByName: localTypeInfo.registerByName,
                 compatible: compatible,
                 evolving: localTypeInfo.evolving
             )
@@ -712,7 +1043,7 @@ public final class ReadContext {
             typeInfoScopeStack.removeAll(keepingCapacity: true)
         }
         // Logical reset prevents stale lookup and reuses slots up to the largest root table.
-        compatibleTypeDefTypeInfos.reset()
+        compatibleTypeDefEntries.reset()
         metaStrings.resetReleasingUsedElements()
         remainingUnbackedContainerItems = 0
     }

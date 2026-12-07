@@ -61,11 +61,7 @@ class Account {
 
 void main() {
   final fory = Fory();
-  AccountForyModule.register(
-    fory,
-    Account,
-    name: 'example.Account',
-  );
+  AccountForyModule.register(fory, Account);
 
   final bytes = fory.serialize(Account()..name = 'web');
   final account = fory.deserialize<Account>(bytes);

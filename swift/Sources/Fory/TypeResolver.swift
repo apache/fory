@@ -20,13 +20,13 @@ import Foundation
 @inline(__always)
 func normalizeRegisteredTypeID(_ typeID: TypeId) -> TypeId {
     switch typeID {
-    case .namedEnum:
+    case .enumType, .typedEnum, .namedEnum:
         return .enumType
-    case .compatibleStruct, .namedCompatibleStruct, .namedStruct:
+    case .structType, .typedStruct, .namedStruct, .compatibleStruct:
         return .structType
-    case .namedExt:
+    case .ext, .typedExt, .namedExt:
         return .ext
-    case .namedUnion, .union:
+    case .union, .typedUnion, .namedUnion:
         return .typedUnion
     default:
         return typeID
@@ -34,77 +34,88 @@ func normalizeRegisteredTypeID(_ typeID: TypeId) -> TypeId {
 }
 
 @inline(__always)
-func namedRegisteredTypeID(for baseTypeID: TypeId, compatible: Bool, evolving: Bool) -> TypeId {
-    switch baseTypeID {
-    case .structType:
-        return compatible && evolving ? .namedCompatibleStruct : .namedStruct
-    case .enumType:
-        return .namedEnum
-    case .ext:
-        return .namedExt
-    case .typedUnion:
-        return .namedUnion
-    default:
-        return baseTypeID
-    }
-}
-
-@inline(__always)
-func idRegisteredTypeID(for baseTypeID: TypeId, compatible: Bool, evolving: Bool) -> TypeId {
-    switch baseTypeID {
-    case .structType:
-        return compatible && evolving ? .compatibleStruct : .structType
-    default:
-        return baseTypeID
-    }
-}
-
-@inline(__always)
-func resolveRegisteredWireTypeID(
+func resolveWireTypeID(
     declaredTypeID: TypeId,
-    registerByName: Bool,
+    identityKind: TypeMeta.IdentityKind,
     compatible: Bool,
     evolving: Bool = true
 ) -> TypeId {
     let baseTypeID = normalizeRegisteredTypeID(declaredTypeID)
-    if registerByName {
-        return namedRegisteredTypeID(for: baseTypeID, compatible: compatible, evolving: evolving)
+    switch baseTypeID {
+    case .structType:
+        if compatible && evolving {
+            return .compatibleStruct
+        }
+        switch identityKind {
+        case .unbound:
+            return .structType
+        case .byID:
+            return .typedStruct
+        case .byName:
+            return .namedStruct
+        }
+    case .enumType:
+        switch identityKind {
+        case .unbound:
+            return .enumType
+        case .byID:
+            return .typedEnum
+        case .byName:
+            return .namedEnum
+        }
+    case .ext:
+        switch identityKind {
+        case .unbound:
+            return .ext
+        case .byID:
+            return .typedExt
+        case .byName:
+            return .namedExt
+        }
+    case .typedUnion:
+        switch identityKind {
+        case .unbound:
+            return .union
+        case .byID:
+            return .typedUnion
+        case .byName:
+            return .namedUnion
+        }
+    default:
+        return baseTypeID
     }
-    return idRegisteredTypeID(for: baseTypeID, compatible: compatible, evolving: evolving)
 }
 
 @inline(__always)
-func isAllowedRegisteredWireTypeID(
+func isAllowedWireTypeID(
     _ wireTypeID: TypeId,
     declaredTypeID: TypeId,
-    registerByName: Bool,
     compatible: Bool,
     evolving: Bool = true
 ) -> Bool {
     let baseTypeID = normalizeRegisteredTypeID(declaredTypeID)
-    let expected = resolveRegisteredWireTypeID(
-        declaredTypeID: declaredTypeID,
-        registerByName: registerByName,
-        compatible: compatible,
-        evolving: evolving
-    )
-    if wireTypeID == expected {
-        return true
+    switch baseTypeID {
+    case .structType:
+        if compatible && evolving {
+            return wireTypeID == .compatibleStruct || wireTypeID == .structType
+                || wireTypeID == .typedStruct || wireTypeID == .namedStruct
+        }
+        return wireTypeID == .structType || wireTypeID == .typedStruct || wireTypeID == .namedStruct
+    case .enumType:
+        return wireTypeID == .enumType || wireTypeID == .typedEnum || wireTypeID == .namedEnum
+    case .ext:
+        return wireTypeID == .ext || wireTypeID == .typedExt || wireTypeID == .namedExt
+    case .typedUnion:
+        return wireTypeID == .union || wireTypeID == .typedUnion || wireTypeID == .namedUnion
+    default:
+        return wireTypeID == baseTypeID
     }
-    if baseTypeID == .structType, compatible {
-        return wireTypeID == .compatibleStruct || wireTypeID == .namedCompatibleStruct
-            || wireTypeID == .structType || wireTypeID == .namedStruct
-    }
-    if baseTypeID == .typedUnion {
-        return wireTypeID == .union || (registerByName && wireTypeID == .namedUnion)
-    }
-    return false
 }
 
 @inline(__always)
-func registeredWireTypeNeedsUserTypeID(_ wireTypeID: TypeId) -> Bool {
+func wireTypeNeedsUserTypeID(_ wireTypeID: TypeId) -> Bool {
     switch wireTypeID {
-    case .enumType, .structType, .ext, .typedUnion, .union:
+    case .typedEnum, .typedStruct, .typedExt, .typedUnion:
         return true
     default:
         return false
@@ -260,6 +271,79 @@ private func registeredDynamicBoxBytes<S: Serializer>(for _: S.Type) -> Int {
     return MemoryLayout<S.Target>.stride
 }
 
+final class CheckedTypeMeta: @unchecked Sendable {
+    let wireTypeMeta: TypeMeta
+    let owner: TypeInfo?
+    private var lastTargetSerializerID: ObjectIdentifier?
+    private var lastAdaptedTypeInfo: TypeInfo?
+    private var adaptedEntries: [(ObjectIdentifier, TypeInfo)] = []
+
+    init(
+        wireTypeMeta: TypeMeta,
+        owner: TypeInfo?,
+        initialTargetTypeInfo: TypeInfo? = nil,
+        initialAdaptedTypeInfo: TypeInfo? = nil
+    ) {
+        self.wireTypeMeta = wireTypeMeta
+        self.owner = owner
+        if let initialTargetTypeInfo, let initialAdaptedTypeInfo {
+            self.lastTargetSerializerID = initialTargetTypeInfo.serializerTypeID
+            self.lastAdaptedTypeInfo = initialAdaptedTypeInfo
+        }
+    }
+
+    @inline(__always)
+    func adaptedTypeInfo(for serializerTypeID: ObjectIdentifier) -> TypeInfo? {
+        if lastTargetSerializerID == serializerTypeID {
+            return lastAdaptedTypeInfo
+        }
+        if adaptedEntries.isEmpty {
+            return nil
+        }
+        return adaptedTypeInfoSlow(for: serializerTypeID)
+    }
+
+    @inline(never)
+    private func adaptedTypeInfoSlow(for serializerTypeID: ObjectIdentifier) -> TypeInfo? {
+        for (id, info) in adaptedEntries where id == serializerTypeID {
+            lastTargetSerializerID = serializerTypeID
+            lastAdaptedTypeInfo = info
+            return info
+        }
+        return nil
+    }
+
+    func storeAdapted(_ adapted: TypeInfo, for serializerTypeID: ObjectIdentifier) {
+        if lastTargetSerializerID == nil {
+            lastTargetSerializerID = serializerTypeID
+            lastAdaptedTypeInfo = adapted
+            return
+        }
+        if lastTargetSerializerID == serializerTypeID {
+            lastAdaptedTypeInfo = adapted
+            return
+        }
+        if adaptedEntries.isEmpty {
+            adaptedEntries.append((lastTargetSerializerID!, lastAdaptedTypeInfo!))
+            adaptedEntries.append((serializerTypeID, adapted))
+            lastTargetSerializerID = serializerTypeID
+            lastAdaptedTypeInfo = adapted
+            return
+        }
+        for index in adaptedEntries.indices where adaptedEntries[index].0 == serializerTypeID {
+            adaptedEntries[index].1 = adapted
+            lastTargetSerializerID = serializerTypeID
+            lastAdaptedTypeInfo = adapted
+            return
+        }
+        adaptedEntries.append((serializerTypeID, adapted))
+        lastTargetSerializerID = serializerTypeID
+        lastAdaptedTypeInfo = adapted
+    }
+}
+
+final class SkippedUnknownStruct: @unchecked Sendable {}
+
 public final class TypeInfo: @unchecked Sendable {
     static let uncached = TypeInfo(typeID: .unknown)
 
@@ -267,7 +351,9 @@ public final class TypeInfo: @unchecked Sendable {
     let targetTypeID: ObjectIdentifier
     let typeID: TypeId
     let userTypeID: UInt32?
-    let registerByName: Bool
+    let identityKind: TypeMeta.IdentityKind
+    var isRegistered: Bool { identityKind != .unbound }
+    var registerByName: Bool { identityKind == .byName }
     let evolving: Bool
     let namespace: MetaString
     let typeName: MetaString
@@ -277,6 +363,13 @@ public final class TypeInfo: @unchecked Sendable {
     public var compatibleTypeMeta: TypeMeta? { remoteCompatibleTypeMeta ?? typeMeta }
     private(set) var typeDefBytes: [UInt8]?
     public private(set) var typeDefHeaderHash: UInt64?
+    private(set) var typeDefHeaderHashRaw: UInt64
+    private(set) var checkedTypeMeta: CheckedTypeMeta?
+    // Target-owned 1-slot L2 cache for the most recent cached remote schema adaptation.
+    // Valid 52-bit header hashes are always < (1 << 52), so UInt64.max is an empty sentinel.
+    private(set) var lastRemoteHeaderHash: UInt64 = UInt64.max
+    private(set) var lastRemoteChecked: CheckedTypeMeta?
+    private(set) var lastRemoteAdapted: TypeInfo?
     public private(set) var typeDefHasUserTypeFields: Bool
     let isRefType: Bool
     let readDataAlwaysAdvances: Bool
@@ -285,18 +378,27 @@ public final class TypeInfo: @unchecked Sendable {
     private let reader: (ReadContext) throws -> Any
     private let compatibleReader: (ReadContext, TypeInfo) throws -> Any
     private let nativeWireTypeID: TypeId
-    private let compatibleWireTypeID: TypeId
+    let compatibleWireTypeID: TypeId
     private var typeMetaFieldsBuilder: ((TypeResolver) throws -> [TypeMeta.FieldInfo])?
     private let remoteCompatibleTypeMeta: TypeMeta?
     private let bodyReader: ((ReadContext, TypeInfo?) throws -> Any)?
     let dynamicBoxBytes: Int
+
+    var hasWireTypeMeta: Bool {
+        switch compatibleWireTypeID {
+        case .compatibleStruct, .namedEnum, .namedStruct, .namedExt, .namedUnion:
+            return true
+        default:
+            return false
+        }
+    }
 
     init(
         serializerTypeID: ObjectIdentifier,
         targetTypeID: ObjectIdentifier,
         typeID: TypeId,
         userTypeID: UInt32?,
-        registerByName: Bool,
+        identityKind: TypeMeta.IdentityKind,
         evolving: Bool,
         namespace: MetaString,
         typeName: MetaString,
@@ -305,6 +407,7 @@ public final class TypeInfo: @unchecked Sendable {
         compatibleTypeMeta: TypeMeta? = nil,
         typeDefBytes: [UInt8]? = nil,
         typeDefHeaderHash: UInt64? = nil,
+        checkedTypeMeta: CheckedTypeMeta? = nil,
         typeDefHasUserTypeFields: Bool = true,
         isRefType: Bool,
         readDataAlwaysAdvances: Bool = false,
@@ -318,7 +421,7 @@ public final class TypeInfo: @unchecked Sendable {
         self.targetTypeID = targetTypeID
         self.typeID = typeID
         self.userTypeID = userTypeID
-        self.registerByName = registerByName
+        self.identityKind = identityKind
         self.evolving = evolving
         self.namespace = namespace
         self.typeName = typeName
@@ -327,6 +430,8 @@ public final class TypeInfo: @unchecked Sendable {
         self.typeMeta = typeMeta
         self.typeDefBytes = typeDefBytes
         self.typeDefHeaderHash = typeDefHeaderHash
+        self.typeDefHeaderHashRaw = typeDefHeaderHash ?? UInt64.max
+        self.checkedTypeMeta = checkedTypeMeta
         self.typeDefHasUserTypeFields = typeDefHasUserTypeFields
         self.isRefType = isRefType
         self.readDataAlwaysAdvances = readDataAlwaysAdvances
@@ -335,15 +440,15 @@ public final class TypeInfo: @unchecked Sendable {
         self.reader = reader
         self.compatibleReader = compatibleReader
         self.bodyReader = bodyReader
-        nativeWireTypeID = resolveRegisteredWireTypeID(
+        nativeWireTypeID = resolveWireTypeID(
             declaredTypeID: typeID,
-            registerByName: registerByName,
+            identityKind: identityKind,
             compatible: false,
             evolving: evolving
         )
-        compatibleWireTypeID = resolveRegisteredWireTypeID(
+        compatibleWireTypeID = resolveWireTypeID(
             declaredTypeID: typeID,
-            registerByName: registerByName,
+            identityKind: identityKind,
             compatible: true,
             evolving: evolving
         )
@@ -369,7 +474,7 @@ public final class TypeInfo: @unchecked Sendable {
             targetTypeID: targetTypeID,
             typeID: typeID,
             userTypeID: userTypeID,
-            registerByName: registerByName,
+            identityKind: registerByName ? .byName : .byID,
             evolving: evolving,
             namespace: namespace,
             typeName: typeName,
@@ -388,7 +493,7 @@ public final class TypeInfo: @unchecked Sendable {
             targetTypeID: ObjectIdentifier(TypeInfo.self),
             typeID: typeID,
             userTypeID: nil,
-            registerByName: false,
+            identityKind: .unbound,
             evolving: true,
             namespace: MetaString.empty(specialChar1: ".", specialChar2: "_"),
             typeName: MetaString.empty(specialChar1: "$", specialChar2: "_"),
@@ -409,8 +514,8 @@ public final class TypeInfo: @unchecked Sendable {
 
     convenience init(dynamic typeInfo: TypeInfo, compatibleTypeMeta: TypeMeta) {
         let remoteSchemaCanChangeBody: Bool
-        switch typeInfo.typeID {
-        case .structType, .compatibleStruct, .namedStruct, .namedCompatibleStruct:
+        switch normalizeRegisteredTypeID(typeInfo.typeID) {
+        case .structType:
             remoteSchemaCanChangeBody = true
         default:
             remoteSchemaCanChangeBody = false
@@ -420,7 +525,7 @@ public final class TypeInfo: @unchecked Sendable {
             targetTypeID: typeInfo.targetTypeID,
             typeID: typeInfo.typeID,
             userTypeID: typeInfo.userTypeID,
-            registerByName: typeInfo.registerByName,
+            identityKind: typeInfo.identityKind,
             evolving: typeInfo.evolving,
             namespace: typeInfo.namespace,
             typeName: typeInfo.typeName,
@@ -428,6 +533,7 @@ public final class TypeInfo: @unchecked Sendable {
             compatibleTypeMeta: compatibleTypeMeta,
             typeDefBytes: typeInfo.typeDefBytes,
             typeDefHeaderHash: typeInfo.typeDefHeaderHash,
+            checkedTypeMeta: typeInfo.checkedTypeMeta,
             typeDefHasUserTypeFields: typeInfo.typeDefHasUserTypeFields,
             isRefType: typeInfo.isRefType,
             readDataAlwaysAdvances:
@@ -442,15 +548,92 @@ public final class TypeInfo: @unchecked Sendable {
         )
     }
 
+    static func skippedStruct(wireTypeMeta: TypeMeta) -> TypeInfo {
+        let skipBody: (ReadContext) throws -> Any = { context in
+            let placeholder = SkippedUnknownStruct()
+            for field in wireTypeMeta.fields {
+                try context.skipFieldValue(field.fieldType)
+            }
+            return placeholder
+        }
+        return TypeInfo(
+            serializerTypeID: ObjectIdentifier(SkippedUnknownStruct.self),
+            targetTypeID: ObjectIdentifier(SkippedUnknownStruct.self),
+            typeID: .compatibleStruct,
+            userTypeID: wireTypeMeta.userTypeID,
+            identityKind: wireTypeMeta.identityKind,
+            evolving: true,
+            namespace: wireTypeMeta.namespace,
+            typeName: wireTypeMeta.typeName,
+            compatibleTypeMeta: wireTypeMeta,
+            typeDefHasUserTypeFields: true,
+            isRefType: false,
+            readDataAlwaysAdvances: wireTypeMeta.readDataAlwaysAdvances,
+            writer: { _, _ in
+                throw ForyError.invalidData("skipped unknown struct cannot be written")
+            },
+            reader: skipBody,
+            compatibleReader: { context, _ in try skipBody(context) }
+        )
+    }
+
+    static func skippedEnum() -> TypeInfo {
+        let readEnum: (ReadContext) throws -> Any = { context in
+            try context.buffer.readVarUInt32()
+        }
+        return TypeInfo(
+            serializerTypeID: ObjectIdentifier(TypeInfo.self),
+            targetTypeID: ObjectIdentifier(TypeInfo.self),
+            typeID: .enumType,
+            userTypeID: nil,
+            identityKind: .unbound,
+            evolving: false,
+            namespace: MetaString.empty(specialChar1: ".", specialChar2: "_"),
+            typeName: MetaString.empty(specialChar1: "$", specialChar2: "_"),
+            typeDefHasUserTypeFields: false,
+            isRefType: false,
+            readDataAlwaysAdvances: true,
+            writer: { _, _ in
+                throw ForyError.invalidData("skipped unknown enum cannot be written")
+            },
+            reader: readEnum,
+            compatibleReader: { context, _ in try readEnum(context) }
+        )
+    }
+
+    static func skippedUnion() -> TypeInfo {
+        let readUnion: (ReadContext) throws -> Any = { context in
+            try context.readSkippedUnion()
+        }
+        return TypeInfo(
+            serializerTypeID: ObjectIdentifier(TypeInfo.self),
+            targetTypeID: ObjectIdentifier(TypeInfo.self),
+            typeID: .union,
+            userTypeID: nil,
+            identityKind: .unbound,
+            evolving: false,
+            namespace: MetaString.empty(specialChar1: ".", specialChar2: "_"),
+            typeName: MetaString.empty(specialChar1: "$", specialChar2: "_"),
+            typeDefHasUserTypeFields: false,
+            isRefType: false,
+            readDataAlwaysAdvances: true,
+            writer: { _, _ in
+                throw ForyError.invalidData("skipped unknown union cannot be written")
+            },
+            reader: readUnion,
+            compatibleReader: { context, _ in try readUnion(context) }
+        )
+    }
+
     @inline(__always)
     func matches(
         typeID: TypeId,
         userTypeID: UInt32?,
-        registerByName: Bool,
+        identityKind: TypeMeta.IdentityKind,
         evolving: Bool,
         typeName: (namespace: String, name: String)
     ) -> Bool {
-        self.typeID == typeID && self.userTypeID == userTypeID && self.registerByName == registerByName
+        self.typeID == typeID && self.userTypeID == userTypeID && self.identityKind == identityKind
             && self.evolving == evolving && self.namespace.value == typeName.namespace
             && self.typeName.value == typeName.name
     }
@@ -465,7 +648,7 @@ public final class TypeInfo: @unchecked Sendable {
         let wireTypeID = wireTypeID(compatible: context.compatible)
         context.writeStaticTypeInfo(wireTypeID)
         switch wireTypeID {
-        case .compatibleStruct, .namedCompatibleStruct:
+        case .compatibleStruct:
             guard typeDefBytes != nil else {
                 throw ForyError.invalidData("missing compatible type definition for \(typeID)")
             }
@@ -490,45 +673,68 @@ public final class TypeInfo: @unchecked Sendable {
                     encoder: .typeName
                 )
             }
-        default:
-            if !registerByName && registeredWireTypeNeedsUserTypeID(wireTypeID) {
-                guard let userTypeID else {
-                    throw ForyError.invalidData("missing user type id for id-registered type")
-                }
-                context.buffer.writeVarUInt32(userTypeID)
+        case .typedEnum, .typedStruct, .typedExt, .typedUnion:
+            guard let userTypeID else {
+                throw ForyError.invalidData("missing user type id for id-registered type")
             }
+            context.buffer.writeVarUInt32(userTypeID)
+        default:
+            // UNBOUND non-evolving user types (.enumType, .structType, .ext, .union) carry no identity bytes.
+            break
         }
     }
 
     @inline(never)
     func finalizeTypeMeta(resolver: TypeResolver) throws {
-        guard typeDefBytes == nil, let typeMetaFieldsBuilder else {
+        guard typeDefBytes == nil, hasWireTypeMeta, let typeMetaFieldsBuilder else {
             return
         }
-        let fields = try typeMetaFieldsBuilder(resolver)
+        let fields =
+            compatibleWireTypeID == .compatibleStruct
+            ? try typeMetaFieldsBuilder(resolver)
+            : []
         let typeMeta = try TypeMeta(
             typeID: compatibleWireTypeID.rawValue,
-            userTypeID: registerByName ? nil : userTypeID,
+            userTypeID: identityKind == .byID ? userTypeID : nil,
             namespace: namespace,
             typeName: typeName,
-            registerByName: registerByName,
+            identityKind: identityKind,
             fields: fields
         )
         let typeDefBytes = try typeMeta.encode()
         let typeDefHeaderHash = try encodedTypeDefHeaderHash(typeDefBytes)
-        self.typeMeta = try TypeMeta(
+        let finalizedTypeMeta = try TypeMeta(
             typeID: compatibleWireTypeID.rawValue,
-            userTypeID: registerByName ? nil : userTypeID,
+            userTypeID: identityKind == .byID ? userTypeID : nil,
             namespace: namespace,
             typeName: typeName,
-            registerByName: registerByName,
+            identityKind: identityKind,
             fields: fields,
             headerHash: typeDefHeaderHash
         )
+        self.typeMeta = finalizedTypeMeta
         self.typeDefBytes = typeDefBytes
         self.typeDefHeaderHash = typeDefHeaderHash
+        self.typeDefHeaderHashRaw = typeDefHeaderHash
+        self.checkedTypeMeta = CheckedTypeMeta(
+            wireTypeMeta: finalizedTypeMeta,
+            owner: isRegistered ? self : nil,
+            initialTargetTypeInfo: self,
+            initialAdaptedTypeInfo: self
+        )
         self.typeDefHasUserTypeFields = encodedTypeDefHasUserTypeFields(fields)
         self.typeMetaFieldsBuilder = nil
+    }
+
+    @inline(__always)
+    func recordLastRemoteAdaptation(
+        headerHash: UInt64,
+        checked: CheckedTypeMeta,
+        adapted: TypeInfo
+    ) {
+        lastRemoteHeaderHash = headerHash
+        lastRemoteChecked = checked
+        lastRemoteAdapted = adapted
     }
 
     @inline(__always)
@@ -574,10 +780,7 @@ public final class TypeInfo: @unchecked Sendable {
         let value: Any
         if let typeInfo {
             value = try compatibleReader(context, typeInfo)
-        } else if context.compatible
-            && (compatibleWireTypeID == .compatibleStruct
-                || compatibleWireTypeID == .namedCompatibleStruct)
-        {
+        } else if context.compatible && compatibleWireTypeID == .compatibleStruct {
             value = try compatibleReader(context, self)
         } else if remoteCompatibleTypeMeta != nil {
             value = try compatibleReader(context, self)
@@ -597,10 +800,7 @@ public final class TypeInfo: @unchecked Sendable {
             try context.reserveGraphMemory(dynamicBoxBytes)
         }
         let value: Any
-        if context.compatible
-            && (compatibleWireTypeID == .compatibleStruct
-                || compatibleWireTypeID == .namedCompatibleStruct)
-        {
+        if context.compatible && compatibleWireTypeID == .compatibleStruct {
             value = try bodyReader(context, self)
         } else if remoteCompatibleTypeMeta != nil {
             value = try bodyReader(context, self)
@@ -631,9 +831,10 @@ final class TypeResolver {
     private var registeredTypeInfos: [TypeInfo] = []
     private var builtinTypeInfoByID: [TypeInfo?] = []
     // Never key this cache by the complete header: its low 12 framing bits may vary on a hit.
-    private var typeInfoByHeaderHash = UInt64Map<TypeInfo>(initialCapacity: 64)
+    private var checkedTypeMetaByHeaderHash = UInt64Map<CheckedTypeMeta>(initialCapacity: 64)
     private var remoteSchemaVersionsByType: [String: Int] = [:]
     private var totalAcceptedSchemaVersions = 0
+    private var anonymousUnboundSchemaVersions = 0
 
     init(trackRef: Bool = false) {
         self.trackRef = trackRef
@@ -726,7 +927,7 @@ final class TypeResolver {
             targetTypeID: ObjectIdentifier(S.Target.self),
             typeID: S.staticTypeId,
             userTypeID: nil,
-            registerByName: false,
+            identityKind: .unbound,
             evolving: true,
             namespace: MetaString.empty(specialChar1: ".", specialChar2: "_"),
             typeName: MetaString.empty(specialChar1: "$", specialChar2: "_"),
@@ -768,7 +969,7 @@ final class TypeResolver {
             targetTypeID: ObjectIdentifier(TypeInfo.self),
             typeID: typeID,
             userTypeID: nil,
-            registerByName: false,
+            identityKind: .unbound,
             evolving: true,
             namespace: MetaString.empty(specialChar1: ".", specialChar2: "_"),
             typeName: MetaString.empty(specialChar1: "$", specialChar2: "_"),
@@ -794,7 +995,7 @@ final class TypeResolver {
             targetTypeID: ObjectIdentifier(arrayType),
             typeID: typeID,
             userTypeID: nil,
-            registerByName: false,
+            identityKind: .unbound,
             evolving: true,
             namespace: MetaString.empty(specialChar1: ".", specialChar2: "_"),
             typeName: MetaString.empty(specialChar1: "$", specialChar2: "_"),
@@ -841,10 +1042,11 @@ final class TypeResolver {
 
     @inline(never)
     private func finishRegistrationSlow() throws {
+        // Freeze permanently even if finalizing registered metadata fails.
+        registrationFinished = true
         for typeInfo in registeredTypeInfos {
             try typeInfo.finalizeTypeMeta(resolver: self)
         }
-        registrationFinished = true
     }
 
     func register<T: Serializer>(_ type: T.Type, id: UInt32) throws {
@@ -878,7 +1080,7 @@ final class TypeResolver {
             targetTypeID: targetTypeID,
             typeID: T.staticTypeId,
             userTypeID: id,
-            registerByName: false,
+            identityKind: .byID,
             evolving: evolving,
             namespace: MetaString.empty(specialChar1: ".", specialChar2: "_"),
             typeName: MetaString.empty(specialChar1: "$", specialChar2: "_"),
@@ -905,7 +1107,7 @@ final class TypeResolver {
             existing.matches(
                 typeID: T.staticTypeId,
                 userTypeID: id,
-                registerByName: false,
+                identityKind: .byID,
                 evolving: evolving,
                 typeName: (namespace: "", name: "")
             )
@@ -950,7 +1152,7 @@ final class TypeResolver {
             targetTypeID: targetTypeID,
             typeID: T.staticTypeId,
             userTypeID: nil,
-            registerByName: true,
+            identityKind: .byName,
             evolving: evolving,
             namespace: namespaceMeta,
             typeName: typeNameMeta,
@@ -977,7 +1179,7 @@ final class TypeResolver {
             existing.matches(
                 typeID: T.staticTypeId,
                 userTypeID: nil,
-                registerByName: true,
+                identityKind: .byName,
                 evolving: evolving,
                 typeName: (namespace: namespace, name: typeName)
             )
@@ -1003,9 +1205,62 @@ final class TypeResolver {
     }
 
     @inline(__always)
-    func requireTypeInfo<T: Serializer>(for type: T.Type) throws -> TypeInfo {
+    func resolveStaticTypeInfo<T: Serializer>(for type: T.Type) throws -> TypeInfo {
         if let info = bySerializerType.value(
             for: UInt64(UInt(bitPattern: ObjectIdentifier(type))))
+        {
+            return info
+        }
+        return try createUnboundTypeInfo(for: type)
+    }
+
+    @inline(never)
+    private func createUnboundTypeInfo<T: Serializer>(for type: T.Type) throws -> TypeInfo {
+        try validateRegistrationCategory(type)
+        let serializerTypeID = ObjectIdentifier(type)
+        let targetTypeID = ObjectIdentifier(T.Target.self)
+        let evolving = evolving(for: type)
+        let trackRef = self.trackRef
+        let typeInfo = TypeInfo(
+            serializerTypeID: serializerTypeID,
+            targetTypeID: targetTypeID,
+            typeID: T.staticTypeId,
+            userTypeID: nil,
+            identityKind: .unbound,
+            evolving: evolving,
+            namespace: MetaString.empty(specialChar1: ".", specialChar2: "_"),
+            typeName: MetaString.empty(specialChar1: "$", specialChar2: "_"),
+            typeMetaFieldsBuilder: { resolver in
+                try registeredFields(for: T.self, trackRef: trackRef, resolver: resolver)
+            },
+            isRefType: T.isRefType,
+            readDataAlwaysAdvances: T.readDataAlwaysAdvances,
+            dynamicBoxBytes: registeredDynamicBoxBytes(for: T.self),
+            writer: { value, context in
+                try writeRegisteredValue(value, context, as: T.self)
+            },
+            reader: { context in
+                try readRegisteredValue(context, as: T.self)
+            },
+            compatibleReader: { context, remoteTypeInfo in
+                try readCompatibleRegisteredValue(context, as: T.self, remoteTypeInfo: remoteTypeInfo)
+            },
+            bodyReader: registeredBodyReader(for: T.self)
+        )
+        // Store in the static serializer cache only — never publish UNBOUND types
+        // into dynamic target/id/name lookup tables.
+        bySerializerType.set(typeInfo, for: UInt64(UInt(bitPattern: serializerTypeID)))
+        if typeInfo.hasWireTypeMeta {
+            try typeInfo.finalizeTypeMeta(resolver: self)
+        }
+        return typeInfo
+    }
+
+    @inline(__always)
+    func requireTypeInfo<T: Serializer>(for type: T.Type) throws -> TypeInfo {
+        if let info = bySerializerType.value(
+            for: UInt64(UInt(bitPattern: ObjectIdentifier(type)))),
+            info.isRegistered || !info.typeID.isUserTypeKind
         {
             return info
         }
@@ -1023,48 +1278,154 @@ final class TypeResolver {
     }
 
     @inline(__always)
-    func getTypeInfo(forHeaderHash headerHash: UInt64) -> TypeInfo? {
-        typeInfoByHeaderHash.value(for: headerHash)
+    func getCheckedTypeMeta(forHeaderHash headerHash: UInt64) -> CheckedTypeMeta? {
+        checkedTypeMetaByHeaderHash.value(for: headerHash)
     }
 
     @inline(never)
-    func cacheTypeInfo(
-        _ typeMeta: TypeMeta,
-        forHeaderHash headerHash: UInt64,
-        localTypeInfo: TypeInfo,
-        config: Config
-    ) throws -> TypeInfo {
-        if let cached = typeInfoByHeaderHash.value(for: headerHash) {
-            return cached
+    func storeLocalCheckedTypeMeta(_ checked: CheckedTypeMeta, forHeaderHash headerHash: UInt64) {
+        if checkedTypeMetaByHeaderHash.value(for: headerHash) == nil {
+            checkedTypeMetaByHeaderHash.set(checked, for: headerHash)
         }
-        if localTypeInfo.typeDefHeaderHash == headerHash {
-            // A validated 52-bit hash is the complete schema identity. The local metadata bytes
-            // may use different current-frame low bits, so byte equality must not decide ownership.
-            // Local identity is not remote checked-cache state and must not be published there.
+    }
+
+    @inline(never)
+    func adaptWireTypeMeta(
+        _ wireTypeMeta: TypeMeta,
+        for localTypeInfo: TypeInfo
+    ) throws -> TypeInfo {
+        if wireTypeMeta.typeID != TypeId.compatibleStruct.rawValue {
+            return localTypeInfo
+        }
+        if let localHeaderHash = localTypeInfo.typeDefHeaderHash,
+            localHeaderHash == wireTypeMeta.headerHash
+        {
             return localTypeInfo
         }
         guard let localTypeMeta = localTypeInfo.typeMeta else {
             throw ForyError.invalidData("local type metadata for \(localTypeInfo.typeID) is not finalized")
         }
-        let canonicalTypeMeta = try typeMeta.assigningFieldIDs(from: localTypeMeta)
-        // Failed compatibility checks must not consult or mutate persistent remote accounting.
-        let remoteSchemaKey = typeMetaCacheKey(typeMeta, config: config)
-        let typeInfo = TypeInfo(dynamic: localTypeInfo, compatibleTypeMeta: canonicalTypeMeta)
-        // Quotas bound retained metadata. Overflow owners remain in the root reference table.
-        if let remoteSchemaKey {
-            typeInfoByHeaderHash.set(typeInfo, for: headerHash)
-            recordRemoteTypeMeta(remoteSchemaKey)
+        let adaptedTypeMeta = try wireTypeMeta.assigningFieldIDs(
+            from: localTypeMeta,
+            promoteIfIsomorphic: true
+        )
+        if adaptedTypeMeta === localTypeMeta {
+            return localTypeInfo
         }
-        return typeInfo
+        return TypeInfo(dynamic: localTypeInfo, compatibleTypeMeta: adaptedTypeMeta)
     }
 
     @inline(never)
-    private func typeMetaCacheKey(_ typeMeta: TypeMeta, config: Config) -> String? {
+    func storeRemoteCheckedTypeMeta(
+        _ wireTypeMeta: TypeMeta,
+        owner: TypeInfo?,
+        targetTypeInfo: TypeInfo?,
+        adaptedTypeInfo: TypeInfo?,
+        config: Config
+    ) -> CheckedTypeMeta {
+        let headerHash = wireTypeMeta.headerHash
+        if let cached = checkedTypeMetaByHeaderHash.value(for: headerHash) {
+            if let targetTypeInfo, let adaptedTypeInfo {
+                tryCacheTargetAdaptation(
+                    cached,
+                    targetTypeInfo: targetTypeInfo,
+                    adaptedTypeInfo: adaptedTypeInfo,
+                    config: config
+                )
+            }
+            return cached
+        }
+        if wireTypeMeta.identityKind == .unbound && targetTypeInfo == nil {
+            let entry = CheckedTypeMeta(wireTypeMeta: wireTypeMeta, owner: nil)
+            if anonymousUnboundSchemaVersions < config.maxSchemaVersionsPerType {
+                checkedTypeMetaByHeaderHash.set(entry, for: headerHash)
+                anonymousUnboundSchemaVersions += 1
+            }
+            return entry
+        }
+        let remoteSchemaKey = typeMetaCacheKey(
+            wireTypeMeta,
+            targetTypeInfo: targetTypeInfo,
+            config: config
+        )
+        let entry = CheckedTypeMeta(
+            wireTypeMeta: wireTypeMeta,
+            owner: owner,
+            initialTargetTypeInfo: targetTypeInfo,
+            initialAdaptedTypeInfo: adaptedTypeInfo
+        )
+        // Quotas bound retained metadata. Overflow owners remain in the root reference table.
+        if let remoteSchemaKey {
+            checkedTypeMetaByHeaderHash.set(entry, for: headerHash)
+            recordRemoteTypeMeta(remoteSchemaKey)
+            if let targetTypeInfo, let adaptedTypeInfo {
+                targetTypeInfo.recordLastRemoteAdaptation(
+                    headerHash: headerHash,
+                    checked: entry,
+                    adapted: adaptedTypeInfo
+                )
+            }
+        }
+        return entry
+    }
+
+    @inline(never)
+    func tryCacheTargetAdaptation(
+        _ checked: CheckedTypeMeta,
+        targetTypeInfo: TypeInfo,
+        adaptedTypeInfo: TypeInfo,
+        config: Config
+    ) {
+        let headerHash = checked.wireTypeMeta.headerHash
+        let isPersistent = checkedTypeMetaByHeaderHash.value(for: headerHash) === checked
+        if checked.wireTypeMeta.identityKind == .unbound {
+            guard
+                let key = typeMetaCacheKey(
+                    checked.wireTypeMeta,
+                    targetTypeInfo: targetTypeInfo,
+                    config: config
+                )
+            else {
+                return
+            }
+            checked.storeAdapted(adaptedTypeInfo, for: targetTypeInfo.serializerTypeID)
+            recordRemoteTypeMeta(key)
+            if isPersistent {
+                targetTypeInfo.recordLastRemoteAdaptation(
+                    headerHash: headerHash,
+                    checked: checked,
+                    adapted: adaptedTypeInfo
+                )
+            }
+            return
+        }
+        checked.storeAdapted(adaptedTypeInfo, for: targetTypeInfo.serializerTypeID)
+        if isPersistent {
+            targetTypeInfo.recordLastRemoteAdaptation(
+                headerHash: headerHash,
+                checked: checked,
+                adapted: adaptedTypeInfo
+            )
+        }
+    }
+
+    @inline(never)
+    private func typeMetaCacheKey(
+        _ typeMeta: TypeMeta,
+        targetTypeInfo: TypeInfo?,
+        config: Config
+    ) -> String? {
         let key: String
-        if typeMeta.registerByName {
+        switch typeMeta.identityKind {
+        case .byName:
             key = "n\(typeMeta.namespace.value)\0\(typeMeta.typeName.value)"
-        } else {
+        case .byID:
             key = "i\(typeMeta.userTypeID ?? UInt32.max)"
+        case .unbound:
+            guard let targetTypeInfo else {
+                return nil
+            }
+            key = "u\(UInt(bitPattern: targetTypeInfo.serializerTypeID))"
         }
 
         let versionsForType = remoteSchemaVersionsByType[key] ?? 0
@@ -1130,29 +1491,21 @@ final class TypeResolver {
             return staticTypeID
         }
 
-        if let typeInfo = bySerializerType.value(
-            for: UInt64(UInt(bitPattern: ObjectIdentifier(type))))
-        {
-            let wireTypeID = typeInfo.wireTypeID(compatible: true)
-            // Field metadata normalizes enum and union families the same way as the
-            // protocol comparison rules; struct and ext keep the resolved registered kind.
-            switch wireTypeID {
-            case .namedEnum:
-                return .enumType
-            case .typedUnion, .namedUnion:
-                return .union
-            default:
-                return wireTypeID
+        // FieldType in Fory 2.0 strips registration identity and keeps only semantic kind.
+        switch normalizeRegisteredTypeID(staticTypeID) {
+        case .structType:
+            if let structural = serializerType as? any StructSerializer.Type, !structural.foryEvolving {
+                return .structType
             }
-        }
-
-        switch staticTypeID {
-        case .enumType, .namedEnum:
+            return .compatibleStruct
+        case .enumType:
             return .enumType
-        case .typedUnion, .namedUnion:
+        case .ext:
+            return .ext
+        case .typedUnion:
             return .union
         default:
-            throw ForyError.typeNotRegistered("\(type) is not registered")
+            return staticTypeID
         }
     }
 
@@ -1294,8 +1647,28 @@ final class TypeResolver {
     }
 
     @inline(never)
+    func tryLookupRegisteredTypeInfo(for typeMeta: TypeMeta) -> TypeInfo? {
+        switch typeMeta.identityKind {
+        case .unbound:
+            return nil
+        case .byName:
+            return byTypeName[
+                TypeNameKey(namespace: typeMeta.namespace.value, typeName: typeMeta.typeName.value)]
+        case .byID:
+            guard let userTypeID = typeMeta.userTypeID else {
+                return nil
+            }
+            return byUserTypeID.value(for: UInt64(userTypeID))
+        }
+    }
+
+    @inline(never)
     func requireTypeInfo(for typeMeta: TypeMeta) throws -> TypeInfo {
-        if typeMeta.registerByName {
+        switch typeMeta.identityKind {
+        case .unbound:
+            throw ForyError.typeNotRegistered(
+                "cannot dynamically deserialize UNBOUND type without a declared target type")
+        case .byName:
             guard
                 let typeInfo = byTypeName[
                     TypeNameKey(namespace: typeMeta.namespace.value, typeName: typeMeta.typeName.value)]
@@ -1305,14 +1678,15 @@ final class TypeResolver {
                 )
             }
             return typeInfo
-        }
-        if let userTypeID = typeMeta.userTypeID {
+        case .byID:
+            guard let userTypeID = typeMeta.userTypeID else {
+                throw ForyError.invalidData("missing user type id in compatible dynamic type meta")
+            }
             guard let typeInfo = byUserTypeID.value(for: UInt64(userTypeID)) else {
                 throw ForyError.typeNotRegistered("user_type_id=\(userTypeID)")
             }
             return typeInfo
         }
-        throw ForyError.invalidData("missing user type id in compatible dynamic type meta")
     }
 
     private func ensureRegistrationAllowed() throws {

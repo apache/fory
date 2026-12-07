@@ -53,9 +53,11 @@ smaller size. For xlang payloads, set compatible mode to `false` only after
 verifying that every language uses the same schema, or when native types are
 generated from Fory schema IDL.
 
-For xlang, all peers must agree on type identity. Name-based registration is
-easier to read in examples. Numeric IDs are smaller and faster, but they require
-coordination across every reader and writer.
+For statically typed cross-language reads where the reader provides the expected target type, peers
+do not need to register types and only need matching field schemas (or compatible mode). Coordinated
+type registration is needed only for polymorphic fields, untyped/dynamic reads, or custom
+serializers. When registration is used, name-based registration is easier to read and coordinate
+across teams, while numeric IDs are smaller and faster.
 
 ## Decision summary
 

@@ -21,4 +21,4 @@
 package grpc_fdl
 
 // Keep the generated code's runtime dependency visible to go mod tidy.
-import _ "github.com/apache/fory/go/fory"
+import _ "github.com/apache/fory/go/fory/v2"

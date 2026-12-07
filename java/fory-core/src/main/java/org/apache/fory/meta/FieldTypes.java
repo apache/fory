@@ -54,6 +54,7 @@ import org.apache.fory.exception.InsecureException;
 import org.apache.fory.logging.Logger;
 import org.apache.fory.logging.LoggerFactory;
 import org.apache.fory.memory.MemoryBuffer;
+import org.apache.fory.reflect.ReflectionUtils;
 import org.apache.fory.reflect.TypeRef;
 import org.apache.fory.resolver.ClassResolver;
 import org.apache.fory.resolver.TypeInfo;
@@ -64,6 +65,7 @@ import org.apache.fory.type.BFloat16Array;
 import org.apache.fory.type.Descriptor;
 import org.apache.fory.type.Float16Array;
 import org.apache.fory.type.GenericType;
+import org.apache.fory.type.ScalaTypes;
 import org.apache.fory.type.TypeAnnotationUtils;
 import org.apache.fory.type.TypeUtils;
 import org.apache.fory.type.Types;
@@ -76,7 +78,9 @@ public class FieldTypes {
 
   /** Returns true if the remote field type can be used for decoding this local descriptor. */
   static boolean useFieldType(Class<?> parsedType, Descriptor descriptor) {
-    if (parsedType.isEnum() || parsedType.isAssignableFrom(descriptor.getRawType())) {
+    if (parsedType.isEnum()
+        || (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(parsedType))
+        || parsedType.isAssignableFrom(descriptor.getRawType())) {
       return true;
     }
     if (parsedType.isArray()) {
@@ -204,10 +208,9 @@ public class FieldTypes {
       TypeInfo info =
           isXlang && rawType == Object.class ? null : resolver.getTypeInfo(rawType, false);
       if (info != null) {
-        typeId = info.getTypeId();
-        if (Types.isEnumType(typeId)) {
-          typeId = Types.ENUM;
-        }
+        // Strip user registration identity (BY_ID/BY_NAME) so outer struct TypeDef bytes and
+        // 52-bit header hashes stay invariant under symmetric or asymmetric child registration.
+        typeId = Types.stripUserIdentity(info.getTypeId());
       } else if (isXlang) {
         if (rawType.isArray()) {
           Class<?> componentType = rawType.getComponentType();
@@ -217,7 +220,8 @@ public class FieldTypes {
           } else {
             typeId = Types.LIST;
           }
-        } else if (rawType.isEnum()) {
+        } else if (rawType.isEnum()
+            || (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(rawType))) {
           typeId = Types.ENUM;
         } else if (resolver.isSet(rawType)) {
           typeId = Types.SET;
@@ -225,11 +229,21 @@ public class FieldTypes {
           typeId = Types.LIST;
         } else if (resolver.isMap(rawType)) {
           typeId = Types.MAP;
+        } else if (Union.class.isAssignableFrom(rawType)) {
+          typeId = Types.UNION;
+        } else if (rawType != Object.class
+            && !rawType.isInterface()
+            && !ReflectionUtils.isAbstract(rawType)
+            && !UnknownClass.class.isAssignableFrom(rawType)) {
+          typeId =
+              ((XtypeResolver) resolver).useStructEvolutionForField(rawType)
+                  ? Types.COMPATIBLE_STRUCT
+                  : Types.STRUCT;
         } else {
           typeId = Types.UNKNOWN;
         }
       } else if (resolver instanceof ClassResolver) {
-        typeId = ((ClassResolver) resolver).getTypeIdForTypeDef(rawType);
+        typeId = Types.stripUserIdentity(((ClassResolver) resolver).getTypeIdForTypeDef(rawType));
       } else {
         typeId = Types.UNKNOWN;
       }
@@ -340,7 +354,7 @@ public class FieldTypes {
       // unified basic types for xlang and native mode
       return new RegisteredFieldType(nullable, trackingRef, typeId, -1);
     } else {
-      if (rawType.isEnum()) {
+      if (rawType.isEnum() || (ScalaTypes.SCALA_AVAILABLE && ScalaTypes.isScalaEnumType(rawType))) {
         return new EnumFieldType(nullable, Types.ENUM, -1);
       }
       if (rawType.isArray()) {
@@ -370,7 +384,9 @@ public class FieldTypes {
               arrayComponentInfo.f1);
         }
       }
-      if (resolver.isRegisteredById(rawType)) {
+      // Built-in types use RegisteredFieldType; all user-defined types use ObjectFieldType so
+      // NativeTypeDef encoding and field order are invariant under user class registration.
+      if (!Types.isUserDefinedType(typeId) && resolver.isRegisteredById(rawType)) {
         return new RegisteredFieldType(nullable, trackingRef, typeId, -1);
       } else {
         return new ObjectFieldType(typeId, nullable, trackingRef);
@@ -553,7 +569,8 @@ public class FieldTypes {
         mapFieldType.getKeyType().write(buffer);
         mapFieldType.getValueType().write(buffer);
       } else {
-        Preconditions.checkArgument(this instanceof ObjectFieldType);
+        Preconditions.checkArgument(
+            this instanceof ObjectFieldType || this instanceof UnionFieldType);
         buffer.writeUInt8(kindHeader);
       }
     }
@@ -780,7 +797,11 @@ public class FieldTypes {
     public TypeRef<?> toTypeToken(TypeResolver resolver, TypeRef<?> declared) {
       Class<?> cls;
       int internalTypeId = typeId;
-      if (declared != null && internalTypeId == Types.ENUM && declared.getRawType().isEnum()) {
+      if (declared != null
+          && internalTypeId == Types.ENUM
+          && (declared.getRawType().isEnum()
+              || (ScalaTypes.SCALA_AVAILABLE
+                  && ScalaTypes.isScalaEnumType(declared.getRawType())))) {
         return TypeRef.of(
             declared.getRawType(), typeExtMeta(typeId, nullable, trackingRef, declared));
       }
@@ -1371,8 +1392,18 @@ public class FieldTypes {
 
     @Override
     public TypeRef<?> toTypeToken(TypeResolver classResolver, TypeRef<?> declared) {
-      Class<?> clz = declared == null ? Object.class : declared.getRawType();
-      return TypeRef.of(clz, typeExtMeta(typeId, nullable, trackingRef, declared));
+      // When `declared == null`, this field is absent from the local target (compatible skip) or
+      // inside UnknownStruct; bind it to UnknownStruct so compatible skip can safely consume
+      // UNBOUND structs without relaxing dynamic `Object` fields (where `declared != null`).
+      if (declared != null) {
+        return TypeRef.of(
+            declared.getType(),
+            typeExtMeta(typeId, nullable, trackingRef, declared),
+            declared.hasExplicitTypeArguments() ? declared.getTypeArguments() : null,
+            declared.isArray() ? declared.getComponentType() : null);
+      }
+      Class<?> clz = classResolver.isShareMeta() ? UnknownClass.UnknownStruct.class : Object.class;
+      return TypeRef.of(clz, typeExtMeta(typeId, nullable, trackingRef, null));
     }
 
     @Override

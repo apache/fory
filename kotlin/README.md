@@ -39,20 +39,30 @@ Add `fory-kotlin` when application code serializes Kotlin values:
 implementation("org.apache.fory:fory-kotlin:<fory-version>")
 ```
 
-Create Fory through the Kotlin module builder:
+Create Fory through the Kotlin module builder and deserialize with the reified
+`deserialize<T>` extension. Plain data classes work without registration even
+when `requireClassRegistration(true)` (the default) is enabled:
 
 ```kotlin
 import org.apache.fory.kotlin.ForyKotlin
+import org.apache.fory.kotlin.deserialize
 
 data class User(val name: String, val id: UInt)
 
-val fory = ForyKotlin.builder()
-  .withXlang(true)
-  .requireClassRegistration(true)
-  .build()
+val fory = ForyKotlin.builder().build()
 
-fory.register(User::class.java)
+val bytes = fory.serialize(User("Alice", 1u))
+val user = fory.deserialize<User>(bytes)
+val users = fory.deserialize<List<User>>(fory.serialize(listOf(user)))
 ```
+
+`fory.deserialize<T>(bytes)` works on any `BaseFory` (including `ThreadSafeFory`)
+and automatically dispatches `Class<T>` or `TypeRef<T>`. Use the Java overloads
+(`deserialize(bytes, User::class.java)` / `TypeRef`) for streams and channels.
+Register types only when using polymorphism (`Any`, interfaces, sealed/abstract
+types), untyped `fory.deserialize(bytes)`, custom serializers, native-mode
+non-plain-data classes, GraalVM Native Image AOT, or KSP `@ForyUnion` sealed
+classes (`KotlinSerializers.registerUnion(...)`).
 
 `fory-kotlin` supports Kotlin-specific runtime types such as unsigned
 primitives, unsigned arrays, Kotlin collection carriers, default constructor
@@ -82,11 +92,13 @@ KSP generated serializers:
 - are generated Kotlin source.
 - target Fory xlang/schema mode only.
 - call the existing Fory Java runtime.
-- are resolved from registered target classes.
+- are auto-discovered from target classes for `@ForyStruct` declared-type reads.
 - are not Java native object serializers.
 
-Application code should register target classes through the normal Fory Java
-APIs and should not reference generated serializer classes directly.
+Application code should not reference generated serializer classes directly.
+Register target classes with `fory.register<T>(...)` when using polymorphic
+fields, untyped `fory.deserialize(bytes)`, or explicit ID/name contracts, and
+register `@ForyUnion` sealed classes through `KotlinSerializers.registerUnion(...)`.
 
 ## Schema IDL
 

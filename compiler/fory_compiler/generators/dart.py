@@ -1203,7 +1203,7 @@ class DartGenerator(DartServiceGeneratorMixin, BaseGenerator):
         if isinstance(field_type, NamedType):
             resolved = self.resolve_type(field_type.name, parent_stack)
             if isinstance(resolved, Enum):
-                return self.ref_name(resolved), "TypeIds.enumById"
+                return self.ref_name(resolved), "TypeIds.enumType"
             if isinstance(resolved, Union):
                 # Static union fields carry the schema in the owning field
                 # TypeDef, so they use UNION. TYPED_UNION/NAMED_UNION are only

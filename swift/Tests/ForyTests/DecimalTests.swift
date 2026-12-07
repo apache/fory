@@ -32,7 +32,7 @@ private func decimalWireData(
     magnitude: [UInt8] = []
 ) -> Data {
     let buffer = ByteBuffer()
-    buffer.writeUInt8(ForyHeaderFlag.isXlang)
+    buffer.writeUInt8(ForyHeaderFlag.xlangV2)
     buffer.writeInt8(RefFlag.notNullValue.rawValue)
     buffer.writeUInt8(UInt8(TypeId.decimal.rawValue))
     buffer.writeVarInt32(scale)

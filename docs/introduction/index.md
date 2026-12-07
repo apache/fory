@@ -29,49 +29,56 @@ shared references, circular references, and concrete types for polymorphic value
 
 ## Quick Example
 
-Cross-language serialization — serialize in Rust, deserialize in Python:
+Cross-language serialization — serialize in Rust, deserialize in Python with a declared target type and no type registration:
 
 **Rust**
 
 ```rust
-use fory::{Fory, ForyObject};
+use fory::{Error, Fory, ForyStruct};
 
-#[derive(ForyObject, Debug, PartialEq)]
+#[derive(ForyStruct, Debug, PartialEq)]
 struct User {
     name: String,
     age: i32,
 }
 
-fn main() {
-    let mut fory = Fory::default().xlang(true);
-    fory.register::<User>(1);
+fn main() -> Result<(), Error> {
+    let fory = Fory::default();
 
-    let user = User { name: "Alice".to_string(), age: 30 };
-    let bytes = fory.serialize(&user).unwrap();
-    let decoded: User = fory.deserialize(&bytes).unwrap();
-    println!("{:?}", decoded);  // User { name: "Alice", age: 30 }
+    let user = User {
+        name: "Alice".to_string(),
+        age: 30,
+    };
+    let bytes = fory.serialize(&user)?;
+    let decoded: User = fory.deserialize(&bytes)?;
+    println!("{:?}", decoded); // User { name: "Alice", age: 30 }
+    Ok(())
 }
 ```
 
 **Python**
 
 ```python
-import pyfory
 from dataclasses import dataclass
+
+import pyfory
+
 
 @dataclass
 class User:
     name: str
-    age: pyfory.int32
+    age: pyfory.Int32
 
-fory = pyfory.Fory(xlang=True)
-fory.register(User, type_id=1)
+
+fory = pyfory.Fory()
 
 user = User(name="Alice", age=30)
 data = fory.serialize(user)
-decoded = fory.deserialize(data)
+decoded = fory.deserialize(data, User)
 print(decoded)  # User(name='Alice', age=30)
 ```
+
+Passing the expected target type lets you serialize and deserialize concrete models directly without registering types. Register types explicitly only when using polymorphic fields, untyped/dynamic deserialization, or custom serializers.
 
 ## Key Features
 

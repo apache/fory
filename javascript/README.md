@@ -8,10 +8,10 @@ JavaScript / TypeScript implementation of the [Apache Fory™](https://fory.apac
 ## Key Features
 
 - **Cross-language** — serialize in JavaScript, deserialize in Java, Python, Go, Rust, C++, and more without writing glue code
-- **Fast** — serializer code is generated and cached at registration time; optimized for V8 JIT
+- **Fast** — serializer code is generated and cached once per schema; optimized for V8 JIT
 - **Reference-aware** — shared references and circular object graphs are supported
 - **Schema-driven** — field types, nullability, and polymorphism are declared once with `Type.*` builders
-- **Schema evolution** — optional forward/backward compatibility for independent service deployments
+- **Schema evolution** — compatible mode enabled by default for independent service deployments
 - **Modern types** — `bigint`, typed arrays, `Map`, `Set`, `Date`, `float16`, `bfloat16` supported
 
 ## Packages
@@ -43,23 +43,34 @@ import Fory, { Type } from "@apache-fory/core";
 // Optional: import hps for Node.js string performance boost
 // import hps from "@apache-fory/hps";
 
-const userType = Type.struct(
-  { typeName: "example.user" },
-  {
-    id: Type.int64(),
-    name: Type.string(),
-    age: Type.int32(),
-  },
-);
+const userType = Type.struct({
+  id: Type.int64(),
+  name: Type.string(),
+  age: Type.int32(),
+});
 
 const fory = new Fory();
 // With hps: const fory = new Fory({ hps });
-const { serialize, deserialize } = fory.register(userType);
 
-const bytes = serialize({ id: 1n, name: "Alice", age: 30 });
-const user = deserialize(bytes);
+const bytes = fory.serialize({ id: 1n, name: "Alice", age: 30 }, userType);
+const user = fory.deserialize(bytes, userType);
 console.log(user);
 // { id: 1n, name: 'Alice', age: 30 }
+```
+
+If you prefer not to pass `userType` on each call—or need untyped `fory.deserialize(bytes)` or polymorphic `Type.any()` fields—assign a `typeName` or `typeId` and call `fory.register(...)` once before first use:
+
+```ts
+const registeredUserType = Type.struct(
+  { typeName: "example.User" },
+  { id: Type.int64(), name: Type.string(), age: Type.int32() },
+);
+
+const fory = new Fory();
+const { serialize, deserialize } = fory.register(registeredUserType);
+
+const bytes = serialize({ id: 1n, name: "Alice", age: 30 });
+const user = deserialize(bytes); // or fory.deserialize(bytes)
 ```
 
 ## Supported Types
@@ -83,21 +94,17 @@ Fory JavaScript serializes to the same binary format as the Java, Python, Go, Ru
 
 ```ts
 // JavaScript side
-const messageType = Type.struct(
-  { typeName: "example.message" },
-  {
-    id: Type.int64(),
-    content: Type.string(),
-  },
-);
+const messageType = Type.struct({
+  id: Type.int64(),
+  content: Type.string(),
+});
 
 const fory = new Fory();
-const { serialize } = fory.register(messageType);
-const bytes = serialize({ id: 1n, content: "hello from JavaScript" });
-// Send bytes to a Java/Python/Go/Rust service
+const bytes = fory.serialize({ id: 1n, content: "hello from JavaScript" }, messageType);
+// Send bytes to a Java/Python/Go/Rust service and deserialize into its declared Message type
 ```
 
-Register the same `example.message` type on the other side using the peer runtime's API.
+Declared-type deserialization interoperates across languages without `typeId`/`typeName` or `fory.register(...)`. Give the schema a shared `typeId` or `typeName` and call `fory.register(...)` on both sides only when a peer deserializes dynamically (`Type.any()` or untyped `fory.deserialize(bytes)`).
 
 ## Schema Evolution
 

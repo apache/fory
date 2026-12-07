@@ -29,22 +29,23 @@ Before deserialization:
 
 - Authenticate the sender and protect message integrity at the transport or storage layer.
 - Enforce request or file size, timeout, and concurrency limits outside Fory.
-- Register only the application types the endpoint accepts and configure the reader before its
-  first root operation.
+- Prefer concrete declared target types (`deserialize<ExpectedType>(bytes)`) with unbound module binding (`MyFileForyModule.register(fory, ExpectedType)`) over dynamic `deserialize<Object?>(bytes)` or `@ForyField(dynamic: true)` fields so the reader controls the exact allowed type graph.
+- When dynamic `Object?` deserialization is required, register only the application types the endpoint accepts with explicit `id:` or `name:` before the first root operation (registration freezes permanently on first use).
 - Validate the deserialized value against application authorization and domain rules before use.
 
 ## Built-in safeguards
 
 Security-related configuration:
 
-- Register only the expected generated models before deserializing untrusted payloads.
+- Dynamic `Object?` roots and `@ForyField(dynamic: true)` fields reject unbound user-defined payloads; register only the expected types with `id:` or `name:` when decoding dynamic payloads.
 - Use `checkStructVersion: true` with `compatible: false` for intentional same-schema payloads.
 - Set `maxDepth` to reject unexpectedly deep payload shapes.
 - Keep `maxGraphMemoryBytes` at the default for most inputs, or set an explicit positive byte gate
   for known trusted collection/map/struct-heavy payloads.
+- Set `maxUnbackedContainerItems` to bound count-driven container items that advance without proportional input bytes.
 - Keep remote metadata size limits at their defaults unless a trusted peer needs larger metadata.
   Schema-version limits bound caching; additional valid schemas are decoded without caching.
-- Prefer generated schemas and explicit field metadata over broad dynamic fields for untrusted input.
+- Prefer generated concrete schemas and explicit field metadata over broad dynamic fields for untrusted input.
 
 ## Verification
 

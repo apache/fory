@@ -22,6 +22,15 @@ license: |
 Apache Fory supports dynamic values through registered application traits and
 the standard `Any` trait.
 
+While concrete declared types work without registration, dynamic carriers
+(`Box<dyn Trait>`, `Rc<dyn Trait>`, `Arc<dyn Trait>`, `Box<dyn Any>`,
+`Rc<dyn Any>`, and `Arc<dyn Any + Send + Sync>`) require registering every
+allowed concrete target on the `Fory` instance before the first root
+`serialize` or `deserialize` call. Enclosing concrete structs (such as `Shelter`
+below) work without registration when deserialized by declared type; only the
+concrete implementations appearing behind `dyn Trait` or `dyn Any` must be
+registered. Unregistered wire payloads are rejected by dynamic reads.
+
 ## Application Traits
 
 An application trait extends `ForyObject`. List every concrete target accepted
@@ -62,13 +71,24 @@ register_trait_type!(Animal, Dog, Cat);
 ```
 
 The concrete list contains concrete Rust value types. Each type must also be
-registered with the `Fory` instance:
+registered with the `Fory` instance before the first root `serialize` or
+`deserialize` call (registration freezes permanently on first use, even if that
+operation fails):
 
 ```rust
 let mut fory = Fory::builder().xlang(false).build();
 fory.register::<Dog>(100)?;
 fory.register::<Cat>(101)?;
+
+// Or, on a separate Fory instance, register by qualified name (works in xlang mode too):
+// let mut fory = Fory::default();
+// fory.register_by_name::<Dog>("example.Dog")?;
+// fory.register_by_name::<Cat>("example.Cat")?;
 ```
+
+Trait objects and `dyn Any` also work in xlang mode (`Fory::default()`) when
+every registered concrete target has an xlang-compatible structural or EXT
+identity.
 
 A listed third-party target can be registered through an external structural
 serializer or custom serializer. The list still names the target, not that
@@ -193,7 +213,9 @@ Fory supports:
 - `Rc<dyn Any>`;
 - `Arc<dyn Any + Send + Sync>`.
 
-The concrete target must be registered:
+The concrete target must be registered on `fory` before the first root
+`serialize` or `deserialize` call (unregistered payloads are rejected when
+reading into `dyn Any`):
 
 ```rust
 use std::any::Any;

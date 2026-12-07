@@ -114,8 +114,12 @@ Fory uses static generated serializers when they are available on:
 
 On an ordinary JVM with `codegen=true`, Fory continues to prefer runtime-generated serializers.
 
-Fory resolves generated serializers from the registered target class name. Application code
-should not reference generated serializer classes directly.
+Fory auto-discovers `<Target>_ForySerializer` and `<Target>_ForyNativeSerializer` from the
+classloader using the target class name—even for unregistered `@ForyStruct` classes on declared-type
+reads such as `fory.deserialize(bytes, Order.class)`. Application code should not reference
+generated serializer classes directly. Explicit registration is only needed for polymorphic fields,
+untyped deserialization (`fory.deserialize(bytes)`), GraalVM Native Image AOT compilation, or
+explicit ID/name wire contracts.
 
 ## Field Access Rules
 

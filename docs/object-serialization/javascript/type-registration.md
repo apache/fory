@@ -19,11 +19,50 @@ license: |
   limitations under the License.
 ---
 
-Every struct and enum you serialize must be registered with the `Fory` instance before use. Registration tells Fory how to identify the type in a message and how to encode and decode it.
+This page covers when `fory.register(...)` is optional vs required in Apache Fory JavaScript and how to register schemas, decorators, enums, and custom extension codecs.
+
+## When Registration Is Optional vs Required
+
+### Declared-type serialization without `fory.register(...)` (default)
+
+Omit `typeId` and `typeName` when defining schemas and pass the schema or decorated class directly to `fory.serialize` and `fory.deserialize`:
+
+```ts
+import Fory, { Type } from "@apache-fory/core";
+
+const Color = { RED: 0, GREEN: 1, BLUE: 2 } as const;
+const colorType = Type.enum(Color);
+
+const itemType = Type.struct({ name: Type.string() });
+const eventType = Type.union({ 0: Type.int32(), 1: itemType });
+const itemListType = Type.list(itemType);
+
+const fory = new Fory();
+const bytes = fory.serialize({ case: 1, value: { name: "hello" } }, eventType);
+const decoded = fory.deserialize(bytes, eventType);
+```
+
+This works without calling `fory.register(...)` for:
+
+- Unbound structs (`Type.struct({ ... })`) and nested structs,
+- Unbound enums (`Type.enum(Color)`),
+- Unbound unions (`Type.union({ 0: Type.int32(), 1: itemType })`),
+- Typed root containers (`Type.list(itemType)`, `Type.set(itemType)`, `Type.map(Type.string(), itemType)`),
+- Unbound TypeScript decorator classes (`@Type.struct()` with no arguments; serialize with `fory.serialize(instance)` or `fory.serialize(obj, Point2D)`, deserialize with `fory.deserialize(bytes, Point2D)`),
+- Shared and circular references when `new Fory({ ref: true })` and `.setTrackingRef(true)` are enabled.
+
+### When `fory.register(...)` is required
+
+Call `fory.register(...)` before the first root operation in these cases:
+
+- **Schemas with `typeId` or `typeName`**: Any schema or decorator that declares a `typeId` or `typeName` must be registered. Passing an unregistered ID/name schema directly to `fory.serialize` or `fory.deserialize` throws an error.
+- **Dynamic `Type.any()` fields and untyped root `fory.deserialize(bytes)`**: Dynamic reads reject unbound payloads; every user-defined type used dynamically must declare a `typeId` or `typeName` and be registered.
+- **Custom extension (`Type.ext(...)`) codecs**: Call `fory.register(CustomClass, customCodec)` to bind JavaScript `write` and `read` functions (works with both unbound `Type.ext()` and registered `Type.ext(id)` / `Type.ext(name)`).
+- **Cross-peer dynamic or untyped deserialization**: Register matching `typeId` or `typeName` values on every peer when any peer reads without a declared target type.
 
 ## Registering Structs
 
-You can identify a struct with a numeric ID or with a name. Pick one strategy and use it consistently across all languages that share the same messages.
+When wire-identity registration is needed, identify a struct with a numeric `typeId` or with a `typeName`. Pick one strategy and use it consistently across all languages that share the same messages.
 
 ### Register by numeric ID
 
@@ -82,7 +121,7 @@ const fory = new Fory();
 const { serialize, deserialize } = fory.register(User);
 ```
 
-Decorator-based registration is convenient when you want your TypeScript class declaration and schema to live together.
+Decorator-based registration is convenient when you want your TypeScript class declaration and wire identity to live together. For declared-type serialization without wire registration, omit the argument (`@Type.struct()`) and pass the class directly to `fory.deserialize(bytes, User)`.
 
 ## Registering Enums
 
@@ -113,9 +152,43 @@ const fory = new Fory();
 fory.register(Type.enum("example.status", Status));
 ```
 
-## Registration Scope
+## Custom Extension Codecs (`Type.ext`)
 
-Registration is per `Fory` instance. If you create two instances, you need to register schemas in both.
+Bind custom `write` and `read` functions with `fory.register(CustomClass, customCodec)` before first use. Omit the ID/name on `Type.ext()` for declared-type serialization, or supply a `typeId`/`typeName` when used dynamically:
+
+```ts
+import Fory, { ReadContext, Type, WriteContext } from "@apache-fory/core";
+
+@Type.ext()
+class CustomBox {
+  constructor(public code = 0) {}
+}
+
+const customCodec = {
+  write(ctx: WriteContext, value: CustomBox) {
+    ctx.writeVarInt32(value.code);
+  },
+  read(ctx: ReadContext, result: CustomBox) {
+    result.code = ctx.readVarInt32();
+  },
+};
+
+const fory = new Fory();
+const { serialize, deserialize } = fory.register(CustomBox, customCodec);
+
+const bytes = serialize(new CustomBox(99));
+const decoded = deserialize(bytes);
+```
+
+## Asymmetric Registration
+
+When you pass a target `TypeInfo` or decorated class to `fory.deserialize(bytes, target)`, registered and unbound peers interoperate asymmetrically: an unbound JavaScript reader can decode payloads produced by a peer that registered the type by ID or name, and a registered reader can decode payloads produced by an unbound writer. Untyped `fory.deserialize(bytes)` and `Type.any()` always require matching wire-identity registration.
+
+## Registration Scope and Freezing
+
+Registration is per `Fory` instance. If you create two instances, register schemas in both.
+
+All `fory.register(...)` calls must complete before the first root `serialize` or `deserialize` call on that `Fory` instance. Starting either operation permanently freezes registration—even if that call throws—and any later `fory.register(...)` call throws an error.
 
 ## What `register` Returns
 
@@ -154,7 +227,7 @@ Use **names** when:
 
 ## Xlang
 
-For a message to round-trip between JavaScript and another language, both sides must use the same identity for a given type: same numeric ID, or same `typeName`. Use `.` inside `typeName` to add a namespace prefix. See [Cross-Language Interoperability](basic-serialization.md#cross-language-interoperability).
+Declared-type deserialization (`fory.deserialize(bytes, target)`) interoperates across languages without `typeId` or `typeName`. When any peer deserializes dynamically or without a target type, both sides must use the same registered identity: same numeric `typeId`, or same `typeName`. Use `.` inside `typeName` to add a namespace prefix. See [Cross-Language Interoperability](basic-serialization.md#cross-language-interoperability).
 
 ## Related Topics
 

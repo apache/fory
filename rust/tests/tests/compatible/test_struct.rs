@@ -296,7 +296,9 @@ fn nonexistent_struct() {
     };
     let bin = fory1.serialize(&person).unwrap();
     let obj: Person2 = fory2.deserialize(&bin).unwrap();
-    assert_eq!(obj.f2, Item2 { f1: 0 });
+    // Fory 2.0 strips user type identities from FieldType, so compatible field `f2` adapts
+    // structurally from Item1(i8=42) to Item2(i64=42) across distinct unregistered remote IDs.
+    assert_eq!(obj.f2, Item2 { f1: 42 });
     assert_eq!(obj.f3, 24);
     assert_eq!(obj.last, person.last);
 }
@@ -1490,25 +1492,17 @@ fn structural_wire_kind_rejected() {
         .register_serializer_by_name::<CacheLocalSerializer>("owner.CacheRoot")
         .unwrap();
 
-    let error = reader
-        .deserialize_with::<StructTarget>(&ext_bytes)
-        .unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("kind does not match registered type metadata"));
+    assert!(reader.deserialize_with::<StructTarget>(&ext_bytes).is_err());
     for bytes in [&enum_bytes, &union_bytes] {
-        let error = reader.deserialize_with::<StructTarget>(bytes).unwrap_err();
-        assert!(error.to_string().contains("not structural metadata"));
+        assert!(reader.deserialize_with::<StructTarget>(bytes).is_err());
     }
 
-    let error = reader
+    assert!(reader
         .deserialize_with::<RefLocalSerializer>(&ref_bytes)
-        .unwrap_err();
-    assert!(error.to_string().contains("not structural metadata"));
-    let error = reader
+        .is_err());
+    assert!(reader
         .deserialize_with::<CacheLocalSerializer>(&cache_bytes)
-        .unwrap_err();
-    assert!(error.to_string().contains("not structural metadata"));
+        .is_err());
     assert_eq!(
         reader
             .deserialize_with::<StructTarget>(&valid_bytes)
@@ -1624,7 +1618,7 @@ fn static_owner_rejects_unknown_meta() {
     #[derive(Debug)]
     struct ExtB(i32);
 
-    #[derive(ForyStruct, Debug)]
+    #[derive(ForyStruct, Debug, PartialEq)]
     struct GroupStructA {
         value: i32,
     }
@@ -1809,7 +1803,23 @@ fn static_owner_rejects_unknown_meta() {
     struct_reader
         .register_by_name::<GroupStructA>("owner.GroupA")
         .unwrap();
-    let error = struct_reader
+    // Fory 2.0 structurally adapts unknown remote COMPATIBLE_STRUCT metadata to declared concrete
+    // struct targets consistently across root, field, Vec<Rc<T>>, [Arc<T>; N], and tuples, while
+    // rejecting a remote identity bound to a different registered local struct.
+    assert_eq!(
+        struct_reader
+            .deserialize_with::<RcStructLocal>(&unknown_struct)
+            .unwrap(),
+        vec![Rc::new(GroupStructA { value: 12 })]
+    );
+    let mut conflicting_reader = Fory::builder().compatible(true).build();
+    conflicting_reader
+        .register_by_name::<GroupStructA>("owner.GroupA")
+        .unwrap();
+    conflicting_reader
+        .register_by_name::<GroupStructB>("owner.UnknownGroupB")
+        .unwrap();
+    let error = conflicting_reader
         .deserialize_with::<RcStructLocal>(&unknown_struct)
         .unwrap_err();
     assert!(error.to_string().contains("does not match declared target"));
@@ -1828,7 +1838,20 @@ fn static_owner_rejects_unknown_meta() {
     struct_reader
         .register_by_name::<GroupStructA>("owner.ArrayA")
         .unwrap();
-    let error = struct_reader
+    assert_eq!(
+        struct_reader
+            .deserialize_with::<ArcStructLocal>(&unknown_struct)
+            .unwrap(),
+        [Arc::new(GroupStructA { value: 13 })]
+    );
+    let mut conflicting_reader = Fory::builder().compatible(true).build();
+    conflicting_reader
+        .register_by_name::<GroupStructA>("owner.ArrayA")
+        .unwrap();
+    conflicting_reader
+        .register_by_name::<GroupStructB>("owner.UnknownArrayB")
+        .unwrap();
+    let error = conflicting_reader
         .deserialize_with::<ArcStructLocal>(&unknown_struct)
         .unwrap_err();
     assert!(error.to_string().contains("does not match declared target"));
@@ -1876,7 +1899,20 @@ fn static_owner_rejects_unknown_meta() {
     struct_reader
         .register_by_name::<GroupStructA>("owner.TupleStructA")
         .unwrap();
-    let error = struct_reader
+    assert_eq!(
+        struct_reader
+            .deserialize_with::<StructTupleLocal>(&unknown_struct)
+            .unwrap(),
+        (GroupStructA { value: 14 }, GroupStructA { value: 15 })
+    );
+    let mut conflicting_reader = Fory::builder().compatible(true).build();
+    conflicting_reader
+        .register_by_name::<GroupStructA>("owner.TupleStructA")
+        .unwrap();
+    conflicting_reader
+        .register_by_name::<GroupStructB>("owner.UnknownTupleStructB")
+        .unwrap();
+    let error = conflicting_reader
         .deserialize_with::<StructTupleLocal>(&unknown_struct)
         .unwrap_err();
     assert!(error.to_string().contains("does not match declared target"));

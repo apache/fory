@@ -23,10 +23,10 @@ Fory is a blazingly fast multi-language serialization framework powered by just-
 
 ## Installation
 
-**Requirements**: Go 1.24 or later
+**Requirements**: Go 1.25 or later
 
 ```bash
-go get github.com/apache/fory/go/fory
+go get github.com/apache/fory/go/fory/v2
 ```
 
 ## Quick Start
@@ -36,7 +36,7 @@ package main
 
 import (
     "fmt"
-    "github.com/apache/fory/go/fory"
+    "github.com/apache/fory/go/fory/v2"
 )
 
 type User struct {
@@ -46,15 +46,10 @@ type User struct {
 }
 
 func main() {
-    // Create an xlang Fory instance.
-    f := fory.New(fory.WithXlang(true))
+    // Create a Fory instance (xlang and compatible mode enabled by default).
+    f := fory.New()
 
-    // Register struct with a type ID
-    if err := f.RegisterStruct(User{}, 1); err != nil {
-        panic(err)
-    }
-
-    // Serialize
+    // Serialize (structs must be passed by pointer)
     user := &User{ID: 1, Name: "Alice", Age: 30}
     data, err := f.Serialize(user)
     if err != nil {
@@ -62,7 +57,7 @@ func main() {
     }
     fmt.Printf("Serialized %d bytes\n", len(data))
 
-    // Deserialize
+    // Deserialize directly into a concrete target without registration
     var result User
     if err := f.Deserialize(data, &result); err != nil {
         panic(err)
@@ -127,28 +122,37 @@ f := fory.New(
 
 ## Cross-Language Serialization
 
-Fory Go enables seamless data exchange with Java, Python, C++, Rust, and JavaScript:
+Fory Go enables seamless data exchange with Java, Python, C++, Rust, and JavaScript. Concrete struct payloads interoperate across languages without registration when the reader supplies the target type:
 
 ```go
 // Go
-f := fory.New(fory.WithXlang(true))
-f.RegisterStructByName(User{}, "example.User")
+f := fory.New()
 data, _ := f.Serialize(&User{ID: 1, Name: "Alice"})
-// 'data' can be deserialized by Java, Python, etc.
+// 'data' can be deserialized into User by Java, Python, Rust, etc.
 ```
+
+Register types (`RegisterStruct` / `RegisterStructByName`) when either peer reads into dynamic/polymorphic targets (`any` or interfaces) or uses custom extension serializers.
 
 ## Thread Safety
 
 The default Fory instance is not thread-safe. For concurrent use:
 
 ```go
-import "github.com/apache/fory/go/fory/threadsafe"
+import (
+    "github.com/apache/fory/go/fory/v2"
+    "github.com/apache/fory/go/fory/v2/threadsafe"
+)
 
 f := threadsafe.New(fory.WithXlang(true))
 
 // Safe for concurrent use
 go func() { f.Serialize(value1) }()
 go func() { f.Serialize(value2) }()
+
+// Or use the global thread-safe convenience helpers directly for structs
+data, _ := threadsafe.Marshal(&User{ID: 1, Name: "Alice"})
+var decoded User
+_ = threadsafe.Unmarshal(data, &decoded)
 ```
 
 ## Documentation

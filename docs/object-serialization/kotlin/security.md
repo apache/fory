@@ -29,8 +29,12 @@ Before deserialization:
 
 - Authenticate the sender and protect message integrity at the transport or storage layer.
 - Enforce request or file size, timeout, and concurrency limits outside Fory.
-- Register only the application types the endpoint accepts and configure the reader before its
-  first root operation.
+- Prefer declared-type deserialization (`fory.deserialize<User>(bytes)` or `Class<T>` /
+  `TypeRef<T>`) for fixed schemas; when untyped or polymorphic deserialization is required,
+  register only the application types or generated modules the endpoint accepts.
+- Complete all configuration and registrations before the first root `serialize`, `deserialize`, or
+  `copy` call; starting any root operation permanently freezes registration, even if that call
+  fails.
 - Validate the deserialized value against application authorization and domain rules before use.
 
 ## Built-in safeguards
@@ -51,7 +55,14 @@ val fory = ForyKotlin.builder()
 
 Security-related configuration:
 
-- Keep `requireClassRegistration(true)` and register application classes or generated modules.
+- Keep `requireClassRegistration(true)` (the default). Declared-type deserialization
+  (`fory.deserialize<User>(bytes)`, `fory.deserialize<List<User>>(bytes)`, `Class<T>`, or
+  `TypeRef<T>`) allows plain data classes without registration because the caller fixes the target
+  type graph. Registration is still required for untyped reads (`fory.deserialize(bytes)`),
+  polymorphic fields (`Any`, interfaces, sealed/abstract types), custom serializers, KSP
+  `@ForyUnion` sealed classes (`KotlinSerializers.registerUnion(...)`), native-mode non-plain-data
+  classes (`Throwable`, `Externalizable`, custom JDK hooks, custom `Collection`/`Map` subclasses,
+  non-allowlisted JDK classes), and GraalVM Native Image AOT.
 - Use `withMaxDepth(...)` to reject unexpectedly deep object graphs.
 - Use `withMaxGraphMemoryBytes(...)` as an approximate gate for collection, map, array, struct, and
   object-heavy payloads. It is not an exact heap cap; leaf values are gated by remaining input
@@ -62,13 +73,15 @@ Security-related configuration:
   at their defaults unless the data is not malicious and a trusted peer sends larger metadata or
   many schema versions.
 - Follow [Java Security](../java/security.md) for allow-listing and unknown-class
-  controls.
+  controls (including `withDeserializeUnknownClass(...)`).
 
 ## Verification
 
 Add negative tests for the boundary as well as normal round trips. Verify that the configured reader
-rejects unexpected application types, excessive nesting, resource-limit violations, and malformed
-input. After a failed read, verify that a valid root can still be read with the same Fory instance.
+rejects unexpected or unregistered types on untyped and polymorphic reads, unregistered
+non-plain-data classes in native mode, late registrations after the first root operation, excessive
+nesting, resource-limit violations, and malformed input. After a failed read, verify that a valid
+root can still be read with the same Fory instance.
 
 See [Configuration](configuration.md) for the Kotlin option reference and
 [Java Type Registration](../java/type-registration.md) for the underlying registration API.
