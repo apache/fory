@@ -23,21 +23,23 @@ Fory Go supports a wide range of Go types for serialization. This guide covers a
 
 ## Primitive Types
 
-| Go Type          | Fory TypeId  | Encoding              | Notes                             |
-| ---------------- | ------------ | --------------------- | --------------------------------- |
-| `bool`           | BOOL (1)     | 1 byte                |                                   |
-| `int8`           | INT8 (2)     | 1 byte, signed        |                                   |
-| `int16`          | INT16 (3)    | 2 bytes, signed       | Little-endian                     |
-| `int32`          | INT32 (4)    | Varint                | Variable-length encoding          |
-| `int64`          | INT64 (6)    | Varint                | Variable-length encoding          |
-| `int`            | INT32/INT64  | Varint                | Platform-dependent (32 or 64 bit) |
-| `uint8` / `byte` | UINT8 (9)    | 1 byte, unsigned      |                                   |
-| `uint16`         | UINT16 (10)  | 2 bytes, unsigned     | Little-endian                     |
-| `uint32`         | UINT32 (11)  | Varuint               | Variable-length encoding          |
-| `uint64`         | UINT64 (13)  | Varuint               | Variable-length encoding          |
-| `float32`        | FLOAT32 (17) | 4 bytes               | IEEE 754                          |
-| `float64`        | FLOAT64 (18) | 8 bytes               | IEEE 754                          |
-| `string`         | STRING (19)  | Length-prefixed UTF-8 |                                   |
+| Go Type             | Fory TypeId                       | Encoding              | Notes                                    |
+| ------------------- | --------------------------------- | --------------------- | ---------------------------------------- |
+| `bool`              | `BOOL (1)`                        | 1 byte                |                                          |
+| `int8`              | `INT8 (2)`                        | 1 byte, signed        |                                          |
+| `int16`             | `INT16 (3)`                       | 2 bytes, signed       | Little-endian                            |
+| `int32`             | `VARINT32 (5)` / `INT32 (4)`      | Varint (default)      | Fixed 4-byte with `INT32` tag override   |
+| `int64`             | `VARINT64 (7)` / `INT64 (6)`      | Varint (default)      | Fixed (`INT64`) or `TAGGED_INT64 (8)`    |
+| `int`               | `VARINT32 (5)` / `VARINT64 (7)`   | Varint                | Platform-dependent (32 or 64 bit)        |
+| `uint8` / `byte`    | `UINT8 (9)`                       | 1 byte, unsigned      |                                          |
+| `uint16`            | `UINT16 (10)`                     | 2 bytes, unsigned     | Little-endian                            |
+| `uint32`            | `VAR_UINT32 (12)` / `UINT32 (11)` | Varuint (default)     | Fixed 4-byte with `UINT32` tag override  |
+| `uint64`            | `VAR_UINT64 (14)` / `UINT64 (13)` | Varuint (default)     | Fixed (`UINT64`) or `TAGGED_UINT64 (15)` |
+| `float16.Float16`   | `FLOAT16 (17)`                    | 2 bytes               | IEEE 754 binary16                        |
+| `bfloat16.BFloat16` | `BFLOAT16 (18)`                   | 2 bytes               | Brain floating point                     |
+| `float32`           | `FLOAT32 (19)`                    | 4 bytes               | IEEE 754                                 |
+| `float64`           | `FLOAT64 (20)`                    | 8 bytes               | IEEE 754                                 |
+| `string`            | `STRING (21)`                     | Length-prefixed UTF-8 |                                          |
 
 ### Integer Encoding
 
@@ -68,18 +70,23 @@ dense array wire tags for compact transport. In struct fields, unannotated Go
 slices are logical `list<T>` fields; use `fory:"type=array(element=...)"` when a
 struct field is dense numeric `array<T>` data.
 
-| Go Type         | Fory TypeId   | Notes                 |
-| --------------- | ------------- | --------------------- |
-| `[]bool`        | BOOL_ARRAY    | Optimized encoding    |
-| `[]int8`        | INT8_ARRAY    | Optimized encoding    |
-| `[]int16`       | INT16_ARRAY   | Optimized encoding    |
-| `[]int32`       | INT32_ARRAY   | Optimized encoding    |
-| `[]int64`       | INT64_ARRAY   | Optimized encoding    |
-| `[]float32`     | FLOAT32_ARRAY | Optimized encoding    |
-| `[]float64`     | FLOAT64_ARRAY | Optimized encoding    |
-| `[]string`      | LIST          | Generic list encoding |
-| `[]T` (any)     | LIST (20)     | Any serializable type |
-| `[]I` (any/any) | LIST          | Any interface type    |
+| Go Type               | Fory TypeId           | Notes                 |
+| --------------------- | --------------------- | --------------------- |
+| `[]bool`              | `BOOL_ARRAY (45)`     | Optimized encoding    |
+| `[]int8`              | `INT8_ARRAY (46)`     | Optimized encoding    |
+| `[]int16`             | `INT16_ARRAY (47)`    | Optimized encoding    |
+| `[]int32`             | `INT32_ARRAY (48)`    | Optimized encoding    |
+| `[]int64`             | `INT64_ARRAY (49)`    | Optimized encoding    |
+| `[]uint16`            | `UINT16_ARRAY (51)`   | Optimized encoding    |
+| `[]uint32`            | `UINT32_ARRAY (52)`   | Optimized encoding    |
+| `[]uint64`            | `UINT64_ARRAY (53)`   | Optimized encoding    |
+| `[]float16.Float16`   | `FLOAT16_ARRAY (55)`  | Optimized encoding    |
+| `[]bfloat16.BFloat16` | `BFLOAT16_ARRAY (56)` | Optimized encoding    |
+| `[]float32`           | `FLOAT32_ARRAY (57)`  | Optimized encoding    |
+| `[]float64`           | `FLOAT64_ARRAY (58)`  | Optimized encoding    |
+| `[]string`            | `LIST (22)`           | Generic list encoding |
+| `[]T`                 | `LIST (22)`           | Any serializable type |
+| `[]any`               | `LIST (22)`           | Dynamic elements      |
 
 ```go
 f := fory.New(fory.WithXlang(true))
@@ -105,17 +112,17 @@ data, _ = f.Serialize(dynamic)
 
 | Go Type              | Fory TypeId | Notes                   |
 | -------------------- | ----------- | ----------------------- |
-| `map[string]string`  | MAP (22)    | Optimized               |
-| `map[string]int64`   | MAP         | Optimized               |
-| `map[string]int32`   | MAP         | Optimized               |
-| `map[string]int`     | MAP         | Optimized               |
-| `map[string]float64` | MAP         | Optimized               |
-| `map[string]bool`    | MAP         | Optimized               |
-| `map[int32]int32`    | MAP         | Optimized               |
-| `map[int64]int64`    | MAP         | Optimized               |
-| `map[int]int`        | MAP         | Optimized               |
-| `map[string]any`     | MAP         | Dynamic values          |
-| `map[any]any`        | MAP         | Dynamic keys and values |
+| `map[string]string`  | `MAP (24)`  | Optimized               |
+| `map[string]int64`   | `MAP (24)`  | Optimized               |
+| `map[string]int32`   | `MAP (24)`  | Optimized               |
+| `map[string]int`     | `MAP (24)`  | Optimized               |
+| `map[string]float64` | `MAP (24)`  | Optimized               |
+| `map[string]bool`    | `MAP (24)`  | Optimized               |
+| `map[int32]int32`    | `MAP (24)`  | Optimized               |
+| `map[int64]int64`    | `MAP (24)`  | Optimized               |
+| `map[int]int`        | `MAP (24)`  | Optimized               |
+| `map[string]any`     | `MAP (24)`  | Dynamic values          |
+| `map[any]any`        | `MAP (24)`  | Dynamic keys and values |
 
 ```go
 f := fory.New(fory.WithXlang(true))
@@ -136,7 +143,7 @@ m4 := map[string]any{
 
 ### Sets
 
-Fory provides a generic `Set[T]` type (uses `map[T]struct{}` for zero memory overhead):
+Fory provides a generic `Set[T]` type (`SET (23)`, backed by `map[T]struct{}` for zero memory overhead):
 
 ```go
 // Create a set of strings
@@ -152,17 +159,19 @@ if s.Contains("a") {
 data, _ := f.Serialize(s)
 ```
 
-## Time Types
+## Time And Decimal Types
 
-| Go Type         | Fory TypeId    | Notes                |
-| --------------- | -------------- | -------------------- |
-| `time.Time`     | TIMESTAMP (34) | Nanosecond precision |
-| `time.Duration` | DURATION (33)  | Nanosecond precision |
+| Go Type         | Fory TypeId      | Notes                       |
+| --------------- | ---------------- | --------------------------- |
+| `time.Duration` | `DURATION (39)`  | Nanosecond precision        |
+| `time.Time`     | `TIMESTAMP (40)` | Nanosecond precision        |
+| `fory.Date`     | `DATE (41)`      | Naive calendar date         |
+| `fory.Decimal`  | `DECIMAL (42)`   | Arbitrary-precision decimal |
 
 ```go
 import "time"
 
-f := fory.New(fory.WithXlang(true))
+f := fory.New()
 
 // Timestamp
 t := time.Now()
@@ -175,18 +184,19 @@ data, _ = f.Serialize(d)
 
 ## Struct Types
 
-| Category                | Fory TypeId                  | Notes                            |
-| ----------------------- | ---------------------------- | -------------------------------- |
-| Struct                  | STRUCT (25)                  | Registered by ID, no evolution   |
-| Compatible Struct       | COMPATIBLE_STRUCT (26)       | With schema evolution            |
-| Named Struct            | NAMED_STRUCT (27)            | Registered by name, no evolution |
-| Named Compatible Struct | NAMED_COMPATIBLE_STRUCT (28) | Named with schema evolution      |
+| Category          | Fory TypeId              | Notes                                                              |
+| ----------------- | ------------------------ | ------------------------------------------------------------------ |
+| Unbound Struct    | `STRUCT (28)`            | Unregistered non-evolving struct (no wire registration identity)   |
+| Typed Struct      | `TYPED_STRUCT (29)`      | Non-evolving struct registered by numeric user type ID             |
+| Named Struct      | `NAMED_STRUCT (30)`      | Non-evolving struct registered by namespace and type name          |
+| Compatible Struct | `COMPATIBLE_STRUCT (31)` | Evolving struct carrying shared TypeDef (unbound, by ID, or named) |
 
 ### Struct Requirements
 
 1. **Exported fields only**: Fields starting with uppercase are serialized
 2. **Supported field types**: All types listed in this document
-3. **Registration**: Structs should be registered for cross-language use
+3. **Pointer root**: Root structs must be passed by pointer (`&user`) to `Serialize`
+4. **Declared-type reads need no registration**: Concrete structs (including nested and generic structs) round-trip into `&result` without registration; register types only for `any`/interface reads or explicit wire identities
 
 ```go
 type User struct {
@@ -196,11 +206,13 @@ type User struct {
     password string  // NOT serialized (unexported)
 }
 
-f := fory.New(fory.WithXlang(true))
-f.RegisterStruct(User{}, 1)
+f := fory.New()
 
 user := &User{ID: 1, Name: "Alice", Age: 30, password: "secret"}
 data, _ := f.Serialize(user)
+
+var out User
+_ = f.Deserialize(data, &out)
 ```
 
 ### Nested Structs
@@ -218,9 +230,14 @@ type Company struct {
     Founded int32
 }
 
-f := fory.New(fory.WithXlang(true))
-f.RegisterStruct(Address{}, 1)
-f.RegisterStruct(Company{}, 2)
+f := fory.New()
+data, _ := f.Serialize(&Company{
+    Name:    "Acme",
+    Address: Address{Street: "1 Main St", City: "NYC", Country: "USA"},
+    Founded: 2020,
+})
+var out Company
+_ = f.Deserialize(data, &out)
 ```
 
 ## Pointer Types
@@ -231,15 +248,13 @@ f.RegisterStruct(Company{}, 2)
 | `**T`   | Nested pointers supported                |
 
 ```go
-f := fory.New(fory.WithXlang(true), fory.WithTrackRef(true))
+f := fory.New(fory.WithTrackRef(true))
 
 type Node struct {
     Value int32
     Left  *Node
     Right *Node
 }
-
-f.RegisterStruct(Node{}, 1)
 
 root := &Node{
     Value: 1,
@@ -248,6 +263,8 @@ root := &Node{
 }
 
 data, _ := f.Serialize(root)
+var out *Node
+_ = f.Deserialize(data, &out)
 ```
 
 ### Nil Handling
@@ -263,23 +280,23 @@ f.Deserialize(data, &result)
 
 ## Interface Types
 
-| Go Type | Fory TypeId | Notes              |
-| ------- | ----------- | ------------------ |
-| `any`   | UNION (31)  | Polymorphic values |
+| Go Type              | Fory TypeId   | Notes                                                         |
+| -------------------- | ------------- | ------------------------------------------------------------- |
+| `any` / Go interface | `UNKNOWN (0)` | Dynamic declared slot; wire encodes the concrete runtime type |
 
 ```go
-f := fory.New(fory.WithXlang(true))
+f := fory.New()
 
-// Serialize any
+// Serialize any holding a built-in value
 var value any = "hello"
 data, _ := f.Serialize(value)
 
 var result any
-f.Deserialize(data, &result)
+_ = f.Deserialize(data, &result)
 // result = "hello" (string)
 ```
 
-For struct interfaces, register all possible concrete types:
+For interfaces or `any` holding concrete structs, register every concrete struct type before the first root operation:
 
 ```go
 type Shape interface {
@@ -294,35 +311,53 @@ func (c Circle) Area() float64 {
     return 3.14159 * c.Radius * c.Radius
 }
 
-f := fory.New(fory.WithXlang(true))
-f.RegisterStruct(Circle{}, 1)
+f := fory.New()
+_ = f.RegisterStruct(Circle{}, 1)
 
 var shape Shape = Circle{Radius: 5.0}
 data, _ := f.Serialize(shape)
 ```
 
+## Union Types
+
+| Category    | Fory TypeId        | Notes                                                          |
+| ----------- | ------------------ | -------------------------------------------------------------- |
+| Union       | `UNION (35)`       | Unregistered union implementing `fory.UnionDescriptor`         |
+| Typed Union | `TYPED_UNION (36)` | Union registered by numeric user type ID (`RegisterUnion`)     |
+| Named Union | `NAMED_UNION (37)` | Union registered by namespace and name (`RegisterUnionByName`) |
+
+Implement `UnionMarker`, `UnionGetter`, `UnionSetter`, and `UnionDescriptor` (`ForyUnionCases() []UnionCase`) to serialize and deserialize a union into a concrete target pointer without registration, or register a `fory.NewUnionSerializer(...)` via `RegisterUnion` / `RegisterUnionByName`. See [Type Registration](type-registration.md#union-registration).
+
 ## Binary Data
 
-| Go Type  | Fory TypeId | Notes                 |
-| -------- | ----------- | --------------------- |
-| `[]byte` | BINARY (37) | Variable-length bytes |
+| Go Type  | Fory TypeId   | Notes                 |
+| -------- | ------------- | --------------------- |
+| `[]byte` | `BINARY (43)` | Variable-length bytes |
 
 ```go
-f := fory.New(fory.WithXlang(true))
+f := fory.New()
 
 data := []byte{0x01, 0x02, 0x03, 0x04}
 serialized, _ := f.Serialize(data)
 
 var result []byte
-f.Deserialize(serialized, &result)
+_ = f.Deserialize(serialized, &result)
 ```
 
 ## Enum Types
 
-Go uses integer types for enums:
+| Category   | Fory TypeId       | Notes                                                        |
+| ---------- | ----------------- | ------------------------------------------------------------ |
+| Enum       | `ENUM (25)`       | Unregistered enum implementing `fory.EnumMarker`             |
+| Typed Enum | `TYPED_ENUM (26)` | Enum registered by numeric user type ID (`RegisterEnum`)     |
+| Named Enum | `NAMED_ENUM (27)` | Enum registered by namespace and name (`RegisterEnumByName`) |
+
+Go uses integer-based types for enums. Implement `fory.EnumMarker` (`ForyEnumMarker()`) so an enum serializes unregistered as a Fory `ENUM` (`uint32` ordinal in `0..math.MaxUint32`):
 
 ```go
 type Status int32
+
+func (Status) ForyEnumMarker() {}
 
 const (
     StatusPending  Status = 0
@@ -330,12 +365,14 @@ const (
     StatusComplete Status = 2
 )
 
-f := fory.New(fory.WithXlang(true))
-f.RegisterEnum(Status(0), 1)
+f := fory.New()
+data, _ := f.Serialize(StatusActive)
 
-status := StatusActive
-data, _ := f.Serialize(status)
+var status Status
+_ = f.Deserialize(data, &status)
 ```
+
+Plain named integer types without `ForyEnumMarker()` (such as `type Balance int64`) preserve their underlying integer encoding rather than enum ordinal encoding. For unmarked enums or dynamic `any` reads, use `RegisterEnum` or `RegisterEnumByName`.
 
 ## Xlang Type Mapping
 

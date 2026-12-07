@@ -52,17 +52,18 @@ This specification defines the Fory xlang binary format. The format is dynamic r
 - float32: a 32-bit floating point number.
 - float64: a 64-bit floating point number including NaN and Infinity.
 - string: a text string encoded using Latin1/UTF16/UTF-8 encoding.
-- enum: a data type consisting of a set of named values. A Rust data-carrying enum is not an xlang
+- enum: an unbound enum value (no wire registration identity) consisting of a set of named values. A Rust data-carrying enum is not an xlang
   enum. It may map to a union only when every case is representable as one union alternative value
   or no value; multi-field tuple or named variants remain host-native shapes.
-- named_enum: an enum whose value will be serialized as the registered name.
-- struct: a dynamic(final) type serialized by Fory Struct serializer. i.e. it doesn't have subclasses. Suppose we're
-  deserializing `List<SomeClass>`, we can save dynamic serializer dispatch since `SomeClass` is dynamic(final).
-- compatible_struct: a dynamic(final) type serialized by Fory compatible Struct serializer.
-- named_struct: a `struct` whose type mapping will be encoded as a name.
-- named_compatible_struct: a `compatible_struct` whose type mapping will be encoded as a name.
-- ext: a type which will be serialized by a custom serializer.
-- named_ext: an `ext` type whose type mapping will be encoded as a name.
+- typed_enum: an enum registered by numeric user type ID.
+- named_enum: an enum registered by namespace and type name.
+- struct: an unbound non-evolving struct serialized by the Fory Struct serializer with no wire registration identity.
+- typed_struct: a non-evolving struct registered by numeric user type ID.
+- named_struct: a non-evolving struct registered by namespace and type name.
+- compatible_struct: an evolving struct carrying a shared TypeDef whose body header encodes `UNBOUND`, `BY_ID`, or `BY_NAME` identity.
+- ext: an unbound type serialized by a custom serializer with no wire registration identity.
+- typed_ext: an `ext` type registered by numeric user type ID.
+- named_ext: an `ext` type registered by namespace and type name.
 - list: a sequence of objects.
 - set: an unordered set of unique elements.
 - map: a map of key-value pairs. Map keys do not allow binary values, floating-point values,
@@ -74,7 +75,7 @@ This specification defines the Fory xlang binary format. The format is dynamic r
 - decimal: an exact decimal value encoded as a signed `scale` and an exact `unscaled` integer.
 - binary: an variable-length array of bytes.
 - array: `array<T>` is dense one-dimensional bool or numeric data. Current xlang emits the canonical specialized
-  `*_ARRAY` type IDs for each supported element domain. `ARRAY (42)` is reserved for a future generic array encoding and
+  `*_ARRAY` type IDs for each supported element domain. `ARRAY (44)` is reserved for a future generic array encoding and
   is not emitted by the current xlang format. `list<T>` remains a separate schema kind.
   - bool_array: canonical wire tag for `array<bool>`.
   - int8_array: canonical wire tag for `array<int8>`.
@@ -146,8 +147,8 @@ wire identity.
   containing schema metadata owns the prior identity validation. The carrier
   serializer itself remains unregistered in every case.
 - A custom serializer that is not the Fory implementation's
-  canonical implementation of an existing built-in MUST use the existing EXT
-  or NAMED_EXT form. This serializer-provider separation does not replace implementation-owned
+  canonical implementation of an existing built-in MUST use the existing EXT,
+  TYPED_EXT, or NAMED_EXT form. This serializer-provider separation does not replace implementation-owned
   built-in mappings.
 - Serializer-provider, external structural serializer, or generated-code type names MUST
   NOT change the encoded type ID, registered user ID or name, TypeDef, field order, schema hash,
@@ -237,7 +238,7 @@ canonical dynamic tags for `array<T>`:
 | `array<float32>`  | `FLOAT32_ARRAY`  |
 | `array<float64>`  | `FLOAT64_ARRAY`  |
 
-`ARRAY (42)` is reserved for a future generic or shaped-array descriptor and is
+`ARRAY (44)` is reserved for a future generic or shaped-array descriptor and is
 not emitted for dense primitive arrays.
 
 In schema-compatible mode only, a matched struct/class field may read between
@@ -749,6 +750,26 @@ on the wire; OOP writers require the runtime class of an unregistered struct to 
 target type exactly (subclass projection requires `compatible = true`, and polymorphic subclass
 reconstruction requires explicit registration).
 
+### Target Binding and Asymmetric Registration
+
+- **Static target binding**: When decoding under a concrete expected target type (a caller-supplied
+  root target type token, a statically declared struct field type, a statically declared
+  container/array/map element type, or a statically declared union case type), readers MUST bind
+  `UNBOUND` wire types (`ENUM`, `STRUCT`, `EXT`, `UNION`, and `COMPATIBLE_STRUCT` with
+  `IDENTITY_KIND = UNBOUND`) directly to that expected target type.
+- **Dynamic / `Any` rejection**: At dynamic `Any` positions (untyped root reads, dynamic fields,
+  untyped container elements, or unknown union cases), readers MUST reject `UNBOUND` wire types
+  (`ENUM`, `STRUCT`, `EXT`, `UNION`, and `COMPATIBLE_STRUCT` with `UNBOUND` identity), except when
+  compatible skip consumes a removed field or an explicit opt-in unknown-struct policy applies.
+  `UNBOUND` wire metadata MUST NEVER populate dynamic ID or name registries.
+- **Asymmetric registration**: Under a concrete expected target type, readers MUST accept matching
+  payloads regardless of whether the writer emitted `UNBOUND`, `BY_ID`, or `BY_NAME` wire identity.
+  The reader consumes the wire identity bytes determined by the wire type ID (none for `UNBOUND`,
+  `user_type_id` for `BY_ID`, or name meta strings / identity TypeDef for `BY_NAME`) and decodes the
+  value against the expected local target type (applying compatible TypeDef field mapping when
+  `COMPATIBLE_STRUCT` is used). At dynamic `Any` positions, writer and reader MUST agree on the
+  registered numeric ID or `(namespace, type_name)`.
+
 ### Shared Type Meta (streaming)
 
 When meta share is enabled, TypeDef metadata is written inline the first time a type is
@@ -781,7 +802,8 @@ TypeDef bytes include the 8-byte global header and optional size extension.
 
 ### TypeDef (schema evolution metadata)
 
-TypeDef describes a struct-like type (or a named enum/ext) for schema evolution and name
+TypeDef describes an evolving struct (`COMPATIBLE_STRUCT`) or a shared identity-only named type
+(`NAMED_ENUM`, `NAMED_STRUCT`, `NAMED_EXT`, or `NAMED_UNION`) for schema evolution and name
 resolution. It is encoded as:
 
 ```
@@ -1967,10 +1989,11 @@ user_type_id: varuint32 numeric registration ID for the union schema.
 #### Decoding rules
 
 1. Read outer ref meta and `type_id`.
-2. If `TYPED_UNION`, read `user_type_id` and resolve the union schema by ID.
-3. If `NAMED_UNION`, read named type meta and resolve the union schema.
-4. Read `case_id`.
-5. Read `case_value` as Any-style value (ref meta + type meta + value).
+2. If `UNION (35)`, resolve the union schema from the expected declared union target type; reject if no concrete union target is known (for example, at a dynamic `Any` position).
+3. If `TYPED_UNION (36)`, read `user_type_id` and resolve the union schema by ID (or bind to the expected declared union target).
+4. If `NAMED_UNION (37)`, read named type meta and resolve the union schema by name (or bind to the expected declared union target).
+5. Read `case_id`.
+6. Read `case_value` as an Any-style value (ref meta + type meta + value), supplying the declared case type as the expected target when `case_id` is known.
 
 If `case_id` is unknown, the decoder MUST still consume the case value using `field_value_type_meta` and
 standard `skipValue(type_id)`.

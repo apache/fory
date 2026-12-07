@@ -50,17 +50,19 @@ non-Java implementation.
 
 ## Create a Native-Mode Fory Instance
 
+Plain data classes work without registration in native mode when you pass a target `Class<T>` or
+`TypeRef<T>` to `deserialize(...)`, even with `requireClassRegistration(true)` enabled:
+
 ```java
 import org.apache.fory.Fory;
 
 Fory fory = Fory.builder()
     .withXlang(false)
-    .requireClassRegistration(true)
     .withRefTracking(true)
     .build();
 
-byte[] bytes = fory.serialize(object);
-Object decoded = fory.deserialize(bytes);
+byte[] bytes = fory.serialize(order);
+Order decoded = fory.deserialize(bytes, Order.class);
 ```
 
 Create and reuse a `Fory` or `ThreadSafeFory` instance for each configuration. Fory creation is not
@@ -72,16 +74,14 @@ import org.apache.fory.ThreadSafeFory;
 
 ThreadSafeFory fory = Fory.builder()
     .withXlang(false)
-    .requireClassRegistration(true)
     .withRefTracking(true)
     .buildThreadSafeFory();
-
-fory.register(Order.class, 100);
 ```
 
-Register classes and serializers during startup before concurrent serialization starts. Use a
-separate Fory instance when class loader, registration, security, schema evolution, or reference-tracking
-settings differ.
+If you need registration (for polymorphic fields, untyped reads, custom serializers, or non-plain-data
+native classes), complete all registrations before the first `serialize`, `deserialize`, or `copy`
+call; registration freezes permanently on first use. Use a separate Fory instance when class loader,
+registration, security, schema evolution, or reference-tracking settings differ.
 
 ## Schema Evolution
 
@@ -103,8 +103,21 @@ every reader and writer always uses the same class schema.
 
 ## Registration And Security
 
-Class registration is enabled by default. Keep it enabled for service boundaries and register
-application classes explicitly:
+Class registration is enabled by default (`requireClassRegistration(true)`). Plain data classes do
+not require registration when deserialized with a concrete target `Class<T>` or `TypeRef<T>`.
+
+Register classes explicitly in native mode before the first root `serialize`, `deserialize`, or
+`copy` call when you use:
+
+- Polymorphic fields or elements (`Object`, interfaces, abstract classes, or
+  `@ForyField(dynamic = ForyField.Dynamic.TRUE)`)
+- Untyped root reads (`deserialize(bytes)`, `deserialize(bytes, Object.class)`,
+  `deserialize(ByteBuffer)`, or out-of-band `deserialize(bytes, buffers)`)
+- Custom serializers (`registerSerializer` / `registerSerializerAndType`)
+- Non-plain-data classes: `Throwable`, `Externalizable`, classes with custom JDK serialization hooks
+  (`writeObject`, `readObject`, `writeReplace`, `readResolve`), custom `Collection`/`Map`
+  subclasses, and non-allowlisted JDK classes
+- GraalVM Native Image build-time AOT compilation (`ensureSerializersCompiled()`)
 
 ```java
 Fory fory = Fory.builder()
@@ -117,12 +130,16 @@ fory.register(LineItem.class, 101);
 ```
 
 Explicit numeric IDs avoid registration-order drift. If you use `fory.register(MyClass.class)`
-without an ID, every writer and reader must register classes in the same order. Name-based
-registration is also available when type ID coordination is harder:
+without an ID, every writer and reader must register classes in the same order for untyped or
+polymorphic reads. Name-based registration is also available when type ID coordination is harder:
 
 ```java
 fory.register(Order.class, "com.example", "Order");
 ```
+
+Unregistered, ID-registered, and name-registered peers interoperate whenever the reader provides a
+concrete target `Class<T>` or `TypeRef<T>`. Registration freezes permanently on the first root
+`serialize`, `deserialize`, or `copy` call (even if it fails).
 
 Disable class registration only in trusted environments. If you need dynamic class loading, install
 a `TypeChecker` or `AllowListChecker` so deserialization can reject unexpected classes:
@@ -235,7 +252,9 @@ Object decoded = fory.deserialize(bytes, buffers);
 ```
 
 The callback returns `false` for buffers that should be sent out-of-band. The main byte array still
-contains the root object graph and references the buffers in callback order.
+contains the root object graph and references the buffers in callback order. Because out-of-band
+`deserialize(bytes, buffers)` is an untyped root read, register any custom application classes
+contained in out-of-band payloads when `requireClassRegistration(true)` is enabled.
 
 Use this when the transport can carry the main payload and buffers separately. If the stream is
 stored or sent as one byte array, omit the callback and let Fory keep buffer contents in-band.
@@ -262,7 +281,9 @@ loaders on an existing instance.
 ## Performance Guidelines
 
 - Reuse `Fory` or `ThreadSafeFory` instances instead of rebuilding them per request.
-- Register classes with explicit numeric IDs for compact type metadata and stable deployments.
+- Prefer declared-type deserialization (`Class<T>` / `TypeRef<T>`) for plain data classes; register
+  polymorphic or untyped classes with explicit numeric IDs for compact type metadata and stable
+  deployments.
 - Use `.withCompatible(false)` only when every reader and writer always uses the same class schema
   and the application wants faster serialization and smaller size.
 - Disable reference tracking for value-shaped graphs with no identity or cycles.
@@ -305,9 +326,12 @@ registration with every peer.
 
 ### A class is rejected during deserialization
 
-Keep class registration enabled and register the class on both writer and reader. If dynamic class
-loading is intentional, use `requireClassRegistration(false)` only with an allow-listing
-`TypeChecker`.
+For plain data classes with a known target type, pass the target class (`fory.deserialize(bytes, Order.class)`)
+or `TypeRef<T>`. When deserializing untyped roots, polymorphic fields, or non-plain-data classes
+(`Throwable`, `Externalizable`, custom JDK serialization hooks, custom `Collection`/`Map` subclasses,
+or non-allowlisted JDK classes), keep `requireClassRegistration(true)` and register the class before
+the first root operation. If dynamic class loading is intentional, use `requireClassRegistration(false)`
+only with an allow-listing `TypeChecker`.
 
 ### A rolling deployment fails after a field change
 

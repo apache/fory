@@ -71,8 +71,12 @@ Use the Fory core module name when Fory is on the module path:
 
 ## Quick Start
 
+Plain Scala case classes work without registration when deserializing with a target type, even with
+`requireClassRegistration(true)` (the default) enabled:
+
 ```scala
 import org.apache.fory.Fory
+import org.apache.fory.reflect.TypeRef
 import org.apache.fory.scala.ForyScala
 
 case class Person(name: String, id: Long, github: String)
@@ -83,16 +87,28 @@ object ScalaExample {
     .withXlang(true)
     .build()
 
-  fory.register(classOf[Person])
-  fory.register(classOf[Point])
-
   def main(args: Array[String]): Unit = {
     val p = Person("Shawn Yang", 1, "https://github.com/chaokunyang")
-    println(fory.deserialize(fory.serialize(p)))
-    println(fory.deserialize(fory.serialize(Point(1, 2, 3))))
+    val decodedPerson = fory.deserialize(fory.serialize(p), classOf[Person])
+    val decodedPoint = fory.deserialize(fory.serialize(Point(1, 2, 3)), classOf[Point])
+    val decodedList = fory.deserialize(
+      fory.serialize(List(p)),
+      new TypeRef[List[Person]]() {}
+    )
+    println(decodedPerson)
+    println(decodedPoint)
+    println(decodedList)
   }
 }
 ```
+
+In Scala 3, `import org.apache.fory.scala.deserialize` also provides `fory.deserialize[Person](bytes)`
+for non-generic classes (it uses `ClassTag`, so generic roots such as `List[Person]` still use
+`TypeRef`). Register types explicitly only when you need polymorphism (`Any`/`AnyRef`/traits/abstract
+types), untyped `fory.deserialize(bytes)`, custom serializers, native-mode non-plain-data classes,
+GraalVM Native Image AOT, Scala 3 macro-derived `ForySerializer[T]` (`@ForyUnion` ADTs or explicit
+macro-derived codecs), or Scala `object` singletons and `scala.Enumeration$Val` in native mode. See
+[Configuration](configuration.md) and [Java Type Registration](../java/type-registration.md).
 
 ## Xlang Mode And Native Mode
 

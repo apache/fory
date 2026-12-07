@@ -23,7 +23,15 @@ Xlang is the default serialization mode for Fory Scala. This page covers the bas
 
 ## Cross-Language Interoperability
 
-The following sections cover model generation, registration, and cross-language round trips in the default xlang mode.
+Plain Scala case classes work without registration in xlang mode when deserializing with a target
+type (`classOf[T]`, `TypeRef`, or Scala 3 `import org.apache.fory.scala.deserialize` for non-generic
+classes). Registration is still required for polymorphic fields (`Any`/`AnyRef`/traits/abstract),
+untyped `fory.deserialize(bytes)`, custom serializers, GraalVM AOT, and Scala 3 macro-derived
+`ForySerializer[T]` (including `@ForyUnion` ADTs, generated schema modules, or when opting into
+macro-derived serializers instead of JVM reflection/JIT).
+
+The following sections cover Scala 3 schema IDL generation, macro derivation, and cross-language
+round trips in the default xlang mode.
 
 The Fory schema IDL Scala target generates Scala 3 source for xlang payloads.
 The Fory Scala artifact remains cross-built for Scala 2.13 and Scala 3; only the
@@ -175,7 +183,10 @@ allocate temporary Java `Union` carriers.
 
 ### Manual Scala 3 Derivation
 
-Manual Scala 3 models can derive the same serializer typeclass:
+Manual Scala 3 models can derive the same serializer typeclass. Register macro-derived types
+explicitly (for example with `fory.register[Record]("example.Record")` or `ForySerializer.register`)
+so Fory uses the macro-derived serializer instead of default JVM reflection/JIT, and always register
+`@ForyUnion` ADTs:
 
 ```scala
 @ForyStruct
@@ -200,8 +211,11 @@ identity can be published until construction has completed.
 
 ### First round trip
 
+Plain case classes do not require registration when deserializing with a target class:
+
 ```scala
 import org.apache.fory.Fory
+import org.apache.fory.reflect.TypeRef
 import org.apache.fory.scala.ForyScala
 
 case class Person(name: String, age: Int)
@@ -211,11 +225,19 @@ object Example {
     val fory: Fory = ForyScala.builder()
       .withXlang(true)
       .build()
-    fory.register(classOf[Person])
 
     val bytes = fory.serialize(Person("chaokunyang", 28))
-    val result = fory.deserialize(bytes).asInstanceOf[Person]
+    val result = fory.deserialize(bytes, classOf[Person])
     println(s"${result.name} ${result.age}")
+
+    // Generic roots use TypeRef
+    val listBytes = fory.serialize(List(result))
+    val people = fory.deserialize(listBytes, new TypeRef[List[Person]]() {})
+    println(people)
   }
 }
 ```
+
+In Scala 3, you can also import `org.apache.fory.scala.deserialize` and call
+`fory.deserialize[Person](bytes)` for non-generic classes. Generic roots such as `List[Person]`
+still use `TypeRef` because the Scala 3 extension relies on `ClassTag`.

@@ -38,14 +38,38 @@ new Fory({ maxDepth: 100 });
 
 Increase this only if your data is legitimately deeply nested.
 
+## `Type ... must be registered before first use`
+
+A schema or `@Type.struct(...)` decorator declares an explicit `typeId` or `typeName`, but was passed directly to `fory.serialize` or `fory.deserialize` without calling `fory.register(...)`.
+
+Fix:
+
+- For declared-type serialization without wire-identity registration, omit `typeId` and `typeName` (`Type.struct({ ... })` or `@Type.struct()`).
+- If you need an explicit `typeId` or `typeName` (for example for `Type.any()` or untyped cross-peer reads), call `fory.register(schema)` before the first root operation.
+
+## Unbound payload rejected by untyped `fory.deserialize(bytes)` or `Type.any()`
+
+Dynamic reads (`fory.deserialize(bytes)` without a target and `Type.any()` fields) reject unbound user-defined payloads.
+
+Fix:
+
+- Pass the declared target schema or decorated class: `fory.deserialize(bytes, targetSchema)` or `fory.deserialize(bytes, TargetClass)`.
+- Or give the schema a shared `typeId` or `typeName` and register it with `fory.register(...)` on both peers.
+
+## `Cannot register types after serialization or deserialization has started on this Fory instance`
+
+Calling `fory.register(...)` after the first root `serialize` or `deserialize` call fails because registration freezes permanently on the first root operation (even if that call throws).
+
+Fix: finish all `fory.register(...)` calls during setup before the first root call, or create a new `Fory` instance.
+
 ## `Field "..." is not nullable`
 
 You are passing `null` to a field that was not declared nullable. Fix: add `.setNullable(true)` to the field schema:
 
 ```ts
-const userType = Type.struct("example.user", {
+const userType = Type.struct({
   name: Type.string(),
-  email: Type.string().setNullable(true), // ← this field can be null
+  email: Type.string().setNullable(true), // this field can be null
 });
 ```
 

@@ -43,12 +43,12 @@ print(obj)  # {'name': 'Alice', 'age': 30, 'scores': [95, 87, 92]}
 
 ## Custom Class Serialization
 
-Use dataclasses and type annotations for stable xlang payloads:
+Use dataclasses and type annotations for stable xlang payloads, and pass the expected `target_type` to `deserialize` (or `loads`) to round-trip without registration:
 
 ```python
-import pyfory
 from dataclasses import dataclass
-from typing import List, Dict
+from typing import Dict, List
+import pyfory
 
 @dataclass
 class Person:
@@ -57,13 +57,14 @@ class Person:
     scores: List[pyfory.Int32]
     metadata: Dict[str, str]
 
-fory = pyfory.Fory(xlang=True, ref=True)
-fory.register(Person, name="example.Person")
+fory = pyfory.Fory(xlang=True)
 person = Person("Bob", 25, [88, 92, 85], {"team": "engineering"})
 data = fory.serialize(person)
-result = fory.deserialize(data)
+result = fory.deserialize(data, Person)
 print(result)  # Person(name='Bob', age=25, ...)
 ```
+
+`deserialize(data, target_type)` (and `loads(data, target_type)`) accepts `@dataclass` classes, `enum.Enum` subclasses, typed containers (`List[T]`/`list[T]`, `Set[T]`/`set[T]`, `Tuple[T, ...]`, `Dict[K, V]`/`dict[K, V]`, `Optional[T]`), root `typing.Union[A, B]`, and parameterized generic dataclasses (such as `PageResult[Order]`), with `strict=True` enabled in both xlang and native modes. See [Type Registration](type-registration.md) for cases that require registration (untyped reads, polymorphic fields, `typing.Union` dataclass fields, `pyfory.union.Union` subclasses, custom serializers, and non-dataclass classes).
 
 ## Collection Interfaces
 
@@ -85,10 +86,9 @@ class Scores:
     values: Mapping[str, Sequence[int]]
 
 fory = pyfory.Fory(xlang=True)
-fory.register(Scores, name="example.Scores")
 
 value = Scores(UserDict(alice=UserList([90, 95])))
-restored = fory.loads(fory.dumps(value))
+restored = fory.loads(fory.dumps(value), Scores)
 assert restored.values == {"alice": [90, 95]}
 assert type(restored.values) is dict
 assert type(restored.values["alice"]) is list
@@ -132,7 +132,7 @@ For arbitrary Python object graphs, local classes, functions, and methods, use
 ## Performance Tips
 
 1. **Disable `ref=True` if not needed**: Reference tracking has overhead
-2. **Use type_id instead of name**: Integer IDs are faster than string names
+2. **Use `type_id` instead of `name` when registering types**: Integer IDs are faster than string names
 3. **Reuse Fory instances**: Create once, use many times
 4. **Enable Cython**: Make sure `ENABLE_FORY_CYTHON_SERIALIZATION=1`
 
@@ -168,31 +168,29 @@ fory = pyfory.Fory(xlang=True, ref=False, strict=True)
 
 ### Xlang Example
 
+When the reader passes the expected target type, dataclasses interoperate across languages without registration:
+
 #### Python (Serializer)
 
 ```python
-import pyfory
 from dataclasses import dataclass
+import pyfory
 
-f = pyfory.Fory(xlang=True, ref=True)
-
-# Register type for xlang compatibility
 @dataclass
 class Person:
     name: str
     age: pyfory.Int32
 
-f.register(Person, name="example.Person")
-
+f = pyfory.Fory(xlang=True)
 person = Person("Charlie", 35)
 binary_data = f.serialize(person)
-# binary_data can now be sent to Java, Go, etc.
+# binary_data can now be sent to Java, Go, Rust, etc.
 ```
 
 #### Java (Deserializer)
 
 ```java
-import org.apache.fory.*;
+import org.apache.fory.Fory;
 
 public class Person {
     public String name;
@@ -201,11 +199,9 @@ public class Person {
 
 Fory fory = Fory.builder()
     .withXlang(true)
-    .withRefTracking(true)
     .build();
 
-fory.register(Person.class, "example.Person");
-Person person = (Person) fory.deserialize(binaryData);
+Person person = fory.deserialize(binaryData, Person.class);
 ```
 
 #### Rust (Deserializer)
@@ -220,11 +216,11 @@ struct Person {
     age: i32,
 }
 
-let mut fory = Fory::builder().xlang(true).build();
-
-fory.register_by_name::<Person>("example.Person");
+let fory = Fory::builder().xlang(true).build();
 let person: Person = fory.deserialize(&binary_data)?;
 ```
+
+Asymmetric registration (unregistered, numeric ID, or name) also interoperates whenever the reader supplies a concrete target type. Register matching type IDs or names on every peer only when performing untyped or polymorphic reads.
 
 ### Type Annotations for Xlang
 
@@ -350,8 +346,8 @@ The binary protocol and API are similar to `pyfory`'s Python native mode, but Py
 ### Read the Java file example
 
 ```python
-import pyfory
 from dataclasses import dataclass
+import pyfory
 
 @dataclass
 class Person:
@@ -359,12 +355,11 @@ class Person:
     age: pyfory.Int32
 
 fory = pyfory.Fory(xlang=True)
-fory.register_type(Person, name="example.Person")
 
 with open("person.bin", "rb") as f:
     data = f.read()
 
-person = fory.deserialize(data)
+person = fory.deserialize(data, Person)
 print(f"Name: {person.name}, Age: {person.age}")
 # Output: Name: Alice, Age: 30
 ```
@@ -423,8 +418,8 @@ class SomeClass2:
 
 if __name__ == "__main__":
     f = pyfory.Fory(xlang=True)
+    # Register SomeClass1 because SomeClass2.f1 is typed Any (polymorphic).
     f.register_type(SomeClass1, name="example.SomeClass1")
-    f.register_type(SomeClass2, name="example.SomeClass2")
     obj1 = SomeClass1(f1=True, f2={-1: 2})
     obj = SomeClass2(
         f1=obj1,
@@ -442,28 +437,32 @@ if __name__ == "__main__":
     )
     data = f.serialize(obj)
     # bytes can be deserialized by other languages
-    print(f.deserialize(data))
+    print(f.deserialize(data, SomeClass2))
 ```
 
 ### Shared and circular references
 
 ```python
-from typing import Dict
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Dict, Optional
 import pyfory
 
+@dataclass
 class SomeClass:
-    f1: "SomeClass"
-    f2: Dict[str, str]
-    f3: Dict[str, str]
+    f1: Optional["SomeClass"] = pyfory.field(default=None, ref=True, nullable=True)
+    f2: Dict[str, str] = pyfory.field(default_factory=dict, ref=True)
+    f3: Dict[str, str] = pyfory.field(default_factory=dict, ref=True)
 
 fory = pyfory.Fory(xlang=True, ref=True)
-fory.register_type(SomeClass, name="example.SomeClass")
-obj = SomeClass()
-obj.f2 = {"k1": "v1", "k2": "v2"}
-obj.f1, obj.f3 = obj, obj.f2
+shared = {"k1": "v1", "k2": "v2"}
+obj = SomeClass(f2=shared, f3=shared)
+obj.f1 = obj
 data = fory.serialize(obj)
 # bytes can be deserialized by other languages
-print(fory.deserialize(data))
+restored = fory.deserialize(data, SomeClass)
+assert restored.f1 is restored
+assert restored.f2 is restored.f3
 ```
 
 ## Related Topics

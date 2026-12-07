@@ -85,7 +85,7 @@ must match the corresponding target property.
 - Reuse an existing field ID for a different field.
 - Change a field's type to an incompatible type or to a scalar type that cannot represent the peer
   values exactly.
-- Change the registration identity (`id` or `name`) of a type after messages are in production.
+- Change a registered wire identity (`id` or `name`) used by dynamic or untyped readers after messages are in production.
 - Change a field's logical meaning without changing its ID.
 - Introduce field hiding that leaves both an ancestor and child storage slot;
   generation rejects this shape because both slots cannot be addressed
@@ -96,7 +96,7 @@ must match the corresponding target property.
 Evolution only works when **all** peers that exchange messages agree on:
 
 1. The same `compatible` setting.
-2. The same type registration identity (numeric ID or `name`).
+2. Matching declared target types—or, for dynamic/untyped cross-peer reads, the same wire registration identity (numeric ID or `name`).
 3. The logical meaning of field IDs.
 
 Test rolling-upgrade scenarios with real round trips before deploying.

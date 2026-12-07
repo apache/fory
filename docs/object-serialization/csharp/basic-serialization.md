@@ -23,7 +23,7 @@ This page covers typed serialization APIs in the default xlang mode for Apache F
 
 ## Object Graph Serialization
 
-Use `[ForyStruct]` on your classes/structs and register them before use.
+Use `[ForyStruct]` on your classes or structs and serialize them directly with declared types. Wire-identity registration is not required for typed `Serialize<T>` / `Deserialize<T>`.
 
 ```csharp
 using Apache.Fory;
@@ -46,8 +46,6 @@ public sealed class Person
 }
 
 Fory fory = Fory.Builder().Build();
-fory.Register<Address>(100);
-fory.Register<Person>(101);
 
 Person person = new()
 {
@@ -92,11 +90,15 @@ carry `[ForyField]` on the class that declares them. Abstract annotated bases
 publish schema information for concrete descendants but are not registered or
 serialized as roots.
 
-The concrete derived type is still registered once:
+Serialize and deserialize the concrete derived type directly:
 
 ```csharp
-fory.Register<User>(102);
+User user = new() { Name = "Alice" };
+byte[] payload = fory.Serialize(user);
+User decoded = fory.Deserialize<User>(payload);
 ```
+
+If `User` appears in dynamic `object?` payloads or untyped cross-peer reads, register the concrete derived type once (`fory.Register<User>(102);`).
 
 For a base class from an unmodifiable package, declare its fields explicitly as
 described in [External Types](external-types.md).
@@ -119,7 +121,7 @@ MyType decoded = fory.Deserialize<MyType>(span);
 
 ## Dynamic Payloads via Generic Object API
 
-When the compile-time type is unknown or heterogeneous, use the generic API with `object?`.
+When the compile-time type is unknown or heterogeneous, use the generic API with `object?`. Built-in primitives and collections work automatically, while user-defined types carried inside `object?` roots, fields, or dynamic containers must be registered before the first root operation.
 
 ```csharp
 Dictionary<object, object?> value = new()
@@ -155,9 +157,9 @@ fory.Serialize<object?>(dynamicWriter, value);
 ## Notes
 
 - Reuse the same `Fory` or `ThreadSafeFory` instance for better performance.
-- Primitive types and collections do not require user registration.
-- Register user types handled by `[ForyStruct]`, `[ForyEnum]`, `[ForyUnion]`,
-  external structural serializers, or custom serializers explicitly.
+- Built-in types, `[ForyStruct]` types (including class inheritance and external structural targets), enums, `[ForyUnion]` / `Union2<...>` types, and generic containers work with `Serialize<T>` / `Deserialize<T>` without calling `Register`.
+- Register user types explicitly when using dynamic `object?` roots, fields, or collections, cross-peer untyped deserialization, `[ForyUnion]` unknown cases with dynamic user payloads, or custom `Serializer<T>` implementations.
+- Registration freezes permanently on the first root serialization or deserialization call on a `Fory` or `ThreadSafeFory` instance.
 
 ## Cross-Language Interoperability
 
@@ -176,7 +178,9 @@ Fory fory = Fory.Builder()
     .Build();
 ```
 
-### Register with Stable IDs
+### Declared-Type Cross-Language Serialization
+
+When each peer serializes and deserializes with a concrete declared target type, no wire-identity registration is required:
 
 ```csharp
 [ForyStruct]
@@ -186,30 +190,36 @@ public sealed class Person
     public int Age { get; set; }
 }
 
-Fory fory = Fory.Builder()
-    .Build();
+Fory fory = Fory.Builder().Build();
+Person person = new() { Name = "Alice", Age = 30 };
+byte[] payload = fory.Serialize(person);
+Person decoded = fory.Deserialize<Person>(payload);
+```
 
+### Register for Dynamic Cross-Peer Reads
+
+Register matching numeric IDs or names across peers when any peer deserializes dynamically without a declared target type:
+
+```csharp
+Fory fory = Fory.Builder().Build();
 fory.Register<Person>(100);
 ```
 
-Use the same ID mapping on all languages.
-
-Third-party classes, structs, and enums can use
-[external-type serialization](external-types.md). Register the target type,
-not its local serializer declaration, with the same ID or name used by the
-other language peers.
-
-### Register by Name
+Name-based registration works the same way across peers:
 
 ```csharp
 fory.Register<Person>("com.example.Person");
 ```
+
+Third-party classes, structs, and enums can use
+[external-type serialization](external-types.md). When registering them for dynamic cross-peer reads, register the target type—not its local serializer declaration—with the same ID or name used by the other language peers.
 
 ### Xlang Example
 
 #### C# (Serializer)
 
 ```csharp
+Fory fory = Fory.Builder().Build();
 Person person = new() { Name = "Alice", Age = 30 };
 byte[] payload = fory.Serialize(person);
 ```
@@ -218,12 +228,10 @@ byte[] payload = fory.Serialize(person);
 
 ```java
 Fory fory = Fory.builder()
-        .withXlang(true)
-        .withRefTracking(true)
+    .withXlang(true)
     .build();
 
-fory.register(Person.class, 100);
-Person value = (Person) fory.deserialize(payloadFromCSharp);
+Person value = fory.deserialize(payloadFromCSharp, Person.class);
 ```
 
 #### Python (Deserializer)
@@ -231,10 +239,11 @@ Person value = (Person) fory.deserialize(payloadFromCSharp);
 ```python
 import pyfory
 
-fory = pyfory.Fory(xlang=True, ref=True)
-fory.register_type(Person, type_id=100)
-value = fory.deserialize(payload_from_csharp)
+fory = pyfory.Fory(xlang=True)
+value = fory.deserialize(payload_from_csharp, Person)
 ```
+
+For untyped deserialization on Java or Python (`fory.deserialize(bytes)` without a target type), register `Person` with the same ID or name on both peers before serializing.
 
 ### Type Mapping Reference
 
@@ -266,10 +275,9 @@ C# `List<T>` maps to Fory `list<T>`. Use the schema marker
 
 ### Interoperability Best Practices
 
-1. Keep type IDs stable and documented.
-2. Keep compatible mode enabled for rolling upgrades.
-3. Register all user types on both read/write peers.
-4. Validate integration with real payload round trips.
+1. Keep compatible mode enabled for rolling upgrades.
+2. Prefer declared target types on both peers; register stable type IDs or names when any peer deserializes dynamically.
+3. Validate integration with real payload round trips.
 
 ### Related Guides
 

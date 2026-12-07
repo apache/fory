@@ -95,39 +95,46 @@ Use the Fory core module name when Fory is on the module path:
 
 Note that Fory creation is not cheap, the **Fory instances should be reused between serializations** instead of creating it every time. You should keep Fory as a static global variable, or instance variable of some singleton object or limited objects.
 
+`Fory.builder().build()` defaults to `xlang=true`, `compatible=true`, `requireClassRegistration=true`, and `trackingRef=false`. Plain data classes can be serialized and deserialized without registration when you pass a target `Class<T>` or `TypeRef<T>` to `deserialize(...)`.
+
 #### Single-Thread Usage
 
 ```java
-import java.util.List;
 import java.util.Arrays;
-
-import org.apache.fory.*;
-import org.apache.fory.config.*;
+import java.util.List;
+import org.apache.fory.Fory;
+import org.apache.fory.reflect.TypeRef;
 
 public class Example {
   public static void main(String[] args) {
     SomeClass object = new SomeClass();
-    // Note that Fory instances should be reused between
-    // multiple serializations of different objects.
+    // Reuse Fory instances across multiple serializations.
     Fory fory = Fory.builder()
       .withXlang(true)
-      .requireClassRegistration(true)
       .build();
-    // Registering types can reduce class name serialization overhead, but not mandatory.
-    // If class registration enabled, all custom types must be registered.
-    // Registration order must be consistent if id is not specified
-    fory.register(SomeClass.class);
+
     byte[] bytes = fory.serialize(object);
-    System.out.println(fory.deserialize(bytes));
+    SomeClass decoded = fory.deserialize(bytes, SomeClass.class);
+    System.out.println(decoded);
+
+    // Use TypeRef for generic root types
+    byte[] listBytes = fory.serialize(Arrays.asList(object));
+    List<SomeClass> decodedList = fory.deserialize(listBytes, new TypeRef<List<SomeClass>>() {});
+    System.out.println(decodedList);
   }
 }
 ```
 
+Registration is only required when you use polymorphic fields (`Object`, interfaces, abstract classes,
+or `@ForyField(dynamic = ForyField.Dynamic.TRUE)`), untyped deserialization (`fory.deserialize(bytes)`),
+custom serializers, native-mode non-plain-data classes, or GraalVM Native Image AOT compilation. See
+[Type Registration](type-registration.md) for details.
+
 #### Multi-Thread Usage
 
 ```java
-import org.apache.fory.*;
-import org.apache.fory.config.*;
+import org.apache.fory.Fory;
+import org.apache.fory.ThreadSafeFory;
 
 public class Example {
   public static void main(String[] args) {
@@ -135,9 +142,9 @@ public class Example {
     ThreadSafeFory fory = Fory.builder()
       .withXlang(true)
       .buildThreadSafeFory();
-    fory.register(SomeClass.class, 1);
     byte[] bytes = fory.serialize(object);
-    System.out.println(fory.deserialize(bytes));
+    SomeClass decoded = fory.deserialize(bytes, SomeClass.class);
+    System.out.println(decoded);
   }
 }
 ```
@@ -145,22 +152,19 @@ public class Example {
 #### Fory Instance Reuse Pattern
 
 ```java
-import org.apache.fory.*;
-import org.apache.fory.config.*;
+import org.apache.fory.Fory;
+import org.apache.fory.ThreadSafeFory;
 
 public class Example {
   private static final ThreadSafeFory fory = Fory.builder()
     .withXlang(true)
     .buildThreadSafeFory();
 
-  static {
-    fory.register(SomeClass.class, 1);
-  }
-
   public static void main(String[] args) {
     SomeClass object = new SomeClass();
     byte[] bytes = fory.serialize(object);
-    System.out.println(fory.deserialize(bytes));
+    SomeClass decoded = fory.deserialize(bytes, SomeClass.class);
+    System.out.println(decoded);
   }
 }
 ```
@@ -201,9 +205,9 @@ platform thread, or when you want to pin that choice regardless of JDK version:
 ThreadSafeFory fory = Fory.builder()
   .withXlang(true)
   .buildThreadLocalFory();
-fory.register(SomeClass.class, 1);
 byte[] bytes = fory.serialize(object);
-System.out.println(fory.deserialize(bytes));
+SomeClass decoded = fory.deserialize(bytes, SomeClass.class);
+System.out.println(decoded);
 ```
 
 #### `buildThreadSafeForyPool`

@@ -50,30 +50,44 @@ import pyfory
 fory = pyfory.Fory(xlang=False, ref=False, strict=True)
 ```
 
-Keep `strict=True` for registered, trusted type surfaces. Use `strict=False` only when native-mode
-payloads need dynamic Python types such as functions, local classes, or objects reconstructed by
-reduction hooks.
+Keep `strict=True` for declared-type (`target_type`) and registered type surfaces. Plain
+`@dataclass` classes, `enum.Enum` subclasses, and typed containers deserialize via
+`loads(data, target_type)` without registration even with `strict=True`. Use `strict=False` only
+when trusted native-mode payloads need dynamic Python types such as functions, local classes, or
+objects reconstructed by reduction hooks.
 
 ## Common Usage
 
+With `strict=True`, pass `target_type` for dataclasses without registration:
+
 ```python
-import pyfory
-
-fory = pyfory.Fory(xlang=False, ref=True, strict=False)
-
-data = fory.dumps({"name": "Alice", "age": 30, "scores": [95, 87, 92]})
-print(fory.loads(data))
-
 from dataclasses import dataclass
+import pyfory
 
 @dataclass
 class Person:
     name: str
     age: int
 
+fory = pyfory.Fory(xlang=False, strict=True)
+
+data = fory.dumps({"name": "Alice", "age": 30, "scores": [95, 87, 92]})
+print(fory.loads(data))
+
 person = Person("Bob", 25)
 data = fory.dumps(person)
-print(fory.loads(data))  # Person(name='Bob', age=25)
+print(fory.loads(data, Person))  # Person(name='Bob', age=25)
+```
+
+For trusted pickle/cloudpickle-style untyped workloads (including arbitrary classes, functions, and
+reduction hooks), set `strict=False` (ideally with a `DeserializationPolicy`):
+
+```python
+import pyfory
+
+fory = pyfory.Fory(xlang=False, ref=True, strict=False)
+data = fory.dumps({"name": "Alice", "age": 30})
+print(fory.loads(data))
 ```
 
 Use `dumps`/`loads` for pickle-style APIs, or `serialize`/`deserialize` when matching the xlang
@@ -155,7 +169,7 @@ Native mode can reconstruct Python objects that execute import and construction 
 deserialization. Treat untrusted native-mode bytes the same way you would treat untrusted pickle
 bytes.
 
-- Keep `strict=True` when deserializing data that should contain only registered or built-in types.
+- Keep `strict=True` when deserializing data that should contain only built-in types, declared dataclasses/enums/containers, or registered application types.
 - Use `strict=False` only for trusted payloads that require dynamic Python classes or functions.
 - Provide a `policy=` deserialization policy when dynamic types are required but the accepted type
   surface should still be restricted.
@@ -237,8 +251,9 @@ print(f"Pickle: {timeit.timeit(lambda: pickle.dumps(obj), number=1000):.3f}s")
 
 ### Another language cannot read the payload
 
-The writer is using native serialization. Rebuild it with `xlang=True`, register portable schemas
-on every peer, and avoid Python-only values such as lambdas or local classes.
+The writer is using native serialization. Rebuild it with `xlang=True`, pass the expected target
+type on each peer (or register matching IDs/names for untyped or polymorphic reads), and avoid
+Python-only values such as lambdas or local classes.
 
 ### A dynamic class or function fails to deserialize
 

@@ -41,28 +41,32 @@ Fory fory = Fory.builder()
 
 ## Using Wrong API for Deserialization
 
-Use `serialize` with one of the `deserialize` overloads:
+Use `serialize` with the matching `deserialize` overload:
 
-| Serialization API | Deserialization API |
-| ----------------- | ------------------- |
-| `Fory#serialize`  | `Fory#deserialize`  |
+| Serialization API | Deserialization API                                                                                                                                                                                            |
+| ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Fory#serialize`  | `Fory#deserialize(bytes, Class<T>)` / `Fory#deserialize(bytes, TypeRef<T>)` (declared-type, no registration required for plain data classes) or `Fory#deserialize(bytes)` (untyped, requires registered types) |
 
 **Wrong usage example:**
 
 ```java
-// Wrong: deserialize with an incompatible target class
+// Wrong when withCompatible(false) is set or schemas are incompatible
 byte[] bytes = fory.serialize(struct1);
-Struct2 result = fory.deserialize(bytes, Struct2.class);  // May throw ClassCastException
+IncompatibleStruct result = fory.deserialize(bytes, IncompatibleStruct.class);
 ```
 
 **Correct usage:**
 
 ```java
+// Recommended: declared-type deserialization (works without registration for plain data classes)
 byte[] bytes = fory.serialize(object);
-Object result = fory.deserialize(bytes);
+MyClass typedResult = fory.deserialize(bytes, MyClass.class);
 
-byte[] typedBytes = fory.serialize(object);
-MyClass typedResult = fory.deserialize(typedBytes, MyClass.class);
+// Generic root types
+List<MyClass> listResult = fory.deserialize(listBytes, new TypeRef<List<MyClass>>() {});
+
+// Untyped deserialization (requires registered types when requireClassRegistration(true) is enabled)
+Object untypedResult = fory.deserialize(registeredBytes);
 ```
 
 ## Deserialize POJO into Another Type
@@ -140,15 +144,43 @@ deserialization.
 
 ### "Class not registered"
 
-**Cause**: Class registration is required but the class wasn't registered.
+**Cause**: With `requireClassRegistration(true)` (the default), the operation requires an explicit
+registration because:
 
-**Solution**: Register the class before serialization:
+- You used untyped deserialization (`deserialize(bytes)`, `deserialize(bytes, Object.class)`,
+  `deserialize(ByteBuffer)`, or out-of-band `deserialize(bytes, buffers)`) on an unregistered class.
+- A field or element is polymorphic (`Object`, an interface, an abstract class, or
+  `@ForyField(dynamic = ForyField.Dynamic.TRUE)`) and holds an unregistered concrete class.
+- In native mode (`withXlang(false)`), the class is not a plain data class (`Throwable`,
+  `Externalizable`, custom `writeObject`/`readObject`/`writeReplace`/`readResolve`, custom
+  `Collection`/`Map` subclass, or non-allowlisted JDK class).
+
+**Solution**:
+
+- For plain data classes with a known target type, pass the concrete target type directly:
 
 ```java
-fory.register(MyClass.class);
-// or with explicit ID
-fory.register(MyClass.class, 100);
+MyClass result = fory.deserialize(bytes, MyClass.class);
 ```
+
+- For polymorphic fields, untyped reads, custom serializers, or native non-plain-data classes,
+  register the class before the first root `serialize`, `deserialize`, or `copy` call:
+
+```java
+fory.register(MyClass.class, 100);
+// or register by name
+fory.register(MyClass.class, "example.MyClass");
+```
+
+### Registration Fails After First Use
+
+**Cause**: Calling `register(...)`, `registerSerializer(...)`, or `registerSerializerAndType(...)`
+after the first root `serialize`, `deserialize`, or `copy` call on a `Fory` or `ThreadSafeFory`
+instance. Starting any root operation permanently freezes that instance's registry, even if the
+operation fails.
+
+**Solution**: Complete all type and serializer registrations during startup before executing any
+root operation, or create a new `Fory` instance.
 
 ### "ClassNotCompatibleException"
 
@@ -234,7 +266,7 @@ Fory fory = Fory.builder()
 
 - Enable compression: `.withIntCompressed(true)`, `.withLongCompressed(true)`
 - Use compatible mode only when needed
-- Register classes to avoid class name serialization
+- For registered/polymorphic types, prefer numeric ID registration over name registration to minimize type metadata size
 
 ## Debugging Tips
 
