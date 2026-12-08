@@ -146,7 +146,7 @@ jobs:
           python3 ci/release.py build -v "$VERSION" --rc-tag "$RC_TAG"
 
       - name: Upload source release to ATR
-        uses: apache/tooling-actions/upload-to-atr@43a38c48536aaf8f29c58aed22d7ac9f170eced7
+        uses: apache/tooling-actions/upload-to-atr@526e3c794e47ba6d24d0263346261ef29c530714
         with:
           project: fory
           version: ${{ needs.validate.outputs.version }}
