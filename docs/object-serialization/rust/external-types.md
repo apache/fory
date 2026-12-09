@@ -145,10 +145,10 @@ Native struct-style enums work with both compatible and schema-consistent
 native serialization.
 
 An xlang union case can carry at most one alternative value. Consequently, a
-multi-field tuple or named Rust variant is native-only. Registering a serializer
-for such an enum while `xlang = true` returns an error before registration is
-published. Fory does not discard fields, synthesize hidden variant structs, or
-silently encode the type as EXT.
+multi-field tuple or named Rust variant is native-only. Using or registering a
+serializer for such an enum while `xlang = true` returns an error. Fory does not
+discard fields, synthesize hidden variant structs, or silently encode the type
+as EXT.
 
 ## Custom serializers
 
@@ -264,7 +264,10 @@ struct SharedUsers {
 ```
 
 `#[fory(list(element(with = UserSerializer)))]` is also supported on these
-slice fields. Register `UserSerializer` before the first root operation.
+slice fields. Concrete static fields and roots work without registration;
+register `UserSerializer` before the first root operation only when
+`third_party::User` also appears behind dynamic carriers or untyped cross-peer
+reads.
 
 In a non-skipped derived field, keep every carrier constructor's canonical name
 visible, optionally with its module path. This applies both to the field's Rust
@@ -366,9 +369,9 @@ or mirror value is passed at runtime.
 For a container root, compose the corresponding Fory-owned carrier serializer:
 
 ```rust
-use fory::VecSerializer;
+use fory::{Fory, VecSerializer};
 
-fory.register::<UserSerializer>(100)?;
+let fory = Fory::default();
 
 let users: Vec<third_party::User> = load_users();
 let bytes =
@@ -378,8 +381,10 @@ let decoded: Vec<third_party::User> =
 ```
 
 `VecSerializer<UserSerializer>` targets `Vec<third_party::User>` and keeps the
-normal LIST format. Register selected external structural serializers such as
-`UserSerializer`; do not register the carrier serializer itself.
+normal LIST format. Concrete root and field uses work without registration. When
+registering for dynamic dispatch or explicit wire identities, register external
+structural or custom serializers such as `UserSerializer`; never register a
+carrier serializer itself.
 
 Map keys, map values, and nested containers compose recursively:
 
@@ -475,8 +480,15 @@ matching `#[fory(with = UserSerializer)]`.
 
 ## Registration
 
-Structural and custom serializers use the existing registration categories.
-Choose one identity style for each serializer.
+External structural and custom serializers work **without registration** when
+selected statically at concrete roots (`*_with::<S>`) or fields
+(`#[fory(with = S)]`, `list`, `map`, `tuple`).
+
+Registration is required when an external target appears behind dynamic carriers
+(`Box<dyn Any>`, `Rc<dyn Any>`, `Arc<dyn Any + Send + Sync>`, `dyn Trait`, or
+`UnknownCase`) or untyped cross-peer reads, or when you want an explicit wire ID
+or name. Structural and custom serializers use the standard registration
+categories; choose one identity style for each serializer.
 
 Numeric registration:
 
@@ -499,9 +511,11 @@ fory.register_serializer_by_name::<UuidSerializer>("example.Uuid")?;
 Registration associates the wire identity with the serializer's target. One
 `Fory` instance accepts only one registered dynamic serializer for a given
 target. Registering it does not replace an ordinary static serializer or
-implicitly select it for an unannotated field or root. Complete registration
-before the first serialization operation. Register each structural or custom
-external child; never register a carrier serializer.
+implicitly select it for an unannotated field or root. Complete all
+registrations before the first root `serialize` or `deserialize` call
+(registration freezes permanently on first use, even if the operation fails).
+Register each structural or custom external child needed for dynamic dispatch;
+never register a carrier serializer.
 
 Carrier composition does not make the entire container a dynamic `Any` target.
 If the exact whole container must participate in erased dynamic dispatch,

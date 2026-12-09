@@ -1814,7 +1814,7 @@ public sealed partial class ForyModelGenerator
 
     private static bool CanValidateInlineTypeInfo(uint typeId)
     {
-        return typeId is > 0 and <= 24 or >= 36 and <= 56;
+        return typeId is > 0 and <= 24 or >= 38 and <= 58;
     }
 
     private static FieldCodecModel NonNullableCodec(FieldCodecModel codec)
@@ -1934,20 +1934,20 @@ public sealed partial class ForyModelGenerator
     {
         return typeId switch
         {
-            41 => "byte",
-            43 => "bool",
-            44 => "sbyte",
-            45 => "short",
-            46 => "int",
-            47 => "long",
-            48 => "byte",
-            49 => "ushort",
-            50 => "uint",
-            51 => "ulong",
-            53 => "global::System.Half",
-            54 => "global::Apache.Fory.BFloat16",
-            55 => "float",
-            56 => "double",
+            43 => "byte",
+            45 => "bool",
+            46 => "sbyte",
+            47 => "short",
+            48 => "int",
+            49 => "long",
+            50 => "byte",
+            51 => "ushort",
+            52 => "uint",
+            53 => "ulong",
+            55 => "global::System.Half",
+            56 => "global::Apache.Fory.BFloat16",
+            57 => "float",
+            58 => "double",
             _ => throw new InvalidOperationException($"unsupported packed array type id {typeId}"),
         };
     }
@@ -1956,10 +1956,10 @@ public sealed partial class ForyModelGenerator
     {
         return typeId switch
         {
-            41 or 43 or 44 or 48 => 1,
-            45 or 49 or 53 or 54 => 2,
-            46 or 50 or 55 => 4,
-            47 or 51 or 56 => 8,
+            43 or 45 or 46 or 50 => 1,
+            47 or 51 or 55 or 56 => 2,
+            48 or 52 or 57 => 4,
+            49 or 53 or 58 => 8,
             _ => throw new InvalidOperationException($"unsupported packed array type id {typeId}"),
         };
     }
@@ -1968,20 +1968,20 @@ public sealed partial class ForyModelGenerator
     {
         return typeId switch
         {
-            41 => 9,
-            43 => 1,
-            44 => 2,
-            45 => 3,
-            46 => 4,
-            47 => 6,
-            48 => 9,
-            49 => 10,
-            50 => 11,
-            51 => 13,
-            53 => 17,
-            54 => 18,
-            55 => 19,
-            56 => 20,
+            43 => 9,
+            45 => 1,
+            46 => 2,
+            47 => 3,
+            48 => 4,
+            49 => 6,
+            50 => 9,
+            51 => 10,
+            52 => 11,
+            53 => 13,
+            55 => 17,
+            56 => 18,
+            57 => 19,
+            58 => 20,
             _ => throw new InvalidOperationException($"unsupported packed array type id {typeId}"),
         };
     }
@@ -2274,7 +2274,7 @@ public sealed partial class ForyModelGenerator
         // Known acyclic generated types have a compile-time finite owner depth. Keep the runtime
         // guard for recursive graphs and for unknown serializers whose recursion cannot be proven.
         return member.DynamicAnyKind == DynamicAnyKind.None &&
-               (member.Classification.TypeId is >= 22 and <= 24 or >= 27 and <= 35) &&
+               (member.Classification.TypeId is >= 22 and <= 24 or >= 28 and <= 37) &&
                DeclaredTypeMayRecurse(member);
     }
 
@@ -2474,7 +2474,7 @@ public sealed partial class ForyModelGenerator
 
     private static bool IsCompatibleScalarTypeId(uint typeId)
     {
-        return typeId is >= 1 and <= 15 or >= 17 and <= 21 or 40;
+        return typeId is >= 1 and <= 15 or >= 17 and <= 21 or 42;
     }
 
     private static string StripNullableForTypeOf(string typeName)
@@ -2812,7 +2812,7 @@ public sealed partial class ForyModelGenerator
 
         return typeId switch
         {
-            0 or 25 or 26 or 27 or 28 or 29 or 30 or 31 or 32 or 33 or 34 or 35 => 0,
+            0 or >= 25 and <= 37 => 0,
             _ => typeId,
         };
     }
@@ -2847,8 +2847,14 @@ public sealed partial class ForyModelGenerator
             case "global::Apache.Fory.TypeId.Enum":
                 typeId = 25;
                 return true;
+            case "global::Apache.Fory.TypeId.Struct":
+                typeId = 28;
+                return true;
+            case "global::Apache.Fory.TypeId.CompatibleStruct":
+                typeId = 31;
+                return true;
             case "global::Apache.Fory.TypeId.Union":
-                typeId = 33;
+                typeId = 35;
                 return true;
             default:
                 typeId = 0;

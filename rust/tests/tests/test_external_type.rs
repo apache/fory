@@ -1216,9 +1216,10 @@ fn empty_carriers_skip_children() {
     roundtrip::<OptionSerializer<UserSerializer>>(&fory, &None);
     roundtrip::<RcWeakSerializer<UserSerializer>>(&fory, &RcWeak::new());
     roundtrip::<ArcWeakSerializer<UserSerializer>>(&fory, &ArcWeak::new());
-    assert!(fory
-        .serialize_with::<VecSerializer<UserSerializer>>(&vec![user("Ada", 37)])
-        .is_err());
+    // Fory 2.0 supports unregistered concrete serializers via UNBOUND wire identity.
+    roundtrip::<VecSerializer<UserSerializer>>(&fory, &vec![user("Ada", 37)]);
+    let any_user: Box<dyn Any> = Box::new(user("Ada", 37));
+    assert!(fory.serialize(&any_user).is_err());
 }
 
 #[test]
@@ -2220,9 +2221,18 @@ fn registration_conflicts_are_atomic() {
 
     let mut mismatch = Fory::builder().xlang(false).compatible(false).build();
     mismatch.register::<OtherUserSerializer>(605).unwrap();
-    assert!(mismatch
+    // Registering a second provider for the same target still fails atomically.
+    assert!(mismatch.register::<UserSerializer>(606).is_err());
+    // Explicit unregistered UserSerializer emits UNBOUND wire identity without disturbing
+    // OtherUserSerializer's registered target binding.
+    let bytes = mismatch
         .serialize_with::<UserSerializer>(&user("Ada", 37))
-        .is_err());
+        .unwrap();
+    assert_eq!(bytes[2], fory_core::TypeId::STRUCT as u8);
+    assert_eq!(
+        mismatch.deserialize_with::<UserSerializer>(&bytes).unwrap(),
+        user("Ada", 37)
+    );
 }
 
 #[test]

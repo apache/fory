@@ -129,7 +129,8 @@ union Wrapper {
 
 ### Type ID Behavior
 
-- Explicit `[id=...]` values are used directly by generated module installation or registration helpers.
+- Statically typed reads using generated models or `toBytes`/`fromBytes` helpers work without global wire ID or name registration (language targets without reflection still bind their generated library module without a wire ID or name).
+- Explicit `[id=...]` values are used directly by generated module installation or registration helpers for dynamic, polymorphic, or untyped deserialization.
 - When type IDs are omitted, generated code uses computed numeric IDs (see `auto_id.*` outputs).
 - If `option enable_auto_type_id = false;` is set, generated module installation or registration helpers use name-based APIs instead of numeric IDs.
 

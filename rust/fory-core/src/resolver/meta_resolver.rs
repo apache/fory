@@ -18,8 +18,8 @@
 use crate::buffer::{Reader, Writer};
 use crate::config::Config;
 use crate::error::Error;
-use crate::meta::TypeMeta;
-use crate::resolver::type_resolver::NO_USER_TYPE_ID;
+use crate::meta::{is_isomorphic_to_local, IdentityKind, TypeMeta};
+use crate::resolver::type_resolver::{LocalTypeSlot, NO_TYPE_INDEX};
 use crate::resolver::{TypeInfo, TypeResolver};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -28,23 +28,33 @@ use std::rc::Rc;
 /// Uses the streaming protocol:
 /// - (index << 1) | 0 for new type definition (followed by TypeMeta bytes)
 /// - (index << 1) | 1 for reference to previously written type
-#[derive(Default)]
 pub struct MetaWriterResolver {
-    // Provider and target indexes share one Rc<TypeInfo>; pointer identity keeps
-    // their streaming metadata references in one sequence without probing maps.
+    // Fallback map for TypeInfos without a local type_index (e.g., named enum variants or EXT).
     type_info_index_map: HashMap<*const TypeInfo, usize>,
-    type_index_index_map: Vec<usize>,
+    // O(1) generation-stamped table indexed by StructSerializer::type_index().
+    // Each entry packs `(generation << 32) | written_index` so `reset()` is O(1) with no loop.
+    type_index_entries: Vec<u64>,
+    generation: u32,
     next_index: usize,
+}
+
+impl Default for MetaWriterResolver {
+    fn default() -> Self {
+        Self {
+            type_info_index_map: HashMap::new(),
+            type_index_entries: Vec::new(),
+            generation: 1,
+            next_index: 0,
+        }
+    }
 }
 
 const MIN_REMOTE_TYPE_META_VERSIONS: u64 = 8192;
 const MAX_REMOTE_TYPE_META_KEYS: usize = 8192;
-const NO_WRITTEN_TYPE_INDEX: usize = usize::MAX;
 
 #[allow(dead_code)]
 impl MetaWriterResolver {
     /// Write type meta inline using streaming protocol.
-    /// Returns the index assigned to this type.
     #[inline(always)]
     pub fn write_type_meta(
         &mut self,
@@ -62,6 +72,11 @@ impl MetaWriterResolver {
         writer: &mut Writer,
         type_info: &Rc<TypeInfo>,
     ) -> Result<(), Error> {
+        let type_index = type_info.type_index();
+        if type_index != NO_TYPE_INDEX {
+            self.write_type_meta_by_index(writer, type_index, type_info.as_ref());
+            return Ok(());
+        }
         let identity = Rc::as_ptr(type_info);
         match self.type_info_index_map.get(&identity) {
             Some(&index) => {
@@ -74,48 +89,82 @@ impl MetaWriterResolver {
                 self.next_index += 1;
                 writer.write_var_u32((index as u32) << 1);
                 self.type_info_index_map.insert(identity, index);
-                let type_def = type_info.get_type_def();
-                writer.write_bytes(&type_def);
+                writer.write_bytes(type_info.get_type_def_slice());
             }
         }
         Ok(())
     }
 
-    /// Write type meta by generated struct type index, avoiding Rust TypeId hash lookup.
+    /// Write type meta by process-unique type index using an O(1) generation-stamped table.
     #[inline(always)]
-    pub fn write_type_meta_fast(
+    pub(crate) fn write_type_meta_by_index(
         &mut self,
         writer: &mut Writer,
-        type_id: std::any::TypeId,
         type_index: u32,
-        type_resolver: &TypeResolver,
-    ) -> Result<(), Error> {
-        let type_index = type_index as usize;
-        if let Some(&index) = self.type_index_index_map.get(type_index) {
-            if index != NO_WRITTEN_TYPE_INDEX {
-                writer.write_var_u32(((index as u32) << 1) | 1);
-                return Ok(());
+        type_info: &TypeInfo,
+    ) {
+        let idx = type_index as usize;
+        let generation = self.generation;
+        if let Some(entry) = self.type_index_entries.get_mut(idx) {
+            let value = *entry;
+            if (value >> 32) as u32 == generation {
+                let marker = ((value as u32) << 1) | 1;
+                if marker < 0x80 {
+                    writer.write_u8(marker as u8);
+                } else {
+                    writer.write_var_u32(marker);
+                }
+                return;
             }
+            let index = self.next_index;
+            self.next_index = index + 1;
+            *entry = ((generation as u64) << 32) | (index as u64);
+            let marker = (index as u32) << 1;
+            if marker < 0x80 {
+                writer.write_u8(marker as u8);
+            } else {
+                writer.write_var_u32(marker);
+            }
+            writer.write_bytes(type_info.get_type_def_slice());
+            return;
         }
+        self.write_type_meta_by_index_grow(writer, idx, type_info);
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn write_type_meta_by_index_grow(
+        &mut self,
+        writer: &mut Writer,
+        idx: usize,
+        type_info: &TypeInfo,
+    ) {
         let index = self.next_index;
-        self.next_index += 1;
+        self.next_index = index + 1;
+        self.type_index_entries.resize(idx + 1, 0);
+        self.type_index_entries[idx] = ((self.generation as u64) << 32) | (index as u64);
         writer.write_var_u32((index as u32) << 1);
-        if type_index >= self.type_index_index_map.len() {
-            self.type_index_index_map
-                .resize(type_index + 1, NO_WRITTEN_TYPE_INDEX);
-        }
-        self.type_index_index_map[type_index] = index;
-        let type_meta = type_resolver.get_type_meta_by_index_ref(&type_id, type_index as u32)?;
-        writer.write_bytes(type_meta.get_bytes());
-        Ok(())
+        writer.write_bytes(type_info.get_type_def_slice());
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reset_generation_overflow(&mut self) {
+        self.type_index_entries.fill(0);
+        self.generation = 1;
     }
 
     #[inline(always)]
     pub fn reset(&mut self) {
-        self.type_info_index_map.clear();
-        self.type_index_index_map.clear();
+        if !self.type_info_index_map.is_empty() {
+            self.type_info_index_map.clear();
+        }
         self.next_index = 0;
+        let next_gen = self.generation.wrapping_add(1);
+        self.generation = next_gen;
+        if next_gen == 0 {
+            self.reset_generation_overflow();
+        }
     }
 }
 
@@ -326,6 +375,352 @@ impl MetaReaderResolver {
         ))
     }
 
+    /// L0/L1/L2 decoupled compatible struct metadata read for a concrete local target slot.
+    ///
+    /// Returns `Ok(None)` when the wire schema matches the local target exactly (either L0
+    /// 52-bit header-hash hit or L2 isomorphic promotion), so the caller can invoke `read_data`
+    /// directly without cloning an `Rc<TypeInfo>` or entering compatible field dispatch.
+    /// Returns `Ok(Some(adapted_type_info))` when evolved field remapping is required.
+    #[inline(always)]
+    pub(crate) fn read_struct_meta_for_slot(
+        &mut self,
+        reader: &mut Reader,
+        type_resolver: &mut TypeResolver,
+        config: &Config,
+        type_index: u32,
+    ) -> Result<Option<Rc<TypeInfo>>, Error> {
+        let index_marker = reader.read_var_u32()?;
+        let is_ref = (index_marker & 1) == 1;
+        if is_ref {
+            let stream_idx = (index_marker >> 1) as usize;
+            let Some(wire_info) = self.reading_type_infos.get(stream_idx) else {
+                return Err(Self::missing_stream_meta(stream_idx));
+            };
+            let meta_hash = wire_info.get_type_meta_ref().get_hash();
+            let slot = type_resolver.local_slot_ref(type_index);
+            if meta_hash == slot.local_header_hash
+                && crate::type_id::is_struct_type_id(wire_info.get_type_meta_ref().get_type_id())
+            {
+                let resolved_target = wire_info.get_harness().target_type_id();
+                if resolved_target.is_none()
+                    || resolved_target == slot.type_info.get_harness().target_type_id()
+                {
+                    return Ok(None);
+                }
+            }
+            let wire_info = wire_info.clone();
+            return Self::resolve_adapted_for_slot(
+                &wire_info,
+                meta_hash,
+                type_resolver.local_slot_mut(type_index),
+                config,
+            );
+        }
+
+        let meta_header = reader.read_i64()?;
+        let meta_hash = TypeMeta::header_hash(meta_header);
+        let slot = type_resolver.local_slot_ref(type_index);
+        if meta_hash == slot.local_header_hash {
+            // L0 local hit: top-52 hash matches this target's exact local TypeMeta.
+            // Push the target-independent wire entry (stub for UNBOUND, registered info for BY_ID/BY_NAME)
+            // into reading_type_infos so stream back-refs never leak an unregistered local target.
+            TypeMeta::skip_bytes_for_validated_header(reader, meta_header)?;
+            self.reading_type_infos.push(slot.wire_type_info.clone());
+            return Ok(None);
+        }
+        self.read_struct_meta_for_slot_slow(
+            reader,
+            type_resolver,
+            config,
+            type_index,
+            meta_header,
+            meta_hash,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn missing_stream_meta(index: usize) -> Error {
+        Error::type_error(format!("TypeInfo not found for type index: {}", index))
+    }
+
+    // Compatible schema adaptation is a normal mode-specific path whenever compatible mode
+    // encounters an evolved or differently-registered peer, so keep it non-inlined without #[cold].
+    #[inline(never)]
+    fn read_struct_meta_for_slot_slow(
+        &mut self,
+        reader: &mut Reader,
+        type_resolver: &mut TypeResolver,
+        config: &Config,
+        type_index: u32,
+        meta_header: i64,
+        meta_hash: i64,
+    ) -> Result<Option<Rc<TypeInfo>>, Error> {
+        // Check L1 checked remote cache (1-slot hint then HashMap).
+        if let Some(wire_info) = self
+            .cached_type_info
+            .as_ref()
+            .filter(|_| self.cached_meta_hash == meta_hash)
+            .cloned()
+        {
+            Self::check_slot_owner(&wire_info, type_resolver.local_slot_ref(type_index))?;
+            TypeMeta::skip_bytes_for_validated_header(reader, meta_header)?;
+            self.reading_type_infos.push(wire_info.clone());
+            return Self::resolve_adapted_for_slot(
+                &wire_info,
+                meta_hash,
+                type_resolver.local_slot_mut(type_index),
+                config,
+            );
+        }
+        if let Some(wire_info) = self.parsed_type_infos.get(&meta_hash).cloned() {
+            Self::check_slot_owner(&wire_info, type_resolver.local_slot_ref(type_index))?;
+            TypeMeta::skip_bytes_for_validated_header(reader, meta_header)?;
+            self.cached_meta_hash = meta_hash;
+            self.cached_type_info = Some(wire_info.clone());
+            self.reading_type_infos.push(wire_info.clone());
+            return Self::resolve_adapted_for_slot(
+                &wire_info,
+                meta_hash,
+                type_resolver.local_slot_mut(type_index),
+                config,
+            );
+        }
+
+        // L1 miss: parse and validate wire TypeMeta.
+        let type_meta = Rc::new(TypeMeta::from_bytes_with_header(
+            reader,
+            type_resolver,
+            meta_header,
+            config.max_type_fields(),
+            config.max_type_meta_bytes(),
+        )?);
+        let wire_type_id = type_meta.get_type_id();
+        if !crate::type_id::is_struct_type_id(wire_type_id) {
+            return Err(Self::type_info_kind_mismatch(wire_type_id));
+        }
+
+        let (wire_info, exact_registered_hit) = match type_meta.identity_kind() {
+            IdentityKind::ByName => {
+                let ns = type_meta.get_namespace();
+                let name = type_meta.get_type_name();
+                if let Some(local_info) =
+                    type_resolver.get_type_info_by_name(&ns.original, &name.original)
+                {
+                    if local_info.get_type_id() == crate::TypeId::COMPATIBLE_STRUCT
+                        && local_info.get_type_meta_ref().get_hash() == meta_hash
+                    {
+                        (local_info, true)
+                    } else {
+                        let isomorphic = is_isomorphic_to_local(
+                            local_info.get_type_meta_ref().get_field_infos(),
+                            type_meta.get_field_infos(),
+                        );
+                        (
+                            Rc::new(TypeInfo::from_remote_meta_with_exact(
+                                type_meta.clone(),
+                                Some(local_info.get_harness()),
+                                Some(local_info.get_type_id() as u32),
+                                Some(local_info.get_user_type_id()),
+                                isomorphic,
+                            )),
+                            false,
+                        )
+                    }
+                } else {
+                    (
+                        Rc::new(TypeInfo::from_remote_meta(
+                            type_meta.clone(),
+                            None,
+                            None,
+                            None,
+                        )),
+                        false,
+                    )
+                }
+            }
+            IdentityKind::ById => {
+                let user_type_id = type_meta.get_user_type_id();
+                if let Some(local_info) = type_resolver.get_user_type_info_by_id(user_type_id) {
+                    if local_info.get_type_id() == crate::TypeId::COMPATIBLE_STRUCT
+                        && local_info.get_type_meta_ref().get_hash() == meta_hash
+                    {
+                        (local_info, true)
+                    } else {
+                        let isomorphic = is_isomorphic_to_local(
+                            local_info.get_type_meta_ref().get_field_infos(),
+                            type_meta.get_field_infos(),
+                        );
+                        (
+                            Rc::new(TypeInfo::from_remote_meta_with_exact(
+                                type_meta.clone(),
+                                Some(local_info.get_harness()),
+                                Some(local_info.get_type_id() as u32),
+                                Some(local_info.get_user_type_id()),
+                                isomorphic,
+                            )),
+                            false,
+                        )
+                    }
+                } else {
+                    (
+                        Rc::new(TypeInfo::from_remote_meta(
+                            type_meta.clone(),
+                            None,
+                            None,
+                            None,
+                        )),
+                        false,
+                    )
+                }
+            }
+            IdentityKind::Unbound => (
+                Rc::new(TypeInfo::from_remote_meta(
+                    type_meta.clone(),
+                    None,
+                    None,
+                    None,
+                )),
+                false,
+            ),
+        };
+
+        // Validate owner compatibility before publishing to L1/L2 or recording quota.
+        Self::check_slot_owner(&wire_info, type_resolver.local_slot_ref(type_index))?;
+
+        if exact_registered_hit {
+            self.reading_type_infos.push(wire_info);
+            return Ok(None);
+        }
+
+        // Adapt for the target slot before mutating persistent L1 cache so incompatible field
+        // schemas fail cleanly without polluting caches.
+        let adapted = Self::resolve_adapted_for_slot(
+            &wire_info,
+            meta_hash,
+            type_resolver.local_slot_mut(type_index),
+            config,
+        )?;
+
+        if let Some(key) =
+            self.type_meta_cache_key_with_target(&type_meta, Some(type_index), config)
+        {
+            self.parsed_type_infos.insert(meta_hash, wire_info.clone());
+            self.cached_meta_hash = meta_hash;
+            self.cached_type_info = Some(wire_info.clone());
+            self.record_remote_type_meta(key);
+        }
+        self.reading_type_infos.push(wire_info);
+        Ok(adapted)
+    }
+
+    #[inline(always)]
+    fn check_slot_owner(wire_info: &TypeInfo, slot: &LocalTypeSlot) -> Result<(), Error> {
+        let wire_type_id = wire_info.get_type_meta_ref().get_type_id();
+        if !crate::type_id::is_struct_type_id(wire_type_id) {
+            return Err(Self::type_info_kind_mismatch(wire_type_id));
+        }
+        let expected_target = slot
+            .type_info
+            .get_harness()
+            .target_type_id()
+            .ok_or_else(|| Error::type_error("expected TypeInfo has no concrete target"))?;
+        let resolved_target = wire_info.get_harness().target_type_id();
+        if let Some(resolved) = resolved_target {
+            if resolved != expected_target {
+                return Err(Self::type_info_owner_mismatch(
+                    Some(resolved),
+                    expected_target,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn adapt_struct_meta_for_slot(
+        &mut self,
+        wire_info: &Rc<TypeInfo>,
+        type_resolver: &mut TypeResolver,
+        config: &Config,
+        type_index: u32,
+    ) -> Result<Option<Rc<TypeInfo>>, Error> {
+        let meta_hash = wire_info.get_type_meta_ref().get_hash();
+        Self::resolve_adapted_for_slot(
+            wire_info,
+            meta_hash,
+            type_resolver.local_slot_mut(type_index),
+            config,
+        )
+    }
+
+    #[inline(never)]
+    fn resolve_adapted_for_slot(
+        wire_info: &Rc<TypeInfo>,
+        meta_hash: i64,
+        slot: &mut LocalTypeSlot,
+        config: &Config,
+    ) -> Result<Option<Rc<TypeInfo>>, Error> {
+        Self::check_slot_owner(wire_info, slot)?;
+
+        // L2 target-owned cache hit (primitive i64 linear scan).
+        if let Some(adapted) = slot.find_adapted(meta_hash) {
+            if adapted.has_exact_local_schema() {
+                return Ok(None);
+            }
+            return Ok(Some(adapted.clone()));
+        }
+
+        // If the L1 wire_info was already field-matched to this exact registered target during
+        // parse, reuse it directly without cloning/remapping its field infos.
+        let expected_target = slot.type_info.get_harness().target_type_id();
+        let adapted = if wire_info.get_harness().target_type_id() == expected_target {
+            if wire_info.has_exact_local_schema() {
+                wire_info.clone()
+            } else {
+                let local_fields = slot.type_info.get_type_meta_ref().get_field_infos();
+                let isomorphic = is_isomorphic_to_local(
+                    local_fields,
+                    wire_info.get_type_meta_ref().get_field_infos(),
+                );
+                if isomorphic {
+                    Rc::new(TypeInfo::from_remote_meta_with_exact(
+                        wire_info.get_type_meta(),
+                        Some(slot.type_info.get_harness()),
+                        Some(slot.type_info.get_type_id() as u32),
+                        Some(slot.type_info.get_user_type_id()),
+                        true,
+                    ))
+                } else {
+                    wire_info.clone()
+                }
+            }
+        } else {
+            // Wire info is UNBOUND or an unknown remote BY_ID/BY_NAME stub: adapt against this
+            // target's local fields and promote isomorphic schemas to the direct read_data path.
+            let local_fields = slot.type_info.get_type_meta_ref().get_field_infos();
+            let (adapted_meta, isomorphic) = wire_info
+                .get_type_meta_ref()
+                .adapt_for_local(local_fields)?;
+            Rc::new(TypeInfo::from_remote_meta_with_exact(
+                Rc::new(adapted_meta),
+                Some(slot.type_info.get_harness()),
+                Some(slot.type_info.get_type_id() as u32),
+                Some(slot.type_info.get_user_type_id()),
+                isomorphic,
+            ))
+        };
+
+        if slot.adapted.len() < config.max_schema_versions_per_type() {
+            slot.adapted.push((meta_hash, adapted.clone()));
+        }
+        if adapted.has_exact_local_schema() {
+            Ok(None)
+        } else {
+            Ok(Some(adapted))
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn read_remote_type_meta(
@@ -345,62 +740,68 @@ impl MetaReaderResolver {
             config.max_type_meta_bytes(),
         )?);
 
-        let namespace = type_meta.get_namespace();
-        let type_name = type_meta.get_type_name();
-        let register_by_name = !namespace.original.is_empty() || !type_name.original.is_empty();
         let remote_schema_key;
         // The body and its hash are validated above. From this point the top-52 hash alone decides
         // whether a resolved local TypeMeta owns this schema; body bytes are not a second identity.
         // A local owner is root-local reading state, not a remote checked-cache publication.
-        let type_info = if register_by_name {
-            if let Some(local_type_info) =
-                type_resolver.get_type_info_by_name(&namespace.original, &type_name.original)
-            {
-                if local_type_info.get_type_meta_ref().get_hash() == meta_hash {
-                    Self::check_expected_owner(&local_type_info, expected)?;
-                    self.reading_type_infos.push(local_type_info.clone());
-                    return Ok(local_type_info);
+        let type_info = match type_meta.identity_kind() {
+            IdentityKind::ByName => {
+                let namespace = type_meta.get_namespace();
+                let type_name = type_meta.get_type_name();
+                if let Some(local_type_info) =
+                    type_resolver.get_type_info_by_name(&namespace.original, &type_name.original)
+                {
+                    if local_type_info.get_type_meta_ref().get_hash() == meta_hash {
+                        Self::check_expected_owner(&local_type_info, expected)?;
+                        self.reading_type_infos.push(local_type_info.clone());
+                        return Ok(local_type_info);
+                    } else {
+                        remote_schema_key = self.type_meta_cache_key(&type_meta, config);
+                        Rc::new(TypeInfo::from_remote_meta(
+                            type_meta.clone(),
+                            Some(local_type_info.get_harness()),
+                            Some(local_type_info.get_type_id() as u32),
+                            Some(local_type_info.get_user_type_id()),
+                        ))
+                    }
                 } else {
                     remote_schema_key = self.type_meta_cache_key(&type_meta, config);
                     Rc::new(TypeInfo::from_remote_meta(
                         type_meta.clone(),
-                        Some(local_type_info.get_harness()),
-                        Some(local_type_info.get_type_id() as u32),
-                        Some(local_type_info.get_user_type_id()),
+                        None,
+                        None,
+                        None,
                     ))
                 }
-            } else {
-                remote_schema_key = self.type_meta_cache_key(&type_meta, config);
-                Rc::new(TypeInfo::from_remote_meta(
-                    type_meta.clone(),
-                    None,
-                    None,
-                    None,
-                ))
             }
-        } else {
-            let type_id = type_meta.get_type_id();
-            let user_type_id = type_meta.get_user_type_id();
-            let local_type_info = if user_type_id != NO_USER_TYPE_ID {
-                type_resolver.get_user_type_info_by_id(user_type_id)
-            } else {
-                type_resolver.get_type_info_by_id(type_id)
-            };
-            if let Some(local_type_info) = local_type_info {
-                if local_type_info.get_type_meta_ref().get_hash() == meta_hash {
-                    Self::check_expected_owner(&local_type_info, expected)?;
-                    self.reading_type_infos.push(local_type_info.clone());
-                    return Ok(local_type_info);
+            IdentityKind::ById => {
+                let user_type_id = type_meta.get_user_type_id();
+                if let Some(local_type_info) = type_resolver.get_user_type_info_by_id(user_type_id)
+                {
+                    if local_type_info.get_type_meta_ref().get_hash() == meta_hash {
+                        Self::check_expected_owner(&local_type_info, expected)?;
+                        self.reading_type_infos.push(local_type_info.clone());
+                        return Ok(local_type_info);
+                    } else {
+                        remote_schema_key = self.type_meta_cache_key(&type_meta, config);
+                        Rc::new(TypeInfo::from_remote_meta(
+                            type_meta.clone(),
+                            Some(local_type_info.get_harness()),
+                            Some(local_type_info.get_type_id() as u32),
+                            Some(local_type_info.get_user_type_id()),
+                        ))
+                    }
                 } else {
                     remote_schema_key = self.type_meta_cache_key(&type_meta, config);
                     Rc::new(TypeInfo::from_remote_meta(
                         type_meta.clone(),
-                        Some(local_type_info.get_harness()),
-                        Some(local_type_info.get_type_id() as u32),
-                        Some(local_type_info.get_user_type_id()),
+                        None,
+                        None,
+                        None,
                     ))
                 }
-            } else {
+            }
+            IdentityKind::Unbound => {
                 remote_schema_key = self.type_meta_cache_key(&type_meta, config);
                 Rc::new(TypeInfo::from_remote_meta(
                     type_meta.clone(),
@@ -429,12 +830,28 @@ impl MetaReaderResolver {
     #[cold]
     #[inline(never)]
     fn type_meta_cache_key(&self, type_meta: &TypeMeta, config: &Config) -> Option<String> {
-        let namespace = type_meta.get_namespace();
-        let type_name = type_meta.get_type_name();
-        let key = if !namespace.original.is_empty() || !type_name.original.is_empty() {
-            format!("n{}\0{}", namespace.original, type_name.original)
-        } else {
-            format!("i{}", type_meta.get_user_type_id())
+        self.type_meta_cache_key_with_target(type_meta, None, config)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn type_meta_cache_key_with_target(
+        &self,
+        type_meta: &TypeMeta,
+        target_type_index: Option<u32>,
+        config: &Config,
+    ) -> Option<String> {
+        let key = match type_meta.identity_kind() {
+            IdentityKind::ByName => {
+                let namespace = type_meta.get_namespace();
+                let type_name = type_meta.get_type_name();
+                format!("n{}\0{}", namespace.original, type_name.original)
+            }
+            IdentityKind::ById => format!("i{}", type_meta.get_user_type_id()),
+            IdentityKind::Unbound => match target_type_index {
+                Some(idx) => format!("t{idx}"),
+                None => "u".to_string(),
+            },
         };
 
         let versions_for_type = self
@@ -495,11 +912,12 @@ mod tests {
         FieldInfo, FieldType, MetaString, NAMESPACE_ENCODER, NAMESPACE_ENCODINGS,
         TYPE_NAME_ENCODER, TYPE_NAME_ENCODINGS,
     };
+    use crate::resolver::type_resolver::NO_USER_TYPE_ID;
     use crate::serializer::{Serializer, StructSerializer};
     use crate::TypeId;
 
-    const LOCAL_COLLISION_FIELD: &str = "!AsA3daaa";
-    const REMOTE_COLLISION_FIELD: &str = "!aR5Ocaaaa";
+    const LOCAL_COLLISION_FIELD: &str = "!JYOqaaaa";
+    const REMOTE_COLLISION_FIELD: &str = "!fX0laaaaa";
 
     struct LocalExt;
 
@@ -636,7 +1054,7 @@ mod tests {
 
     fn remote_struct_meta(user_type_id: u32, field_name: &str) -> TypeMeta {
         TypeMeta::new(
-            TypeId::STRUCT as u32,
+            TypeId::COMPATIBLE_STRUCT as u32,
             user_type_id,
             MetaString::get_empty().clone(),
             MetaString::get_empty().clone(),
@@ -651,7 +1069,7 @@ mod tests {
 
     fn named_struct_meta(namespace: &str, type_name: &str, field_name: &str) -> TypeMeta {
         named_meta(
-            TypeId::NAMED_STRUCT,
+            TypeId::COMPATIBLE_STRUCT,
             namespace,
             type_name,
             vec![FieldInfo::new(
@@ -977,6 +1395,7 @@ mod tests {
     #[test]
     fn local_hash_owns_validated_miss() {
         let mut type_resolver = TypeResolver::default();
+        type_resolver.set_compatible(true);
         type_resolver
             .register_by_name::<CollisionStruct>("e!.C!")
             .unwrap();
@@ -993,7 +1412,7 @@ mod tests {
         // different body lengths. The miss path must validate the remote frame, then select the
         // local owner by that protocol identity without falling back to full encoded bytes.
         let remote_meta = TypeMeta::new(
-            TypeId::NAMED_STRUCT as u32,
+            TypeId::COMPATIBLE_STRUCT as u32,
             NO_USER_TYPE_ID,
             namespace,
             type_name,
@@ -1087,6 +1506,7 @@ mod tests {
     #[test]
     fn expected_owner_rejects_foreign() {
         let mut type_resolver = TypeResolver::default();
+        type_resolver.set_compatible(true);
         type_resolver
             .register_by_name::<CollisionStruct>("owner.StructA")
             .unwrap();
@@ -1339,7 +1759,7 @@ mod tests {
     #[test]
     fn type_meta_field_limit_rejects_large_struct() {
         let meta = TypeMeta::new(
-            TypeId::STRUCT as u32,
+            TypeId::COMPATIBLE_STRUCT as u32,
             9001,
             MetaString::get_empty().clone(),
             MetaString::get_empty().clone(),
@@ -1367,7 +1787,7 @@ mod tests {
     #[test]
     fn type_meta_body_limit_rejects_large_metadata() {
         let meta = TypeMeta::new(
-            TypeId::STRUCT as u32,
+            TypeId::COMPATIBLE_STRUCT as u32,
             9001,
             MetaString::get_empty().clone(),
             MetaString::get_empty().clone(),
@@ -1396,7 +1816,7 @@ mod tests {
     fn schema_limit_tracks_unknown_struct_types_separately() {
         fn type_def(user_type_id: u32, field_name: &str) -> Vec<u8> {
             TypeMeta::new(
-                TypeId::STRUCT as u32,
+                TypeId::COMPATIBLE_STRUCT as u32,
                 user_type_id,
                 MetaString::get_empty().clone(),
                 MetaString::get_empty().clone(),
@@ -1428,7 +1848,7 @@ mod tests {
     #[test]
     fn schema_overflow_is_uncached() {
         let meta = TypeMeta::new(
-            TypeId::STRUCT as u32,
+            TypeId::COMPATIBLE_STRUCT as u32,
             9001,
             MetaString::get_empty().clone(),
             MetaString::get_empty().clone(),
@@ -1456,7 +1876,7 @@ mod tests {
             .unwrap();
 
         let changed = TypeMeta::new(
-            TypeId::STRUCT as u32,
+            TypeId::COMPATIBLE_STRUCT as u32,
             9001,
             MetaString::get_empty().clone(),
             MetaString::get_empty().clone(),
@@ -1496,7 +1916,7 @@ mod tests {
         };
         let mut resolver = MetaReaderResolver::default();
         let checked = TypeMeta::new(
-            TypeId::STRUCT as u32,
+            TypeId::COMPATIBLE_STRUCT as u32,
             9001,
             MetaString::get_empty().clone(),
             MetaString::get_empty().clone(),
@@ -1508,7 +1928,7 @@ mod tests {
         )
         .unwrap();
         let accepted = TypeMeta::new(
-            TypeId::STRUCT as u32,
+            TypeId::COMPATIBLE_STRUCT as u32,
             9001,
             MetaString::get_empty().clone(),
             MetaString::get_empty().clone(),

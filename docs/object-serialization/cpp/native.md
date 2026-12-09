@@ -63,7 +63,6 @@ int main() {
   auto fory = Fory::builder()
       .xlang(false)
       .build();
-  fory.register_struct<Order>(100);
 
   Order order{1, 42.5};
   auto bytes = fory.serialize(order).value();
@@ -82,7 +81,7 @@ auto fory = Fory::builder()
     .build_thread_safe();
 ```
 
-Register types before concurrent serialization starts.
+If you register types for polymorphism, `std::any`, or explicit wire identities, complete all registrations before the first `serialize` or `deserialize` call and before concurrent use. Registration freezes permanently on the first root operation.
 
 ## Schema Evolution
 
@@ -103,15 +102,21 @@ every reader and writer always uses the same C++ schema.
 
 ## Registration
 
-Register structs with stable IDs or names before serialization:
+Concrete declared types (`FORY_STRUCT`, enums, `std::variant`, `FORY_UNION`, containers, and non-polymorphic smart pointers) serialize and deserialize in native mode without registration.
+
+Register types with stable IDs or names before the first root `serialize` or `deserialize` call when using polymorphic smart pointers (`std::shared_ptr<Base>` / `std::unique_ptr<Base>`), `std::any`, or explicit wire identities:
 
 ```cpp
+// Choose a numeric ID:
 fory.register_struct<Order>(100);
-fory.register_struct<Order>("example.Order");
+
+// Or, on a separate Fory instance, choose a qualified name:
+// fory.register_struct<Order>("example.Order");
 ```
 
 Use numeric IDs for compact payloads. Use name registration when independent teams coordinate type
-identity by names; add a namespace prefix with `.` when needed.
+identity by names; add a namespace prefix with `.` when needed. Registration freezes permanently on
+the first root `serialize` or `deserialize` call.
 
 ## C++ Object Surface
 
@@ -168,7 +173,7 @@ C++ native-only type IDs.
   concurrent use.
 - Use `.compatible(false)` only when every reader and writer always uses the same C++ schema and
   the application wants faster serialization and smaller size.
-- Register structs with explicit numeric IDs for compact payloads.
+- Use numeric IDs when registration is required for polymorphic smart pointers or `std::any`.
 - Disable reference tracking for value-shaped graphs.
 - Prefer concrete types over polymorphic/dynamic fields on hot paths.
 
@@ -180,7 +185,7 @@ C++ native-only type IDs.
 | Non-C++ readers or writers               | No                       | Yes                     |
 | C++ native character and unsigned shapes | Yes                      | Limited                 |
 | Smart pointers and C++ object graphs     | Yes                      | Limited                 |
-| Same-schema compact payloads             | Yes                      | No                      |
+| Same-schema compact payloads             | Yes                      | Yes                     |
 | Compatible schema evolution by default   | Yes                      | Yes                     |
 | Portable type mapping across languages   | No                       | Yes                     |
 
@@ -188,8 +193,8 @@ C++ native-only type IDs.
 
 ### A non-C++ implementation cannot read the payload
 
-The writer is using native serialization. Rebuild it with `.xlang(true)` and align type
-registration with every peer.
+The writer is using native serialization. Rebuild it with `.xlang(true)`, and align type
+registration with every peer if any consumer reads dynamically or polymorphically.
 
 ### A rolling deployment fails after a field change
 

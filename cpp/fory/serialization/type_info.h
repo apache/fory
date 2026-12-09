@@ -20,6 +20,7 @@
 #pragma once
 
 #include "fory/serialization/ref_mode.h"
+#include "fory/type/type.h"
 #include "fory/util/error.h"
 #include "fory/util/result.h"
 
@@ -27,15 +28,18 @@
 
 #include <any>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <typeinfo>
+#include <utility>
 #include <vector>
 
 namespace fory {
 namespace serialization {
 
 constexpr uint32_t kInvalidUserTypeId = 0xFFFFFFFFu;
+constexpr uint32_t kInvalidLocalSlotIndex = 0xFFFFFFFFu;
 
 // Forward declarations - these allow Harness function pointers to compile
 // without including the full headers
@@ -132,10 +136,15 @@ struct TypeInfo {
   uint32_t type_id = 0;
   // Stored as unsigned; 0xffffffff means "unset".
   uint32_t user_type_id = kInvalidUserTypeId;
+  IdentityKind identity_kind = IdentityKind::UNBOUND;
   std::string namespace_name;
   std::string type_name;
   bool register_by_name = false;
   bool is_external = false;
+  // Set when an L2-adapted remote TypeMeta is isomorphic to the local struct
+  // layout (same fields in same order with exact compatible shapes).
+  bool exact_local_schema = false;
+  uint32_t local_slot_index = kInvalidLocalSlotIndex;
   std::unique_ptr<TypeMeta> type_meta;
   std::vector<size_t> sorted_indices;
   fory::flat_hash_map<std::string, size_t> name_to_index;
@@ -164,6 +173,30 @@ struct TypeInfo {
   /// Creates a deep clone of this TypeInfo.
   /// All unique_ptr members are cloned into new instances.
   std::unique_ptr<TypeInfo> deep_clone() const;
+};
+
+/// Per-target O(1) local metadata slot owned by a single-threaded TypeResolver.
+///
+/// Unregistered targets keep their UNBOUND TypeInfo exclusively in this slot
+/// array so they never enter dynamic registries (user_type_info_by_id_,
+/// type_info_by_name_, or type_info_by_runtime_type_).
+struct LocalTypeSlot {
+  // Local target TypeInfo (registered or lazily initialized UNBOUND).
+  const TypeInfo *type_info = nullptr;
+  // Wire-side TypeInfo pushed into ReadContext::reading_type_infos_ on L0 hit.
+  // For registered targets this equals type_info; for UNBOUND targets this is a
+  // target-independent stub (empty harness) sharing the same TypeMeta so stream
+  // back-refs never leak a concrete local target into std::any or sibling
+  // types.
+  const TypeInfo *wire_type_info = nullptr;
+  // 52-bit local TypeMeta header hash for COMPATIBLE_STRUCT targets.
+  // Non-evolving structs/enums/unions/ext keep INT64_MIN (unreachable by
+  // non-negative 52-bit header hashes) so L0 never falsely hits.
+  int64_t local_header_hash = std::numeric_limits<int64_t>::min();
+  bool is_registered = false;
+  // L2 target-owned adaptation cache: primitive 52-bit remote meta_hash ->
+  // adapted TypeInfo* (owned by ReadContext::adapted_type_infos_).
+  std::vector<std::pair<int64_t, const TypeInfo *>> adapted;
 };
 
 } // namespace serialization

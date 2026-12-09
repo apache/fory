@@ -53,8 +53,7 @@ struct Order {
 }
 
 fn main() -> Result<(), Error> {
-    let mut fory = Fory::builder().xlang(false).build();
-    fory.register::<Order>(100)?;
+    let fory = Fory::builder().xlang(false).build();
 
     let order = Order { id: 1, amount: 42.5 };
     let bytes = fory.serialize(&order)?;
@@ -64,8 +63,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-Perform registrations before sharing a `Fory` instance across threads. Once configured, `Fory` can
-be shared through `Arc`.
+Concrete declared types work without registration. If you register types for trait objects, `dyn Any`, or explicit wire identities, complete all registrations before the first root operation and before sharing `Fory` across threads through `Arc`. Registration freezes permanently on the first `serialize` or `deserialize` call.
 
 ## Schema Evolution
 
@@ -73,8 +71,8 @@ Native serialization defaults to compatible mode. Keep that default when Rust-on
 versions can differ:
 
 ```rust
-let mut writer = Fory::builder().xlang(false).build();
-let mut reader = Fory::builder().xlang(false).build();
+let writer = Fory::builder().xlang(false).build();
+let reader = Fory::builder().xlang(false).build();
 ```
 
 Compatible mode uses metadata to tolerate added, removed, or reordered fields when field
@@ -85,7 +83,12 @@ every reader and writer always uses the same Rust schema.
 
 ## Registration
 
-Register application structs and enum-like types before serialization:
+Concrete declared types (`#[derive(ForyStruct)]`, `#[derive(ForyEnum)]`, `#[derive(ForyUnion)]`,
+custom serializers, external serializers, containers, and concrete smart pointers) serialize and
+deserialize in native mode without registration.
+
+Register types with stable IDs or names before the first root `serialize` or `deserialize` call when
+using trait objects, `dyn Any`, `UnknownCase` materialization, or explicit wire identities:
 
 ```rust
 // Choose a numeric ID:
@@ -97,6 +100,7 @@ fory.register::<Order>(100)?;
 
 Use explicit numeric IDs for compact payloads and stable deployments. Use named registration
 when independent teams coordinate type identity by names; add a namespace prefix with `.` when needed.
+Registration freezes permanently on the first root `serialize` or `deserialize` call.
 
 ## Rust Object Surface
 
@@ -142,7 +146,7 @@ fn main() -> Result<(), Error> {
 Use `.track_ref(true)` when weak pointers or explicit cyclic graphs need reference tracking:
 
 ```rust
-let mut fory = Fory::builder().xlang(false).track_ref(true).build();
+let fory = Fory::builder().xlang(false).track_ref(true).build();
 ```
 
 Weak pointers serialize as references to their target when the target is still alive, and as null
@@ -204,22 +208,24 @@ enum CommandSerializer {
     Create { id: u128, label: String },
 }
 
-let mut fory = Fory::builder()
+let fory = Fory::builder()
     .xlang(false)
     .compatible(true)
     .build();
-fory.register::<CommandSerializer>(101)?;
+let bytes = fory.serialize_with::<CommandSerializer>(&command)?;
+let decoded = fory.deserialize_with::<CommandSerializer>(&bytes)?;
 ```
 
-The same serializer works with `compatible(false)` when both peers use the
-same schema. Multi-field tuple and named variants have no xlang union mapping,
-so registering this serializer with `xlang(true)` returns an error. See
+The same serializer works without registration for concrete declared targets (in both compatible
+mode and `compatible(false)`). Register `CommandSerializer` only if `third_party::Command` is
+used behind `dyn Any` or `dyn Trait`. Multi-field tuple and named variants have no xlang union
+mapping, so using or registering this serializer with `xlang(true)` returns an error. See
 [External-Type Serialization](external-types.md) for field, carrier, root, and
 custom serializer composition.
 
 ## Performance Guidelines
 
-- Reuse a configured `Fory` instance and register types before concurrent use.
+- Reuse a configured `Fory` instance, and complete any registrations needed for dynamic dispatch before first use.
 - Use `.compatible(false)` only when every reader and writer always uses the same Rust schema and
   the application wants faster serialization and smaller size.
 - Use derive-generated serializers for application structs.
@@ -246,8 +252,8 @@ trait or erased-carrier identity is not written to the wire.
 
 ### A non-Rust implementation cannot read the payload
 
-The writer is using native serialization. Rebuild it with `.xlang(true)` and align type
-registration with every peer.
+The writer is using native serialization. Rebuild it with `.xlang(true)`, and align type
+registration with every peer if any consumer reads dynamically or polymorphically.
 
 ### A weak pointer fails to resolve
 

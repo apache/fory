@@ -517,6 +517,11 @@ public class CompatibleCodecBuilder extends ObjectCodecBuilder {
     return super.readValueTypeRef(descriptor);
   }
 
+  @Override
+  protected Expression typeVariableFieldInfo(Descriptor descriptor) {
+    return remoteFieldInfo(descriptor);
+  }
+
   private Expression remoteFieldInfo(Descriptor descriptor) {
     ensureCompatibleFieldInfos();
     return fieldInfo(remoteFieldInfosName, descriptor);

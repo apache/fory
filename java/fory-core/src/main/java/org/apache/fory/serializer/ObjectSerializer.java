@@ -93,8 +93,8 @@ public final class ObjectSerializer<T> extends AbstractObjectSerializer<T> {
     Collection<Descriptor> descriptors;
     DescriptorGrouper grouper;
     boolean shareMeta = config.isMetaShareEnabled();
-    if (shareMeta) {
-      TypeDef typeDef = typeResolver.getTypeDef(cls, resolveParent);
+    TypeDef typeDef = shareMeta ? typeResolver.getTypeDef(cls, resolveParent) : null;
+    if (typeDef != null && !typeDef.isIdentityOnly()) {
       if (Utils.DEBUG_OUTPUT_ENABLED) {
         LOG.info("========== ObjectSerializer TypeDef for {} ==========", cls.getName());
         LOG.info("TypeDef fieldsInfo count: {}", typeDef.getFieldsInfo().size());
@@ -102,13 +102,10 @@ public final class ObjectSerializer<T> extends AbstractObjectSerializer<T> {
           LOG.info("  [{}] {}", i, typeDef.getFieldsInfo().get(i));
         }
       }
-      descriptors = typeDef.getDescriptors(typeResolver, cls);
       grouper = typeResolver.createDescriptorGrouper(typeDef, cls);
+      descriptors = grouper.getSortedDescriptors();
     } else {
       grouper = typeResolver.getFieldDescriptorGrouper(cls, resolveParent, false);
-      descriptors = grouper.getSortedDescriptors();
-    }
-    if (shareMeta) {
       descriptors = grouper.getSortedDescriptors();
     }
     if (Utils.DEBUG_OUTPUT_ENABLED) {

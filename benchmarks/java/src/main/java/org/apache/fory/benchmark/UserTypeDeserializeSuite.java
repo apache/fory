@@ -70,6 +70,19 @@ public class UserTypeDeserializeSuite {
   }
 
   @Benchmark
+  public Object fory_deserialize_unregistered(ForyState.ForyUnregisteredState state) {
+    state.buffer.readerIndex(0);
+    return state.fory.deserialize(state.buffer, state.object.getClass());
+  }
+
+  @Benchmark
+  public Object fory_deserialize_unregistered_compatible(
+      ForyState.ForyUnregisteredCompatibleState state) {
+    state.buffer.readerIndex(0);
+    return state.fory.deserialize(state.buffer, state.object.getClass());
+  }
+
+  @Benchmark
   public Object forymetashared_deserialize_compatible(ForyState.ForyMetaSharedState state) {
     state.buffer.readerIndex(0);
     state.fory.setMetaReadContext(state.readerMetaContext);

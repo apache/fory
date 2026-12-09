@@ -28,7 +28,7 @@ Fory-supported languages.
 
 - **Xlang**: serialize in JavaScript/TypeScript, deserialize in any supported
   Fory library without writing glue code
-- **Fast**: serializer code is generated and cached the first time you register a schema, not on every call
+- **Fast**: serializer code is generated and cached once per schema, not on every call
 - **Reference-aware**: shared references and circular object graphs are supported when enabled
 - **Explicit schemas**: field types, nullability, and polymorphism are declared once with `Type.*` builders or TypeScript decorators
 - **Safe defaults**: configurable depth checks reject unexpectedly deep payloads
@@ -55,25 +55,24 @@ npm install @apache-fory/core @apache-fory/hps
 ```ts
 import Fory, { Type } from "@apache-fory/core";
 
-const userType = Type.struct(
-  { typeName: "example.user" },
-  {
-    id: Type.int64(),
-    name: Type.string(),
-    age: Type.int32(),
-  },
-);
-
-const fory = new Fory();
-const { serialize, deserialize } = fory.register(userType);
-
-const bytes = serialize({
-  id: 1n,
-  name: "Alice",
-  age: 30,
+const userType = Type.struct({
+  id: Type.int64(),
+  name: Type.string(),
+  age: Type.int32(),
 });
 
-const user = deserialize(bytes);
+const fory = new Fory();
+
+const bytes = fory.serialize(
+  {
+    id: 1n,
+    name: "Alice",
+    age: 30,
+  },
+  userType,
+);
+
+const user = fory.deserialize(bytes, userType);
 console.log(user);
 // { id: 1n, name: 'Alice', age: 30 }
 ```
@@ -128,25 +127,24 @@ const copy = person.deserialize(bytes);
 
 ## How it works
 
-Fory is schema-driven. You describe the shape of your data once with `Type.*` builders (or TypeScript decorators), then call `fory.register(schema)`. This returns a `{ serialize, deserialize }` pair that is fast to call repeatedly.
+Fory is schema-driven. You describe the shape of your data once with `Type.*` builders (or TypeScript decorators) without `typeId` or `typeName`, then pass that schema directly to `fory.serialize(value, schema)` and `fory.deserialize(bytes, schema)`. Fory generates and caches the serializer on the `Fory` instance the first time the schema is used.
 
 ```ts
-// 1. Define the schema
-const personType = Type.struct("example.person", {
+// 1. Define the schema (no typeId or typeName required for declared-type serde)
+const personType = Type.struct({
   name: Type.string(),
   email: Type.string().setNullable(true),
 });
 
-// 2. Register once
+// 2. Create and reuse one Fory instance
 const fory = new Fory();
-const { serialize, deserialize } = fory.register(personType);
 
-// 3. Use as many times as needed
-const bytes = serialize({ name: "Alice", email: null });
-const person = deserialize(bytes);
+// 3. Serialize and deserialize with the schema directly
+const bytes = fory.serialize({ name: "Alice", email: null }, personType);
+const person = fory.deserialize(bytes, personType);
 ```
 
-Create one `Fory` instance per application and reuse it — creating a new one for every request wastes the work of schema registration.
+Use `fory.register(...)` only when a schema specifies a `typeId` or `typeName` (required for `Type.any()` fields and untyped `fory.deserialize(bytes)`), or when binding a custom `Type.ext(...)` codec. Create one `Fory` instance per application and reuse it — creating a new one for every request wastes cached serializer code.
 
 ## Configuration
 
@@ -156,18 +154,18 @@ options; see [Configuration](configuration.md).
 
 ## Documentation
 
-| Topic                                         | Description                                             |
-| --------------------------------------------- | ------------------------------------------------------- |
-| [Basic Serialization](basic-serialization.md) | Default xlang APIs, usage, and interoperability         |
-| [Configuration](configuration.md)             | Fory options, compatible mode, limits, and HPS          |
-| [Type Registration](type-registration.md)     | Numeric IDs, names, decorators, and schema registration |
-| [Schema Metadata](schema-metadata.md)         | Type builders, field options, and decorators            |
-| [Supported Types](supported-types.md)         | Primitive, collection, time, enum, and struct mappings  |
-| [References](references.md)                   | Shared references and circular object graphs            |
-| [Schema Evolution](schema-evolution.md)       | Compatible mode and evolving structs                    |
-| [Fory IDL Compiler](../../compiler/index.md)  | Generate TypeScript models from `.fdl` schemas          |
-| [gRPC Support](../../grpc/javascript.md)      | Node.js gRPC and browser gRPC-Web generated clients     |
-| [Troubleshooting](troubleshooting.md)         | Common issues, limits, and debugging tips               |
+| Topic                                         | Description                                            |
+| --------------------------------------------- | ------------------------------------------------------ |
+| [Basic Serialization](basic-serialization.md) | Default xlang APIs, usage, and interoperability        |
+| [Configuration](configuration.md)             | Fory options, compatible mode, limits, and HPS         |
+| [Type Registration](type-registration.md)     | Unbound schemas, wire IDs/names, decorators, and rules |
+| [Schema Metadata](schema-metadata.md)         | Type builders, field options, and decorators           |
+| [Supported Types](supported-types.md)         | Primitive, collection, time, enum, and struct mappings |
+| [References](references.md)                   | Shared references and circular object graphs           |
+| [Schema Evolution](schema-evolution.md)       | Compatible mode and evolving structs                   |
+| [Fory IDL Compiler](../../compiler/index.md)  | Generate TypeScript models from `.fdl` schemas         |
+| [gRPC Support](../../grpc/javascript.md)      | Node.js gRPC and browser gRPC-Web generated clients    |
+| [Troubleshooting](troubleshooting.md)         | Common issues, limits, and debugging tips              |
 
 ## Related Resources
 

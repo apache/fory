@@ -63,6 +63,8 @@ public sealed class PointSerializer : Serializer<Point>
 
 ## Register the Serializer
 
+Unlike generated `[ForyStruct]` and external structural types, hand-written `Serializer<T>` implementations must be registered explicitly on every `Fory` or `ThreadSafeFory` instance before the first root operation:
+
 ```csharp
 Fory fory = Fory.Builder().Build();
 fory.Register<Point, PointSerializer>(200);
@@ -88,7 +90,7 @@ fory.Register<Point, PointSerializer>("com.example.Point");
 
 1. Keep serializers deterministic and symmetric.
 2. Use varint/fixed/tagged encoding intentionally for integer-heavy payloads.
-3. Register custom serializers on all reader/writer peers.
+3. Register custom serializers before the first root operation on all reader/writer peers.
 4. Prefer generated `[ForyStruct]` serializers for normal domain models.
 
 ## Related Topics

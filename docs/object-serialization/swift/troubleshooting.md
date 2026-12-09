@@ -25,20 +25,37 @@ This page covers common Swift issues and how to debug them.
 
 ### `Type not registered: ...`
 
-Cause: the selected user serializer was not registered on the current `Fory`
-instance.
+Cause: a dynamic path (`Any`, `AnyObject`, `AnyHashable`, `any Protocol`,
+`DynamicSerializer`, or `@ForyUnknownCase` with a dynamic user payload)
+encountered an unregistered concrete type or an unbound wire payload.
 
 Fix:
+
+- For concrete declared types (`@ForyStruct`, `@ForyEnum`, `@ForyUnion`,
+  external structural serializers, or custom `Serializer`s), use typed
+  `deserialize(_:as:)` or `deserialize(_:with:)` instead of dynamic `Any` (no
+  registration is required for declared-type reads).
+- For dynamic or polymorphic values, register each concrete serializer before
+  the first root operation:
 
 ```swift
 try fory.register(MyType.self, id: 100)
 ```
 
-For an external target, register its serializer:
+For an external target used dynamically, register its serializer:
 
 ```swift
 try fory.register(UserSerializer.self, id: 100)
 ```
+
+### `cannot register more types after top-level serialize/deserialize has frozen registration`
+
+Cause: `try fory.register(...)` was called after the first root `serialize` or
+`deserialize` call on the `Fory` instance. Registration permanently freezes on
+the first root operation, even if that operation throws.
+
+Fix: complete all `try fory.register(...)` calls during setup before any
+serialization or deserialization, or create a new `Fory` instance.
 
 ### `Type mismatch: expected ..., got ...`
 

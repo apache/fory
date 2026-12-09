@@ -86,7 +86,7 @@ public abstract class StaticGeneratedStructSerializer<T> extends AbstractObjectS
     SerializationFieldInfo[] localFields = buildLocalFieldsById(runtimeDescriptors);
     this.typeDef = typeDef;
     this.remoteFields =
-        typeDef == null
+        typeDef == null || typeDef.isIdentityOnly()
             ? Collections.emptyList()
             : buildRemoteFields(typeDef, runtimeDescriptors, localFields);
     this.localFieldsById = localFields;
@@ -167,13 +167,16 @@ public abstract class StaticGeneratedStructSerializer<T> extends AbstractObjectS
     if (!typeResolver.isShareMeta() || hasSourceOnlyMetadata(descriptors)) {
       return buildFieldGroups(descriptors);
     }
+    TypeDef localTypeDef = typeResolver.getTypeDef(type, true);
+    if (localTypeDef.isIdentityOnly()) {
+      return buildFieldGroups(descriptors);
+    }
     // In meta-share mode, Java static-generated writers must use the same local TypeDef-reified
     // descriptor view as ObjectSerializer; otherwise readers can disagree on built-in and
     // collection wire shapes during compatible skips. Scala macro descriptors are the exception:
     // Option wrappers are source-only metadata used for generated accessor adaptation and are not
     // represented in TypeDef, so those descriptors must stay on the generated path.
-    DescriptorGrouper grouper =
-        typeResolver.createDescriptorGrouper(typeResolver.getTypeDef(type, true), type);
+    DescriptorGrouper grouper = typeResolver.createDescriptorGrouper(localTypeDef, type);
     return FieldGroups.buildFieldInfos(typeResolver, grouper);
   }
 
@@ -602,9 +605,10 @@ public abstract class StaticGeneratedStructSerializer<T> extends AbstractObjectS
   }
 
   public final int computeClassVersionHash(List<Descriptor> descriptors) {
+    TypeDef localTypeDef = typeResolver.isShareMeta() ? typeResolver.getTypeDef(type, true) : null;
     DescriptorGrouper grouper =
-        typeResolver.isShareMeta()
-            ? typeResolver.createDescriptorGrouper(typeResolver.getTypeDef(type, true), type)
+        localTypeDef != null && !localTypeDef.isIdentityOnly()
+            ? typeResolver.createDescriptorGrouper(localTypeDef, type)
             : FieldGroups.buildDescriptorGrouper(
                 typeResolver, runtimeDescriptors(descriptors), false, descriptor -> descriptor);
     return ObjectSerializer.computeStructHash(typeResolver, grouper);

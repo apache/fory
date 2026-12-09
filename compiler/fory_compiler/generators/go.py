@@ -385,8 +385,8 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
         imports: Set[str] = set()
 
         # Collect imports (including from nested types)
-        imports.add('fory "github.com/apache/fory/go/fory"')
-        imports.add('threadsafe "github.com/apache/fory/go/fory/threadsafe"')
+        imports.add('fory "github.com/apache/fory/go/fory/v2"')
+        imports.add('threadsafe "github.com/apache/fory/go/fory/v2/threadsafe"')
         imports.add('"sync"')
 
         for message in self.schema.messages:
@@ -458,7 +458,7 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
         for field in message.fields:
             self.collect_imports(field.field_type, imports)
             if self.field_uses_option(field):
-                imports.add('optional "github.com/apache/fory/go/fory/optional"')
+                imports.add('optional "github.com/apache/fory/go/fory/v2/optional"')
         for nested_msg in message.nested_messages:
             self.collect_message_imports(nested_msg, imports)
         for nested_union in message.nested_unions:
@@ -492,6 +492,8 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
             const_name = f"{type_name}{self.to_pascal_case(stripped_name)}"
             lines.append(f"\t{const_name} {type_name} = {value.value}")
         lines.append(")")
+        lines.append("")
+        lines.append(f"func ({type_name}) ForyEnumMarker() {{}}")
 
         return lines
 
@@ -617,6 +619,19 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
 
         lines.append(f"func (u {type_name}) ForyUnionMarker() {{}}")
         lines.append("")
+        cases = []
+        for field in union.fields:
+            type_expr = self.get_union_case_reflect_type_expr(field, parent_stack)
+            type_id_expr = self.get_union_case_type_id_expr(field, parent_stack)
+            spec_expr = self.get_union_case_type_spec_expr(field, parent_stack)
+            spec_field = f", Spec: {spec_expr}" if spec_expr is not None else ""
+            cases.append(
+                f"fory.UnionCase{{ID: {field.number}, Type: {type_expr}, TypeID: {type_id_expr}{spec_field}}}"
+            )
+        lines.append(f"func (u {type_name}) ForyUnionCases() []fory.UnionCase {{")
+        lines.append(f"\treturn []fory.UnionCase{{{', '.join(cases)}}}")
+        lines.append("}")
+        lines.append("")
         lines.append(
             f"func (u {type_name}) ForyUnionGet() (uint32, any) {{ return uint32(u.case_), u.value }}"
         )
@@ -690,20 +705,18 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
             if isinstance(type_def, Enum):
                 if type_def.type_id is None:
                     return "fory.NAMED_ENUM"
-                return "fory.ENUM"
+                return "fory.TYPED_ENUM"
             if isinstance(type_def, Union):
                 if type_def.type_id is None:
                     return "fory.NAMED_UNION"
-                return "fory.UNION"
+                return "fory.TYPED_UNION"
             if isinstance(type_def, Message):
                 evolving = self.get_effective_evolving(type_def)
-                if type_def.type_id is None:
-                    if evolving:
-                        return "fory.NAMED_COMPATIBLE_STRUCT"
-                    return "fory.NAMED_STRUCT"
                 if evolving:
                     return "fory.COMPATIBLE_STRUCT"
-                return "fory.STRUCT"
+                if type_def.type_id is None:
+                    return "fory.NAMED_STRUCT"
+                return "fory.TYPED_STRUCT"
         return "fory.UNKNOWN"
 
     def get_union_case_reflect_type_expr(
@@ -837,20 +850,18 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
             if isinstance(type_def, Enum):
                 if type_def.type_id is None:
                     return "fory.NAMED_ENUM"
-                return "fory.ENUM"
+                return "fory.TYPED_ENUM"
             if isinstance(type_def, Union):
                 if type_def.type_id is None:
                     return "fory.NAMED_UNION"
-                return "fory.UNION"
+                return "fory.TYPED_UNION"
             if isinstance(type_def, Message):
                 evolving = self.get_effective_evolving(type_def)
-                if type_def.type_id is None:
-                    if evolving:
-                        return "fory.NAMED_COMPATIBLE_STRUCT"
-                    return "fory.NAMED_STRUCT"
                 if evolving:
                     return "fory.COMPATIBLE_STRUCT"
-                return "fory.STRUCT"
+                if type_def.type_id is None:
+                    return "fory.NAMED_STRUCT"
+                return "fory.TYPED_STRUCT"
         return "fory.UNKNOWN"
 
     def get_scalar_type_id_expr(self, field_type: PrimitiveType) -> Optional[str]:
@@ -1467,9 +1478,9 @@ class GoGenerator(GoServiceGeneratorMixin, BaseGenerator):
             ):
                 imports.add('"time"')
             elif field_type.kind == PrimitiveKind.FLOAT16:
-                imports.add('float16 "github.com/apache/fory/go/fory/float16"')
+                imports.add('float16 "github.com/apache/fory/go/fory/v2/float16"')
             elif field_type.kind == PrimitiveKind.BFLOAT16:
-                imports.add('bfloat16 "github.com/apache/fory/go/fory/bfloat16"')
+                imports.add('bfloat16 "github.com/apache/fory/go/fory/v2/bfloat16"')
 
         elif isinstance(field_type, ListType):
             self.collect_imports(field_type.element_type, imports)

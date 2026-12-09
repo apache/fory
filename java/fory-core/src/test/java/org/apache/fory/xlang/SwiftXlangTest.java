@@ -229,6 +229,16 @@ public class SwiftXlangTest extends XlangTestBase {
   }
 
   @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
+  public void testUnregisteredSimpleStruct(boolean enableCodegen) throws java.io.IOException {
+    super.testUnregisteredSimpleStruct(enableCodegen);
+  }
+
+  @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
+  public void testAsymmetricSimpleStruct(boolean enableCodegen) throws java.io.IOException {
+    super.testAsymmetricSimpleStruct(enableCodegen);
+  }
+
+  @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
   public void testStructEvolvingOverride(boolean enableCodegen) throws java.io.IOException {
     super.testStructEvolvingOverride(enableCodegen);
   }

@@ -29,22 +29,23 @@ Before deserialization:
 
 - Authenticate the sender and protect message integrity at the transport or storage layer.
 - Enforce request or file size, timeout, and concurrency limits outside Fory.
-- Register only the application types the endpoint accepts and configure the reader before its
-  first root operation.
+- Prefer concrete declared target types (`Deserialize<ExpectedType>(payload)`) over dynamic `Deserialize<object?>(payload)` or `object?` fields so the reader controls the exact materialized type graph.
+- When dynamic `object?` deserialization is required, register only the application types the endpoint accepts and complete all registration before the first root operation (registration freezes permanently on first use).
 - Validate the deserialized value against application authorization and domain rules before use.
 
 ## Built-in safeguards
 
 Security-related configuration:
 
-- Register only the expected types before deserializing untrusted payloads.
+- Dynamic `object?` roots and fields reject unregistered (unbound) user-defined payloads; register only the expected types when decoding dynamic payloads.
 - Use `CheckStructVersion(true)` with `Compatible(false)` for intentional same-schema payloads.
 - Set `MaxDepth(...)` to reject unexpectedly deep dynamic object graphs.
 - Set `MaxGraphMemoryBytes(...)` as an approximate gate for collection, map, array, struct, and
   object-heavy payloads. It is not an exact heap cap; leaf values are gated by remaining input bytes.
+- Set `MaxUnbackedContainerItems(...)` to bound count-driven container elements that advance without proportional input bytes.
 - Keep remote metadata size limits at their defaults unless a trusted peer needs larger metadata.
   Schema-version limits bound caching; additional valid schemas are decoded without caching.
-- Prefer generated or registered concrete models over broad dynamic fields for untrusted input.
+- Prefer generated concrete `[ForyStruct]` models over broad dynamic `object?` fields for untrusted input.
 
 ## Verification
 

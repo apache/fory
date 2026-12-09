@@ -21,8 +21,8 @@ import (
 	"fmt"
 	"math"
 
-	fory "github.com/apache/fory/go/fory"
-	"github.com/apache/fory/go/fory/meta"
+	fory "github.com/apache/fory/go/fory/v2"
+	"github.com/apache/fory/go/fory/v2/meta"
 )
 
 // Schema wire format, byte-compatible with Java SchemaEncoder:

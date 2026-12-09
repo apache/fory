@@ -27,7 +27,7 @@ import (
 	"os"
 	"reflect"
 
-	"github.com/apache/fory/go/fory/row"
+	"github.com/apache/fory/go/fory/v2/row"
 )
 
 // Mirrors org.apache.fory.format.CrossLanguageTest.A: pointer and

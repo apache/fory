@@ -212,8 +212,8 @@ public class ClassResolverTest extends ForyTestBase {
     assertEquals(barTypeInfo.getUserTypeId(), 1);
     int fooTypeId = fooTypeInfo.getTypeId();
     int barTypeId = barTypeInfo.getTypeId();
-    assertTrue(fooTypeId == Types.STRUCT || fooTypeId == Types.COMPATIBLE_STRUCT);
-    assertTrue(barTypeId == Types.STRUCT || barTypeId == Types.COMPATIBLE_STRUCT);
+    assertTrue(fooTypeId == Types.TYPED_STRUCT || fooTypeId == Types.COMPATIBLE_STRUCT);
+    assertTrue(barTypeId == Types.TYPED_STRUCT || barTypeId == Types.COMPATIBLE_STRUCT);
 
     // Verify serialization/deserialization works
     Foo foo = new Foo();
@@ -829,7 +829,7 @@ public class ClassResolverTest extends ForyTestBase {
     IdLimitExt value = new IdLimitExt();
     value.value = 42;
     serDeCheck(fory, value);
-    assertEquals(fory.getTypeResolver().getTypeInfo(IdLimitExt.class).getTypeId(), Types.EXT);
+    assertEquals(fory.getTypeResolver().getTypeInfo(IdLimitExt.class).getTypeId(), Types.TYPED_EXT);
   }
 
   @Test
@@ -1521,7 +1521,7 @@ public class ClassResolverTest extends ForyTestBase {
     idFory.register(Foo.class, 101);
     assertSame(
         idFory.getTypeResolver().getSerializer(Foo.class).getClass(), FooCustomSerializer.class);
-    assertEquals(idFory.getTypeResolver().getTypeInfo(Foo.class).getTypeId(), Types.EXT);
+    assertEquals(idFory.getTypeResolver().getTypeInfo(Foo.class).getTypeId(), Types.TYPED_EXT);
     Foo idValue = new Foo();
     idValue.f1 = 11;
     assertEquals(serDe(idFory, idValue), idValue);
@@ -1918,15 +1918,15 @@ public class ClassResolverTest extends ForyTestBase {
 
     Fory reader = newReadResolveFory();
     ClassResolver resolver = (ClassResolver) reader.getTypeResolver();
-    assertEquals(resolver.getTypeIdForTypeDef(ReadResolveCode.class), Types.EXT);
+    assertEquals(resolver.getTypeIdForTypeDef(ReadResolveCode.class), Types.TYPED_EXT);
     assertEquals(
         reader.deserialize(groupBytes),
         new ReadResolveGroup(7, new HashSet<>(Arrays.asList(ReadResolveCode.of("FR")))));
-    assertEquals(resolver.getTypeIdForTypeDef(ReadResolveCode.class), Types.EXT);
+    assertEquals(resolver.getTypeIdForTypeDef(ReadResolveCode.class), Types.TYPED_EXT);
     assertEquals(
         reader.deserialize(geoBytes),
         new ReadResolveGeo(new ArrayList<>(Arrays.asList(ReadResolveCode.of("GB")))));
-    assertEquals(resolver.getTypeIdForTypeDef(ReadResolveCode.class), Types.EXT);
+    assertEquals(resolver.getTypeIdForTypeDef(ReadResolveCode.class), Types.TYPED_EXT);
   }
 
   private static Fory newReadResolveFory() {

@@ -33,8 +33,9 @@ Compatible mode writes type metadata that allows readers and writers with differ
 For a standalone
 [external structural serializer](external-types.md), field names, field IDs,
 schema descriptors, and the `Evolving` setting come from the local serializer
-declaration. Register the third-party target with the same stable wire identity
-on every version. Abstract ordinary classes and external `BaseOnly`
+declaration. Declared-type reads evolve without registration; when registering
+the third-party target for dynamic or untyped reads, keep the same stable wire
+identity across versions. Abstract ordinary classes and external `BaseOnly`
 declarations cannot set `Evolving`; each concrete descendant owns that setting.
 
 ## Inherited Schemas
@@ -78,10 +79,7 @@ public sealed class TwoStringField
 }
 
 Fory fory1 = Fory.Builder().Build();
-fory1.Register<OneStringField>(200);
-
 Fory fory2 = Fory.Builder().Build();
-fory2.Register<TwoStringField>(200);
 
 byte[] payload = fory1.Serialize(new OneStringField { F1 = "hello" });
 TwoStringField evolved = fory2.Deserialize<TwoStringField>(payload);
@@ -108,7 +106,7 @@ Because C# uses the xlang wire format only, use `Compatible(false)` only after v
 ## Best Practices
 
 1. Keep compatible mode enabled for independently deployed services.
-2. Keep stable type IDs across versions.
+2. When registering types for dynamic or untyped reads, keep type IDs or names stable across versions.
 3. Add new fields with safe defaults.
 4. Use `CheckStructVersion(true)` with `Compatible(false)` for intentional same-schema payloads.
 

@@ -23,6 +23,7 @@ import 'dart:typed_data';
 import 'package:fory/src/memory/buffer.dart';
 import 'package:fory/src/config.dart';
 import 'package:fory/src/meta/meta_string.dart';
+import 'package:fory/src/meta/type_def.dart';
 import 'package:fory/src/meta/type_ids.dart';
 import 'package:fory/src/resolver/type_resolver.dart';
 import 'package:fory/src/types/int64.dart';
@@ -41,9 +42,9 @@ final class TypeMeta {
   });
 
   bool get hasUserTypeId =>
-      typeId == TypeIds.enumById ||
-      typeId == TypeIds.struct ||
-      typeId == TypeIds.ext ||
+      typeId == TypeIds.typedEnum ||
+      typeId == TypeIds.typedStruct ||
+      typeId == TypeIds.typedExt ||
       typeId == TypeIds.typedUnion;
 
   bool get hasEncodedName =>
@@ -52,6 +53,59 @@ final class TypeMeta {
           typeId == TypeIds.namedStruct ||
           typeId == TypeIds.namedExt ||
           typeId == TypeIds.namedUnion);
+}
+
+/// Target-independent checked wire TypeDef cached in L1 and referenced by
+/// per-root `sharedTypes`. Never mutates `wireTypeDef` or `owner`; target-owned
+/// adaptations live in the compact per-target cache below.
+final class CheckedTypeDef {
+  final TypeDef wireTypeDef;
+  final TypeInfo? owner;
+  TypeInfo? _lastTarget;
+  TypeInfo? _lastAdapted;
+  Map<Type, TypeInfo>? _adaptedByTarget;
+  TypeInfo? skippedStructTypeInfo;
+
+  CheckedTypeDef({
+    required this.wireTypeDef,
+    required this.owner,
+    TypeInfo? initialTarget,
+    TypeInfo? initialAdapted,
+  }) : _lastTarget = initialTarget,
+       _lastAdapted = initialAdapted;
+
+  Int64 get header => wireTypeDef.header;
+
+  @pragma('vm:prefer-inline')
+  TypeInfo? adaptedFor(TypeInfo target) {
+    if (identical(_lastTarget, target)) {
+      return _lastAdapted;
+    }
+    final map = _adaptedByTarget;
+    if (map == null) {
+      return null;
+    }
+    final adapted = map[target.type];
+    if (adapted != null) {
+      _lastTarget = target;
+      _lastAdapted = adapted;
+    }
+    return adapted;
+  }
+
+  void rememberAdaptation(TypeInfo target, TypeInfo adapted) {
+    final prevTarget = _lastTarget;
+    if (prevTarget == null || identical(prevTarget, target)) {
+      _lastTarget = target;
+      _lastAdapted = adapted;
+      return;
+    }
+    final map =
+        _adaptedByTarget ??= <Type, TypeInfo>{prevTarget.type: _lastAdapted!};
+    map[target.type] = adapted;
+    _lastTarget = target;
+    _lastAdapted = adapted;
+  }
 }
 
 final class TypeHeader {
@@ -125,35 +179,34 @@ final class TypeHeader {
 }
 
 final class ParsedTypeMetaCache {
-  final LinkedHashMap<Int64, TypeInfo> _entries =
-      LinkedHashMap<Int64, TypeInfo>(
+  final LinkedHashMap<Int64, CheckedTypeDef> _entries =
+      LinkedHashMap<Int64, CheckedTypeDef>(
         equals: TypeHeader.sameHash,
         hashCode: TypeHeader.hashCodeFor,
       );
-  TypeInfo? _cachedTypeInfo;
+  CheckedTypeDef? _cachedEntry;
 
   @pragma('vm:prefer-inline')
-  TypeInfo? lookup(TypeHeader header) {
-    // The hot hint is one TypeInfo object. The validated TypeDef header lives
-    // on that metadata object; do not add parallel header slots, sentinel
+  CheckedTypeDef? lookup(TypeHeader header) {
+    // The hot hint is one CheckedTypeDef object. The validated TypeDef header
+    // lives on that metadata object; do not add parallel header slots, sentinel
     // fields, accepted-header state, or body/hash/schema checks to this path.
-    final cached = _cachedTypeInfo;
-    if (cached != null &&
-        TypeHeader.sameHash(cached.cachedTypeDefHeader, header.value)) {
+    final cached = _cachedEntry;
+    if (cached != null && TypeHeader.sameHash(cached.header, header.value)) {
       return cached;
     }
     final resolved = _entries[header.value];
     if (resolved != null) {
-      _cachedTypeInfo = resolved;
+      _cachedEntry = resolved;
     }
     return resolved;
   }
 
   @pragma('vm:prefer-inline')
-  void remember(TypeHeader header, TypeInfo resolved) {
-    assert(TypeHeader.sameHash(resolved.cachedTypeDefHeader, header.value));
+  void remember(TypeHeader header, CheckedTypeDef resolved) {
+    assert(TypeHeader.sameHash(resolved.header, header.value));
     _entries[header.value] = resolved;
-    _cachedTypeInfo = resolved;
+    _cachedEntry = resolved;
   }
 }
 
@@ -165,15 +218,16 @@ final class TypeMetaDecoder {
     Buffer buffer, {
     required Config config,
     required TypeInfo Function(int typeId) resolveBuiltinTypeId,
-    required TypeInfo Function(int id) resolveUserById,
+    required TypeInfo Function(int typeId, int id) resolveUserById,
     required TypeInfo Function(
       int typeId,
       EncodedMetaString namespace,
       EncodedMetaString typeName,
     )
     resolveUserByEncodedNameCached,
+    required TypeInfo Function(int typeId) resolveUnboundNonEvolving,
     required TypeInfo? Function(int typeId) expectedNamedType,
-    required TypeMeta Function() readTypeDef,
+    required TypeMeta Function(int typeId) readTypeDef,
     required EncodedMetaString Function([EncodedMetaString? expected])
     readPackageMetaString,
     required EncodedMetaString Function([EncodedMetaString? expected])
@@ -188,12 +242,21 @@ final class TypeMetaDecoder {
       );
     }
     switch (typeId) {
-      case TypeIds.enumById:
+      case TypeIds.enumType:
       case TypeIds.struct:
       case TypeIds.ext:
+      case TypeIds.union:
+        return TypeMeta(
+          resolvedType: resolveUnboundNonEvolving(typeId),
+          typeId: typeId,
+          hasTypeDef: false,
+        );
+      case TypeIds.typedEnum:
+      case TypeIds.typedStruct:
+      case TypeIds.typedExt:
       case TypeIds.typedUnion:
         return TypeMeta(
-          resolvedType: resolveUserById(buffer.readVarUint32()),
+          resolvedType: resolveUserById(typeId, buffer.readVarUint32()),
           typeId: typeId,
           hasTypeDef: false,
         );
@@ -202,12 +265,13 @@ final class TypeMetaDecoder {
       case TypeIds.namedExt:
       case TypeIds.namedUnion:
         if (config.compatible) {
-          return readTypeDef();
+          return readTypeDef(typeId);
         }
         final expected = expectedNamedType(typeId);
         final namespace = readPackageMetaString(expected?.encodedNamespace);
         final typeName = readTypeNameMetaString(expected?.encodedTypeName);
         if (expected != null &&
+            expected.isNamed &&
             identical(namespace, expected.encodedNamespace) &&
             identical(typeName, expected.encodedTypeName)) {
           return TypeMeta(
@@ -226,8 +290,7 @@ final class TypeMetaDecoder {
           hasTypeDef: false,
         );
       case TypeIds.compatibleStruct:
-      case TypeIds.namedCompatibleStruct:
-        return readTypeDef();
+        return readTypeDef(typeId);
       default:
         throw StateError('Unsupported type id $typeId.');
     }

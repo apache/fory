@@ -147,11 +147,11 @@ func TestDeserializeRejectsRootTypeMismatch(t *testing.T) {
 func TestDeserializeRejectsRootPrimitiveSliceTypeMismatch(t *testing.T) {
 	f := NewFory(WithXlang(false), WithCompatible(false))
 
-	data := []byte{0, 0xff, byte(BINARY)}
+	data := []byte{ProtocolVersion2Flag, 0xff, byte(BINARY)}
 	var int32Result []int32
 	require.Error(t, Deserialize(f, data, &int32Result))
 
-	data = []byte{0, 0xff, byte(INT8_ARRAY)}
+	data = []byte{ProtocolVersion2Flag, 0xff, byte(INT8_ARRAY)}
 	var byteResult []byte
 	require.Error(t, Deserialize(f, data, &byteResult))
 }
@@ -159,7 +159,7 @@ func TestDeserializeRejectsRootPrimitiveSliceTypeMismatch(t *testing.T) {
 func TestDeserializeByteSliceAcceptsUint8ArrayRootType(t *testing.T) {
 	f := NewFory(WithXlang(false), WithCompatible(false))
 	buf := NewByteBuffer(nil)
-	buf.WriteByte(0)
+	buf.WriteByte(ProtocolVersion2Flag)
 	buf.WriteInt8(NotNullValueFlag)
 	buf.WriteUint8(uint8(UINT8_ARRAY))
 	buf.WriteLength(3)
