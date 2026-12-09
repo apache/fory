@@ -37,9 +37,9 @@ The Rust implementation provides versatile and high-performance serialization wi
 
 | Crate                                                                       | Description                                           | Version                                       |
 | --------------------------------------------------------------------------- | ----------------------------------------------------- | --------------------------------------------- |
-| [`fory`](https://github.com/apache/fory/blob/main/rust/fory)                | User-facing API, public Fory types, and derive macros | [1.7.7](https://crates.io/crates/fory)        |
-| [`fory-core`](https://github.com/apache/fory/blob/main/rust/fory-core/)     | Lower-level core crate for advanced integrations      | [1.7.7](https://crates.io/crates/fory-core)   |
-| [`fory-derive`](https://github.com/apache/fory/blob/main/rust/fory-derive/) | Procedural macro crate for direct derive-macro use    | [1.7.7](https://crates.io/crates/fory-derive) |
+| [`fory`](https://github.com/apache/fory/blob/main/rust/fory)                | User-facing API, public Fory types, and derive macros | [1.7.8](https://crates.io/crates/fory)        |
+| [`fory-core`](https://github.com/apache/fory/blob/main/rust/fory-core/)     | Lower-level core crate for advanced integrations      | [1.7.8](https://crates.io/crates/fory-core)   |
+| [`fory-derive`](https://github.com/apache/fory/blob/main/rust/fory-derive/) | Procedural macro crate for direct derive-macro use    | [1.7.8](https://crates.io/crates/fory-derive) |
 
 Most applications should depend on `fory` only. It re-exports the derive
 macros and the public Fory types needed by generated code. Use `fory-core`
@@ -52,14 +52,13 @@ Add Apache Fory™ to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-fory = "1.7.7"
+fory = "1.7.8"
 ```
 
 ### Basic Example
 
 ```rust
-use fory::{Fory, Error, Reader};
-use fory::ForyStruct;
+use fory::{Error, Fory, ForyStruct, Reader};
 
 #[derive(ForyStruct, Debug, PartialEq)]
 struct User {
@@ -69,8 +68,9 @@ struct User {
 }
 
 fn main() -> Result<(), Error> {
-    let mut fory = Fory::builder().xlang(true).build();
-    fory.register::<User>(1)?;
+    // Defaults: xlang=true, compatible=true, track_ref=false.
+    // Concrete declared types serialize and deserialize without registration.
+    let fory = Fory::default();
 
     let user = User {
         name: "Alice".to_string(),
@@ -119,10 +119,7 @@ struct Item {
 }
 
 fn main() -> Result<(), Error> {
-    let mut fory = Fory::builder().xlang(true).build();
-    fory.register::<Item>(1000)?;
-
-    let fory = Arc::new(fory);
+    let fory = Arc::new(Fory::default());
     let handles: Vec<_> = (0..8)
         .map(|i| {
             let shared = Arc::clone(&fory);
@@ -143,7 +140,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-**Tip:** Perform registrations (such as `fory.register::<T>(id)`) before spawning threads so every worker sees the same metadata. Once configured, wrapping the instance in `Arc` is enough to fan out serialization and deserialization tasks safely.
+**Tip:** Concrete declared types work without registration. If you register types for trait objects, `dyn Any`, unknown union cases, or explicit wire identities, complete all registrations before the first `serialize` or `deserialize` call and before sharing `Fory` across threads. Registration freezes permanently on the first root operation. Once configured, wrapping the instance in `Arc` is enough to fan out serialization and deserialization tasks safely.
 
 ## Use Cases
 

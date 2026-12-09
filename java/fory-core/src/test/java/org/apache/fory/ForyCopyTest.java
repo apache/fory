@@ -204,6 +204,8 @@ public class ForyCopyTest extends ForyTestBase {
   public void testCopyOnlySerializerStillRejectsSerialize() {
     Fory fory =
         builder().withCodegen(false).withRefCopy(true).requireClassRegistration(true).build();
+    fory.getTypeResolver()
+        .setTypeChecker((resolver, className) -> !className.equals(BeanB.class.getName()));
     BeanA beanA = BeanA.createBeanA(2);
     fory.register(BeanA.class);
     assertEquals(fory.copy(beanA), beanA);
@@ -214,6 +216,10 @@ public class ForyCopyTest extends ForyTestBase {
   public void testCopyFailureDoesNotLeakCopyDepth() {
     Fory fory =
         builder().withCodegen(false).withRefCopy(false).requireClassRegistration(true).build();
+    fory.getTypeResolver()
+        .setTypeChecker(
+            (resolver, className) ->
+                !className.equals(UnregisteredAfterCopyFailure.class.getName()));
     fory.registerSerializerAndType(
         ExplodingCopyBean.class, new ExplodingCopyBeanSerializer(fory.getTypeResolver()));
     Assert.assertThrows(Throwable.class, () -> fory.copy(new ExplodingCopyBean()));

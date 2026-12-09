@@ -85,3 +85,17 @@ final class ReusableArray<Element> {
         capacity = newCapacity
     }
 }
+
+extension ReusableArray {
+    @inline(__always)
+    func pushIfDifferent<T: AnyObject>(_ value: T) where Element == T? {
+        if used == capacity {
+            grow()
+        }
+        let slot = storage.advanced(by: used)
+        if slot.pointee !== value {
+            slot.pointee = value
+        }
+        used += 1
+    }
+}

@@ -811,26 +811,28 @@ private:
     }
   }
 
-  /// Compute the precomputed header value.
+  /// Compute the precomputed Fory 2.0 header value.
   static uint8_t compute_header(bool xlang) {
-    uint8_t flags = 0;
+    uint8_t flags = kProtocolVersion2Flag;
     if (xlang) {
-      flags |= (1 << 0);
+      flags |= kHeaderXlangFlag;
     }
     return flags;
   }
 
   FORY_NOINLINE Error invalid_root_header(uint8_t header) const {
-    constexpr uint8_t xlang_flag = 1 << 0;
-    constexpr uint8_t oob_flag = 1 << 1;
-    constexpr uint8_t known_flags = xlang_flag | oob_flag;
+    constexpr uint8_t known_flags =
+        kProtocolVersionMask | kHeaderXlangFlag | kHeaderOobFlag;
+    if ((header & kProtocolVersionMask) != kProtocolVersion2Flag) {
+      return Error::invalid_data("Unsupported Fory protocol version in header");
+    }
     if ((header & ~known_flags) != 0) {
       return Error::invalid_data("Unsupported root header bitmap");
     }
-    if ((header & oob_flag) != 0) {
+    if ((header & kHeaderOobFlag) != 0) {
       return Error::invalid_data("Out-of-band mode is not supported");
     }
-    const bool payload_xlang = (header & xlang_flag) != 0;
+    const bool payload_xlang = (header & kHeaderXlangFlag) != 0;
     return Error::invalid_data(
         "Protocol mismatch: payload xlang=" +
         std::string(payload_xlang ? "true" : "false") +
@@ -914,11 +916,11 @@ private:
     if (write_root_type_info_ != nullptr && write_root_type_info_key_ == ctid) {
       return write_root_type_info_;
     }
-    FORY_TRY(type_info,
-             write_ctx_->type_resolver().template get_type_info<T>());
+    FORY_TRY(slot,
+             write_ctx_->type_resolver().template get_or_init_local_slot<T>());
     write_root_type_info_key_ = ctid;
-    write_root_type_info_ = type_info;
-    return type_info;
+    write_root_type_info_ = slot->type_info;
+    return slot->type_info;
   }
 
   bool finalized_;

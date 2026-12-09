@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-module github.com/apache/fory/go/fory
+module github.com/apache/fory/go/fory/v2
 
 go 1.25.0
 

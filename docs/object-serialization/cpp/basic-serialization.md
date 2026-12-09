@@ -71,8 +71,6 @@ FORY_STRUCT(Person, name, age, address, hobbies, metadata);
 
 int main() {
   auto fory = Fory::builder().xlang(true).build();
-  fory.register_struct<Address>(100);
-  fory.register_struct<Person>(200);
 
   Person person{
       "John Doe",
@@ -94,7 +92,6 @@ int main() {
 
 ```cpp
 auto fory = Fory::builder().xlang(true).build();
-fory.register_struct<MyStruct>(1);
 
 MyStruct obj{/* ... */};
 
@@ -177,7 +174,7 @@ Common error types:
 
 ## The FORY_STRUCT Macro
 
-The `FORY_STRUCT` macro registers a class for serialization (struct works the
+The `FORY_STRUCT` macro declares a class's serialized fields (struct works the
 same way):
 
 ```cpp
@@ -213,7 +210,7 @@ public:
 ### Accessor Properties
 
 Use `FORY_PROPERTY` when the serialized field is exposed through accessor
-methods instead of a data member. This keeps the type registered as a normal
+methods instead of a data member. This keeps the type serialized as a normal
 struct type:
 
 ```cpp
@@ -328,7 +325,8 @@ struct Derived : Base {
 
 ## Nested Structs
 
-Nested structs are fully supported:
+Nested structs are fully supported and work without registration for concrete
+declared-type serialization and deserialization:
 
 ```cpp
 struct Inner {
@@ -342,15 +340,16 @@ struct Outer {
   FORY_STRUCT(Outer, inner, label);
 };
 
-// Both must be registered
-fory.register_struct<Inner>(1);
-fory.register_struct<Outer>(2);
+auto fory = Fory::builder().xlang(true).build();
+Outer obj{{42}, "nested"};
+auto bytes = fory.serialize(obj).value();
+auto decoded = fory.deserialize<Outer>(bytes).value();
 ```
 
 ## Performance Tips
 
 - **Buffer Reuse**: Use `serialize_to(buffer, obj)` with pre-allocated buffers
-- **Pre-registration**: Register all types before serialization starts
+- **Registration Freeze**: Complete any registrations needed for polymorphism, `std::any`, or explicit wire IDs/names before the first `serialize` or `deserialize` call
 - **Single-Threaded**: Use `build()` instead of `build_thread_safe()` when possible
 - **Disable Tracking**: Use `track_ref(false)` when references aren't needed
 - **Compact Encoding**: Variable-length encoding for space efficiency
@@ -380,6 +379,8 @@ auto fory = Fory::builder().xlang(true).build();
 ```
 
 ### Xlang Example
+
+When a consumer reads dynamically without a declared target type (as in the Java and Python untyped `deserialize(bytes)` calls below), register matching type IDs or names on every peer. When every peer deserializes with an explicit concrete target type, registration is optional and peers with unregistered, ID-registered, or name-registered configurations interoperate directly.
 
 #### C++ Producer
 
@@ -548,7 +549,7 @@ struct Person {
   int32_t age;        // Field 1
   std::string email;  // Field 2
 };
-FORY_STRUCT(Person, name, age, email);  // Order matters!
+FORY_STRUCT(Person, name, age, email);  // Fields are matched by snake_case name
 ```
 
 #### Java
@@ -572,7 +573,9 @@ class Person:
 
 ### Type ID Consistency
 
-All languages must use the same type IDs:
+Concrete declared-type reads interoperate across languages without registration (and interoperate asymmetrically if one peer registers by ID or name while the reader decodes into a concrete target type).
+
+When any peer reads dynamically without a declared target type, or uses polymorphic fields or `std::any`, all participating languages must register matching type IDs or names:
 
 ```cpp
 // C++
@@ -618,7 +621,7 @@ Compatible mode allows:
 Error: Type mismatch: expected 100, got 101
 ```
 
-**Solution:** Ensure type IDs match across all languages.
+**Solution:** Ensure registered type IDs or names do not conflict across peers.
 
 #### Encoding Errors
 

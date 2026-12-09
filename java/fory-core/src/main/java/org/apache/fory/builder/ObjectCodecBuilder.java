@@ -106,8 +106,8 @@ public class ObjectCodecBuilder extends BaseObjectCodecBuilder {
     Collection<Descriptor> descriptors;
     DescriptorGrouper grouper;
     boolean shareMeta = fory.getConfig().isMetaShareEnabled();
-    if (shareMeta) {
-      TypeDef typeDef = typeResolver(r -> r.getTypeDef(beanClass, true));
+    TypeDef typeDef = shareMeta ? typeResolver(r -> r.getTypeDef(beanClass, true)) : null;
+    if (typeDef != null && !typeDef.isIdentityOnly()) {
       descriptors = typeResolver(r -> typeDef.getDescriptors(r, beanClass));
       grouper = typeResolver(r -> r.createDescriptorGrouper(typeDef, beanClass));
     } else {
@@ -943,6 +943,25 @@ public class ObjectCodecBuilder extends BaseObjectCodecBuilder {
         int index = recordReversedMapping.get(d.getName());
         return new Expression.AssignArrayElem(bean, value, Literal.ofInt(index));
       }
+    }
+    if (!isRecord
+        && !(this instanceof CompatibleCodecBuilder)
+        && JdkVersion.MAJOR_VERSION < 25
+        && d.getField() != null
+        && !d.getField().getType().isPrimitive()
+        && d.getField().getType() != Object.class
+        && !sourcePublicAccessible(d.getField().getType())
+        && (d.isTrackingRef() || !isMonomorphic(d))) {
+      // On JDK < 25, Unsafe.putObject performs no checkcast and tryInlineCast skips non-public
+      // field types. Validate runtime type before Unsafe store to prevent heap pollution.
+      value =
+          new StaticInvoke(
+              AbstractObjectSerializer.class,
+              "checkFieldValueType",
+              OBJECT_TYPE,
+              value,
+              getClassExpr(d.getField().getType()),
+              Literal.ofString(d.getName()));
     }
     return super.setFieldValue(bean, d, value);
   }

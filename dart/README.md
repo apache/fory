@@ -108,11 +108,16 @@ Serialize and deserialize:
 
 ```dart
 final fory = Fory();
-PersonForyModule.register(fory, Person, name: 'example.Person');
+PersonForyModule.register(fory, Person);
 
 final bytes = fory.serialize(Person()..name = 'Ada'..age = 36);
 final roundTrip = fory.deserialize<Person>(bytes);
 ```
+
+Omitting `id:` and `name:` binds the generated schema for declared-type
+serialization without wire-identity registration. Pass `id:` or `name:` only
+when using dynamic `Object?` values, polymorphic fields, or untyped cross-peer
+deserialization.
 
 Ordinary annotated classes serialize one flattened view of their concrete
 superclass and applied-mixin storage. See

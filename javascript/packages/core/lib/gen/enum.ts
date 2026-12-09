@@ -100,46 +100,63 @@ class EnumSerializerGenerator extends BaseSerializerGenerator {
 
   readTypeInfo(): string {
     const internalTypeId = this.getInternalTypeId();
-    let readUserTypeIdStmt = "";
-    let namesStmt = "";
+    const wireTypeId = this.scope.uniqueName("wireTypeId");
+    const identityKind = this.typeInfo.identityKind;
+    let bodyStmt = "";
     switch (internalTypeId) {
       case TypeId.ENUM:
-        readUserTypeIdStmt = `${this.builder.reader.readVarUint32Small7()};`;
+        bodyStmt = `
+          if (${wireTypeId} !== ${TypeId.ENUM}) {
+            ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.ENUM, identityKind)};
+          }
+        `;
         break;
-      case TypeId.NAMED_ENUM:
-        if (this.builder.resolver.isCompatible()) {
-          namesStmt = `
-            ${this.builder.typeMetaResolver.readNamedTypeMeta(
-              TypeId.NAMED_ENUM,
-              this.typeInfo.namespace,
-              this.typeInfo.typeName,
-              "serializer",
-            )};
-          `;
-        } else {
-          namesStmt = `
-            ${
-              // skip the namespace
-              this.builder.metaStringResolver.readNamespace()
+      case TypeId.TYPED_ENUM: {
+        const wireUserTypeId = this.scope.uniqueName("wireUserTypeId");
+        bodyStmt = `
+          if (${wireTypeId} === ${TypeId.TYPED_ENUM}) {
+            const ${wireUserTypeId} = ${this.builder.reader.readVarUint32Small7()};
+            if (${wireUserTypeId} !== ${this.typeInfo.userTypeId}) {
+              ${this.builder.typeMetaResolver.throwUserTypeIdMismatch(TypeId.TYPED_ENUM, this.typeInfo.userTypeId, wireUserTypeId)};
             }
-
-            ${
-              // skip the type name
-              this.builder.metaStringResolver.readTypeName()
-            }
-          `;
-        }
+          } else {
+            ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.TYPED_ENUM, identityKind)};
+          }
+        `;
         break;
+      }
+      case TypeId.NAMED_ENUM: {
+        const wireNs = this.scope.uniqueName("wireNs");
+        const wireName = this.scope.uniqueName("wireName");
+        bodyStmt = `
+          if (${wireTypeId} === ${TypeId.NAMED_ENUM}) {
+            ${
+              this.builder.resolver.isCompatible()
+                ? `${this.builder.typeMetaResolver.readNamedTypeMeta(
+                    TypeId.NAMED_ENUM,
+                    this.typeInfo.namespace,
+                    this.typeInfo.typeName,
+                  )};`
+                : `
+                  const ${wireNs} = ${this.builder.metaStringResolver.readNamespace()};
+                  const ${wireName} = ${this.builder.metaStringResolver.readTypeName()};
+                  if (${wireNs} !== ${CodecBuilder.sourceString(this.typeInfo.namespace)} || ${wireName} !== ${CodecBuilder.sourceString(this.typeInfo.typeName)}) {
+                    ${this.builder.typeMetaResolver.throwNamedTypeMismatch(TypeId.NAMED_ENUM, this.typeInfo.namespace, this.typeInfo.typeName, wireNs, wireName)};
+                  }
+                `
+            }
+          } else {
+            ${this.builder.typeMetaResolver.readAsymmetricNonEvolvingTypeInfo(wireTypeId, TypeId.NAMED_ENUM, identityKind)};
+          }
+        `;
+        break;
+      }
       default:
         break;
     }
     return `
-      ${
-        // skip the typeId
-        this.builder.reader.readUint8()
-      }
-      ${readUserTypeIdStmt}
-      ${namesStmt}
+      const ${wireTypeId} = ${this.builder.reader.readUint8()};
+      ${bodyStmt}
     `;
   }
 
@@ -149,6 +166,8 @@ class EnumSerializerGenerator extends BaseSerializerGenerator {
     let writeUserTypeIdStmt = "";
     switch (internalTypeId) {
       case TypeId.ENUM:
+        break;
+      case TypeId.TYPED_ENUM:
         writeUserTypeIdStmt = this.builder.writer.writeVarUint32Small7(this.typeInfo.userTypeId);
         break;
       case TypeId.NAMED_ENUM:
@@ -157,7 +176,10 @@ class EnumSerializerGenerator extends BaseSerializerGenerator {
             "enumTypeInfoBytes",
             `new Uint8Array([${this.typeMeta!.toBytes().join(",")}])`,
           );
-          typeMeta = this.builder.typeMetaResolver.writeTypeMeta(this.builder.getTypeInfo(), bytes);
+          const ownerTypeInfo = this.typeInfo.named
+            ? `${this.builder.typeResolver.getSerializerByName(this.typeInfo.named)}.getTypeInfo()`
+            : this.builder.getTypeInfo();
+          typeMeta = this.builder.typeMetaResolver.writeTypeMeta(ownerTypeInfo, bytes);
         } else {
           const typeInfo = this.typeInfo;
           const nsBytes = this.scope.declare(
@@ -238,4 +260,5 @@ class EnumSerializerGenerator extends BaseSerializerGenerator {
 }
 
 CodegenRegistry.register(TypeId.ENUM, EnumSerializerGenerator);
+CodegenRegistry.register(TypeId.TYPED_ENUM, EnumSerializerGenerator);
 CodegenRegistry.register(TypeId.NAMED_ENUM, EnumSerializerGenerator);

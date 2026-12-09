@@ -66,13 +66,21 @@ class TypeDefEncoder {
     TypeInfo typeInfo = resolver.getTypeInfo(type);
     List<Descriptor> descriptors;
     int typeId = typeInfo.getTypeId();
-    if (Types.isStructType(typeId)) {
+    if (isFieldBearingStructTypeId(typeId)) {
       descriptors = descriptorGrouper.getSortedDescriptors();
     } else {
+      // Non-evolving NAMED_* types (including NAMED_STRUCT) emit identity-only TypeDefs with no
+      // field metadata in Fory 2.0.
       descriptors = new ArrayList<>();
     }
     return buildTypeDefWithFieldInfos(
         resolver, type, buildFieldsInfoFromDescriptors(resolver, type, descriptors));
+  }
+
+  private static boolean isFieldBearingStructTypeId(int typeId) {
+    return typeId == Types.COMPATIBLE_STRUCT
+        || typeId == Types.STRUCT
+        || typeId == Types.TYPED_STRUCT;
   }
 
   static List<Descriptor> dropShadowedXlangNameFields(Class<?> type, List<Descriptor> descriptors) {
@@ -167,11 +175,14 @@ class TypeDefEncoder {
       XtypeResolver resolver, Class<?> type, List<FieldInfo> fieldInfos) {
     fieldInfos = new ArrayList<>(fieldInfos);
     TypeInfo typeInfo = resolver.getTypeInfo(type);
+    int rawTypeId = typeInfo.getTypeId();
+    int encodedTypeId = isFieldBearingStructTypeId(rawTypeId) ? Types.COMPATIBLE_STRUCT : rawTypeId;
     MemoryBuffer encodeTypeDef = encodeTypeDef(resolver, type, fieldInfos);
     byte[] typeDefBytes = encodeTypeDef.getBytes(0, encodeTypeDef.writerIndex());
     TypeDef typeDef =
         new TypeDef(
-            new ClassSpec(type, typeInfo.getTypeId(), typeInfo.getUserTypeId()),
+            new ClassSpec(
+                type, encodedTypeId, typeInfo.getUserTypeId(), typeInfo.getIdentityKind()),
             fieldInfos,
             encodeTypeDef.getInt64(0),
             typeDefBytes);
@@ -182,9 +193,9 @@ class TypeDefEncoder {
   }
 
   static final int SMALL_NUM_FIELDS_THRESHOLD = 0b11111;
-  static final int REGISTER_BY_NAME_FLAG = 0b0010_0000;
-  static final int COMPATIBLE_FLAG = 0b0100_0000;
-  static final int STRUCT_FLAG = 0b1000_0000;
+  static final int IDENTITY_KIND_SHIFT = 5;
+  static final int IDENTITY_KIND_MASK = 0b0110_0000;
+  static final int EVOLVING_STRUCT_FLAG = 0b1000_0000;
   static final int FIELD_NAME_SIZE_THRESHOLD = 0b1111;
 
   // see spec documentation: docs/specification/xlang_serialization_spec.md
@@ -192,71 +203,65 @@ class TypeDefEncoder {
   static MemoryBuffer encodeTypeDef(XtypeResolver resolver, Class<?> type, List<FieldInfo> fields) {
     TypeInfo typeInfo = resolver.getTypeInfo(type);
     int typeId = typeInfo.getTypeId();
-    boolean isStruct = Types.isStructType(typeId);
+    boolean isFieldBearingStruct = isFieldBearingStructTypeId(typeId);
     Preconditions.checkArgument(
-        isStruct || fields.isEmpty(), "Non-struct TypeDef %s cannot carry field metadata", typeId);
+        isFieldBearingStruct || fields.isEmpty(),
+        "Non-evolving TypeDef %s cannot carry field metadata",
+        typeId);
     MemoryBuffer buffer = MemoryBuffer.newHeapBuffer(128);
     buffer.writeByte(-1); // placeholder for header, update later
-    if (isStruct) {
+    if (isFieldBearingStruct) {
       int fieldCount = fields.size();
-      int currentClassHeader = STRUCT_FLAG | Math.min(fieldCount, SMALL_NUM_FIELDS_THRESHOLD);
-      if (typeId == Types.COMPATIBLE_STRUCT || typeId == Types.NAMED_COMPATIBLE_STRUCT) {
-        currentClassHeader |= COMPATIBLE_FLAG;
-      }
+      byte identityKind = typeInfo.getIdentityKind();
+      int currentClassHeader =
+          EVOLVING_STRUCT_FLAG
+              | ((identityKind & 0b11) << IDENTITY_KIND_SHIFT)
+              | Math.min(fieldCount, SMALL_NUM_FIELDS_THRESHOLD);
       if (fieldCount >= SMALL_NUM_FIELDS_THRESHOLD) {
-        buffer.writeVarUInt32(fieldCount - SMALL_NUM_FIELDS_THRESHOLD);
+        buffer.writeVarUInt32Small7(fieldCount - SMALL_NUM_FIELDS_THRESHOLD);
       }
-      if (resolver.isRegisteredById(type)) {
+      if (identityKind == Types.IDENTITY_BY_ID) {
         Preconditions.checkArgument(
-            typeInfo.getUserTypeId() != -1,
-            "User type id is required for typeId %s",
-            typeInfo.getTypeId());
+            typeInfo.getUserTypeId() != -1, "User type id is required for BY_ID COMPATIBLE_STRUCT");
         buffer.writeVarUInt32(typeInfo.getUserTypeId());
-      } else {
-        Preconditions.checkArgument(resolver.isRegisteredByName(type));
-        currentClassHeader |= REGISTER_BY_NAME_FLAG;
+      } else if (identityKind == Types.IDENTITY_BY_NAME) {
         String ns = typeInfo.decodeNamespace();
         String typename = typeInfo.decodeTypeName();
         writePkgName(buffer, ns);
         writeTypeName(buffer, typename);
+      } else {
+        Preconditions.checkArgument(
+            identityKind == Types.IDENTITY_UNBOUND, "Unsupported identity kind %s", identityKind);
       }
       buffer.putByte(0, currentClassHeader);
       writeFieldsInfo(resolver, buffer, fields);
     } else {
-      buffer.putByte(0, nonStructKindCode(typeId));
-      if (resolver.isRegisteredById(type)) {
-        Preconditions.checkArgument(
-            typeInfo.getUserTypeId() != -1,
-            "User type id is required for typeId %s",
-            typeInfo.getTypeId());
-        buffer.writeVarUInt32(typeInfo.getUserTypeId());
-      } else {
-        Preconditions.checkArgument(resolver.isRegisteredByName(type));
-        String ns = typeInfo.decodeNamespace();
-        String typename = typeInfo.decodeTypeName();
-        writePkgName(buffer, ns);
-        writeTypeName(buffer, typename);
-      }
+      buffer.putByte(0, identityOnlyKindCode(typeId));
+      Preconditions.checkArgument(
+          typeInfo.getIdentityKind() == Types.IDENTITY_BY_NAME,
+          "Identity-only xlang TypeDef requires BY_NAME identity, got %s for %s",
+          typeInfo.getIdentityKind(),
+          type);
+      String ns = typeInfo.decodeNamespace();
+      String typename = typeInfo.decodeTypeName();
+      writePkgName(buffer, ns);
+      writeTypeName(buffer, typename);
     }
     return prependHeader(buffer, false);
   }
 
-  static int nonStructKindCode(int typeId) {
+  static int identityOnlyKindCode(int typeId) {
     switch (typeId) {
-      case Types.ENUM:
-        return 0;
       case Types.NAMED_ENUM:
+        return 0;
+      case Types.NAMED_STRUCT:
         return 1;
-      case Types.EXT:
-        return 2;
       case Types.NAMED_EXT:
-        return 3;
-      case Types.TYPED_UNION:
-        return 4;
+        return 2;
       case Types.NAMED_UNION:
-        return 5;
+        return 3;
       default:
-        throw new IllegalArgumentException("Unsupported TypeDef kind " + typeId);
+        throw new IllegalArgumentException("Unsupported identity-only TypeDef kind " + typeId);
     }
   }
 

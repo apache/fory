@@ -30,7 +30,7 @@ import { AnyHelper } from "../packages/core/lib/gen/any";
 import { localTypeMetaSymbol, TypeMeta } from "../packages/core/lib/meta/TypeMeta";
 import { x64hash128 } from "../packages/core/lib/murmurHash3";
 import { BinaryReader } from "../packages/core/lib/reader";
-import { RefFlags, TypeId } from "../packages/core/lib/type";
+import { RefFlags, TypeId, TypeIdentityKind } from "../packages/core/lib/type";
 import { MAX_FIELD_ID } from "../packages/core/lib/typeInfo";
 import { BinaryWriter } from "../packages/core/lib/writer";
 import { describe, expect, test } from "@jest/globals";
@@ -1126,7 +1126,8 @@ describe("typemeta", () => {
     const bodyOffset = typeMetaBodyOffset(bytes);
 
     expect(bytes[bodyOffset] & 0x1f).toBe(0x1f);
-    expect(bytes[bodyOffset] & 0x20).toBe(0);
+    expect(bytes[bodyOffset] & 0x80).toBe(0x80);
+    expect((bytes[bodyOffset] >>> 5) & 0b11).toBe(TypeIdentityKind.BY_ID);
 
     reader.reset(bytes);
     const decoded = TypeMeta.fromBytes(reader);
@@ -1623,6 +1624,7 @@ describe("typemeta", () => {
         getSerializerById: () => undefined,
         getSerializerByName: () => undefined,
         getSerializerByData: () => undefined,
+        getUnknownStructSerializer: () => ({}),
         isCompatible: () => true,
         generateReadSerializer: () => {
           throw new Error("unused");
@@ -1639,8 +1641,11 @@ describe("typemeta", () => {
     const originalTypeInfo = Type.struct(7313, {
       value: Type.int32().setId(1),
     });
+    const mismatchedTypeInfo = Type.struct(7314, {
+      value: Type.int32().setId(1),
+    });
     const localTypeMetaA = TypeMeta.fromTypeInfo(originalTypeInfo);
-    const localTypeMetaB = TypeMeta.fromTypeInfo(originalTypeInfo);
+    const localTypeMetaB = TypeMeta.fromTypeInfo(mismatchedTypeInfo);
     const localHashA = localTypeMetaA.getHash();
     const originalA = {
       [localTypeMetaSymbol]: localTypeMetaA,
@@ -1650,9 +1655,9 @@ describe("typemeta", () => {
     } as any;
     const originalB = {
       [localTypeMetaSymbol]: localTypeMetaB,
-      getTypeInfo: () => originalTypeInfo,
+      getTypeInfo: () => mismatchedTypeInfo,
       getTypeId: () => typeMeta.getTypeId(),
-      getUserTypeId: () => 7313,
+      getUserTypeId: () => 7314,
     } as any;
     const readStructInfo = (localHash: number, original: any) => {
       context.reset(bytes);
@@ -1665,6 +1670,10 @@ describe("typemeta", () => {
       "Compatible TypeMeta owner mismatch",
     );
     const checked = (context as any).typeMetaCache.get(typeMeta.getHash()) as TypeMeta;
+    const origGetTypeId = checked.getTypeId;
+    const origGetNs = checked.getNs;
+    const origGetTypeName = checked.getTypeName;
+    const origGetUserTypeId = checked.getUserTypeId;
     (checked as any).getTypeId = () => {
       throw new Error("cache hit must not inspect TypeMeta");
     };
@@ -1684,6 +1693,12 @@ describe("typemeta", () => {
     context.reset(writer.dump());
     expect(context.readCompatibleStructSerializer(localHashA, originalA)).toBe(serializers[0]);
     expect(context.readCompatibleStructSerializer(localHashA, originalA)).toBe(serializers[0]);
+
+    // Restore getters before checking an uncached mismatched owner on the back-ref path.
+    (checked as any).getTypeId = origGetTypeId;
+    (checked as any).getNs = origGetNs;
+    (checked as any).getTypeName = origGetTypeName;
+    (checked as any).getUserTypeId = origGetUserTypeId;
     context.reset(writer.dump());
     expect(context.readCompatibleStructSerializer(localHashA, originalA)).toBe(serializers[0]);
     expect(() => context.readCompatibleStructSerializer(localHashA, originalB)).toThrow(
@@ -2227,23 +2242,28 @@ describe("typemeta", () => {
     const readerType = Type.struct(7218, {
       values: Type.int32Array().setId(1),
     });
-    const bytes = writerFory.register(writerType).serialize({
-      values: [0, 1, -1],
-    });
-    const result = readerFory.register(readerType).deserialize(bytes);
-
-    expect(Array.from(result.values as Int32Array)).toEqual([0, 1, -1]);
-
     const taggedWriterType = Type.struct(7219, {
       values: Type.list(Type.int64({ encoding: "tagged" })).setId(1),
     });
     const taggedReaderType = Type.struct(7219, {
       values: Type.int64Array().setId(1),
     });
-    const taggedBytes = writerFory.register(taggedWriterType).serialize({
+    const writer = writerFory.register(writerType);
+    const reader = readerFory.register(readerType);
+    const taggedWriter = writerFory.register(taggedWriterType);
+    const taggedReader = readerFory.register(taggedReaderType);
+
+    const bytes = writer.serialize({
+      values: [0, 1, -1],
+    });
+    const result = reader.deserialize(bytes);
+
+    expect(Array.from(result.values as Int32Array)).toEqual([0, 1, -1]);
+
+    const taggedBytes = taggedWriter.serialize({
       values: [0n, 1n, -1n],
     });
-    const taggedResult = readerFory.register(taggedReaderType).deserialize(taggedBytes);
+    const taggedResult = taggedReader.deserialize(taggedBytes);
 
     expect(Array.from(taggedResult.values as BigInt64Array)).toEqual([0n, 1n, -1n]);
   });
@@ -3010,13 +3030,14 @@ describe("typemeta", () => {
     expect(result).toBeInstanceOf(EmptyWrapper);
   });
 
-  // Bytes a spec-conformant peer (for example Java) emits for a named struct
-  // with namespace "example", typeName "Type_1", and one fixed int32 field
-  // "v". The type name uses LOWER_UPPER_DIGIT_SPECIAL, where char value 63 is
+  // Bytes a Fory 2.0 spec-conformant peer (for example Java) emits for a named
+  // compatible struct with namespace "example", typeName "Type_1", and one
+  // fixed int32 field "v". Body byte 0 is 0xC1 (field-bearing | BY_NAME | 1),
+  // and the type name uses LOWER_UPPER_DIGIT_SPECIAL where char value 63 is
   // "_" per the spec's type-name special-char set ("$", "_").
   const specTypeNameMetaBytes = new Uint8Array([
-    16, 64, 45, 74, 58, 106, 49, 48, 161, 21, 18, 224, 99, 214, 64, 22, 90, 193, 226, 127, 168, 64,
-    4, 84,
+    16, 176, 66, 106, 129, 138, 222, 89, 193, 21, 18, 224, 99, 214, 64, 22, 90, 193, 226, 127, 168,
+    64, 4, 84,
   ]);
 
   test("decodes spec char value 63 in type names as underscore", () => {

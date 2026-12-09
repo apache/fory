@@ -34,8 +34,7 @@ Apache Fory™ provides automatic serialization of complex object graphs, preser
 - Efficient binary encoding with variable-length integers
 
 ```rust
-use fory::{Fory, Error};
-use fory::ForyStruct;
+use fory::{Fory, ForyStruct};
 use std::collections::HashMap;
 
 #[derive(ForyStruct, Debug, PartialEq)]
@@ -54,9 +53,7 @@ struct Address {
     country: String,
 }
 
-let mut fory = Fory::builder().xlang(true).build();
-fory.register_by_name::<Address>("example.Address").unwrap();
-fory.register_by_name::<Person>("example.Person").unwrap();
+let fory = Fory::default();
 
 let person = Person {
     name: "John Doe".to_string(),
@@ -72,7 +69,7 @@ let person = Person {
     ]),
 };
 
-let bytes = fory.serialize(&person).unwrap();
+let bytes = fory.serialize(&person)?;
 let decoded: Person = fory.deserialize(&bytes)?;
 assert_eq!(person, decoded);
 ```
@@ -134,8 +131,7 @@ struct Message {
     attachment: Box<[u8]>,
 }
 
-let mut fory = Fory::builder().build();
-fory.register::<Message>(100)?;
+let fory = Fory::default();
 let value = Message {
     text: Arc::from("hello"),
     values: vec![1, 2, 3].into(),
@@ -182,7 +178,7 @@ let later = timestamp.checked_add_duration(duration)?;
 
 ```toml
 [dependencies]
-fory = { version = "1.7.7", features = ["chrono"] }
+fory = { version = "1.7.8", features = ["chrono"] }
 ```
 
 ### Custom Types
@@ -196,8 +192,7 @@ type set.
 ```rust
 use fory::{Fory, Reader};
 
-let mut fory = Fory::builder().xlang(true).build();
-fory.register::<MyStruct>(1)?;
+let fory = Fory::default();
 
 let obj = MyStruct { /* ... */ };
 
@@ -253,26 +248,29 @@ Rust, JavaScript/TypeScript, C#, Swift, Dart, Scala, and Kotlin.
 
 ### Xlang Configuration
 
-Rust defaults to xlang mode with compatible schema evolution. Set the mode explicitly in xlang examples:
+Rust defaults to xlang mode with compatible schema evolution. Concrete declared types serialize and deserialize across languages without registration (and interoperate asymmetrically if one peer registers by ID or name and another reads into a concrete target type).
+
+Register matching type IDs or names before the first root `serialize` or `deserialize` call when any peer deserializes dynamically without a declared target type, or when using `dyn Any`, `dyn Trait`, or `UnknownCase`:
 
 ```rust
 use fory::Fory;
 
-// Use xlang mode
-let mut fory = Fory::builder().xlang(true).build();
+// Concrete declared-type reads work without registration:
+let fory = Fory::builder().xlang(true).build();
 
-// Register types with consistent IDs across languages
-fory.register::<MyStruct>(100)?;
+// Register types when a peer reads dynamically or polymorphically:
+let mut dynamic_fory = Fory::builder().xlang(true).build();
+dynamic_fory.register::<MyStruct>(100)?;
 
-// Or, on a different Fory instance, use name-based registration
-// fory.register_by_name::<MyStruct>("com.example.MyStruct")?;
+// Or, on a different Fory instance, use name-based registration:
+// dynamic_fory.register_by_name::<MyStruct>("com.example.MyStruct")?;
 ```
 
 ### Type Registration for Xlang
 
 #### Register by ID
 
-For fast, compact serialization with consistent IDs across languages:
+For compact explicit wire identities shared with dynamic or untyped peers:
 
 ```rust
 let mut fory = Fory::builder().xlang(true).build();
@@ -282,7 +280,7 @@ fory.register::<User>(100)?;  // Same ID in Java, Python, etc.
 
 #### Register by Name
 
-For more flexible type naming:
+For name-based wire identities shared across languages:
 
 ```rust
 fory.register_by_name::<User>("com.example.User")?;
@@ -290,11 +288,12 @@ fory.register_by_name::<User>("com.example.User")?;
 
 ### Xlang Example
 
+When a peer deserializes dynamically without a declared target type (as in the Java and Python untyped `deserialize` calls below), register matching type IDs or names on every peer.
+
 #### Rust (Serializer)
 
 ```rust
-use fory::Fory;
-use fory::ForyStruct;
+use fory::{Fory, ForyStruct};
 
 #[derive(ForyStruct)]
 struct Person {
@@ -318,7 +317,8 @@ let bytes = fory.serialize(&person)?;
 #### Third-Party Rust Types
 
 An external structural serializer gives a third-party Rust type the same xlang
-schema as an equivalent local derive:
+schema as an equivalent local derive, and works without registration for
+concrete declared targets:
 
 ```rust
 #[derive(ForyStruct)]
@@ -328,10 +328,10 @@ struct UserSerializer {
     age: u32,
 }
 
-let mut fory = Fory::builder().xlang(true).build();
-fory.register::<UserSerializer>(100)?;
+let fory = Fory::builder().xlang(true).build();
 
 let bytes = fory.serialize_with::<UserSerializer>(&user)?;
+let decoded = fory.deserialize_with::<UserSerializer>(&bytes)?;
 ```
 
 Container roots compose with carrier serializers and keep the ordinary xlang
@@ -345,8 +345,8 @@ let bytes =
 ```
 
 Only xlang-representable schemas are accepted. A native Rust enum variant with
-multiple tuple or named fields is supported with `xlang(false)`, but its
-serializer registration is rejected in xlang mode. See
+multiple tuple or named fields is supported with `xlang(false)`, but using or
+registering it in xlang mode returns an error. See
 [External-Type Serialization](external-types.md).
 
 #### Dynamic Rust Carriers
@@ -442,10 +442,11 @@ explicit array field attribute when the schema is dense `array<T>`.
 
 ### Interoperability Best Practices
 
-1. **Use consistent type IDs** across all languages
-2. **Keep compatible mode** for schema evolution
-3. **Register all types** before serialization
-4. **Test cross-language** compatibility during development
+1. **Use declared target types** when both peers know the concrete schema—no registration required
+2. **Use consistent type IDs or names** across peers when any side reads dynamically or polymorphically
+3. **Keep compatible mode** for independent schema evolution
+4. **Complete any registrations** before the first root `serialize` or `deserialize` call
+5. **Test cross-language** compatibility during development
 
 ### Specifications and References
 
@@ -525,13 +526,7 @@ fn complex_struct() {
         c6: 4.0,
     };
 
-    let mut fory = Fory::builder().xlang(true).build();
-    fory
-        .register_by_name::<Animal>("example.foo2")
-        .expect("register Animal");
-    fory
-        .register_by_name::<Person>("example.foo")
-        .expect("register Person");
+    let fory = Fory::builder().xlang(true).build();
     let bin = fory.serialize(&person).expect("serialize success");
     let obj: Person = fory.deserialize(&bin).expect("deserialize success");
     assert_eq!(person, obj);
@@ -540,7 +535,7 @@ fn complex_struct() {
 
 ### Shared and circular references
 
-Circular references cannot be implemented in Rust due to ownership restrictions.
+Shared references (`Rc<T>`, `Arc<T>`) and circular graphs (`RcWeak<RefCell<T>>`, `ArcWeak<Mutex<T>>` with `.track_ref(true)`) are supported; see [Shared & Circular References](references.md).
 
 ## Related Topics
 

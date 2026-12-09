@@ -53,14 +53,14 @@ See [Java Features](../java/index.md#features) for complete feature list.
 <dependency>
   <groupId>org.apache.fory</groupId>
   <artifactId>fory-kotlin</artifactId>
-  <version>1.7.7</version>
+  <version>1.7.8</version>
 </dependency>
 ```
 
 ### Gradle
 
 ```kotlin
-implementation("org.apache.fory:fory-kotlin:1.7.7")
+implementation("org.apache.fory:fory-kotlin:1.7.8")
 ```
 
 ### JDK25+
@@ -82,29 +82,45 @@ Use the Fory core module name when Fory is on the module path:
 
 ## Quick Start
 
+Plain Kotlin data classes work without registration when deserializing with the
+reified `deserialize<T>` extension, even with `requireClassRegistration(true)`
+(the default) enabled:
+
 ```kotlin
 import org.apache.fory.ThreadSafeFory
 import org.apache.fory.kotlin.ForyKotlin
+import org.apache.fory.kotlin.deserialize
 
 data class Person(val name: String, val id: Long, val github: String)
 data class Point(val x: Int, val y: Int, val z: Int)
 
 fun main() {
-    // Create Fory instance (should be reused). Kotlin follows the Java default:
-    // xlang mode with compatible schema evolution.
+    // Reuse Fory instances across serializations.
+    // Defaults: xlang=true, compatible=true, requireClassRegistration=true, trackingRef=false.
     val fory: ThreadSafeFory = ForyKotlin.builder()
         .withXlang(true)
-        .requireClassRegistration(true)
         .buildThreadSafeFory()
 
-    fory.register(Person::class.java)
-    fory.register(Point::class.java)
-
     val p = Person("Shawn Yang", 1, "https://github.com/chaokunyang")
-    println(fory.deserialize(fory.serialize(p)))
-    println(fory.deserialize(fory.serialize(Point(1, 2, 3))))
+    val decodedPerson = fory.deserialize<Person>(fory.serialize(p))
+    val decodedPoint = fory.deserialize<Point>(fory.serialize(Point(1, 2, 3)))
+    val decodedList = fory.deserialize<List<Person>>(fory.serialize(listOf(p)))
+    println(decodedPerson)
+    println(decodedPoint)
+    println(decodedList)
 }
 ```
+
+`fory.deserialize<T>(bytes)` works on any `BaseFory` (including `ThreadSafeFory`)
+and automatically selects `Class<T>` or `TypeRef<T>`. Use the Java overloads
+(`deserialize(inputStream, Person::class.java)` or `TypeRef`) for streams and
+channels.
+
+Register types explicitly before the first `serialize`, `deserialize`, or `copy`
+call only when you need polymorphism (`Any`, interfaces, sealed/abstract types),
+untyped `fory.deserialize(bytes)`, custom serializers, native-mode non-plain-data
+classes, GraalVM Native Image AOT, or KSP `@ForyUnion` sealed classes
+(`KotlinSerializers.registerUnion(...)`).
 
 ## Xlang Mode And Native Mode
 

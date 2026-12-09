@@ -61,23 +61,23 @@ class ThreadSafeFory:
 
 ## Parameters
 
-| Parameter                              | Type                            | Default     | Description                                                                                                                                              |
-| -------------------------------------- | ------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `xlang`                                | `bool`                          | `True`      | Use xlang mode. Set `False` for Python native mode.                                                                                                      |
-| `ref`                                  | `bool`                          | `False`     | Enable reference tracking for shared/circular references. Disable for better performance if your data has no shared references.                          |
-| `strict`                               | `bool`                          | `True`      | Require registration before loading application classes. Compatible unknown Structs use the data-only `UnknownStruct` carrier.                           |
-| `compatible`                           | `bool \| None`                  | `None`      | Schema evolution mode. `None` enables compatible mode in both xlang and native mode. Set `False` only when every reader and writer uses the same schema. |
-| `max_depth`                            | `int`                           | `50`        | Maximum deserialization depth for security, preventing stack overflow attacks.                                                                           |
-| `max_type_fields`                      | `int`                           | `512`       | Maximum fields accepted in one received remote struct metadata body.                                                                                     |
-| `max_type_meta_bytes`                  | `int`                           | `4096`      | Maximum encoded body bytes accepted for one received TypeDef body, excluding the 8-byte header and any extended-size varint.                             |
-| `max_schema_versions_per_type`         | `int`                           | `10`        | Maximum cached remote metadata versions for one logical type.                                                                                            |
-| `max_average_schema_versions_per_type` | `int`                           | `3`         | Average cached remote metadata versions across cached remote types. The effective global floor is `8192` schemas.                                        |
-| `max_graph_memory_bytes`               | `int`                           | `134217728` | Approximate graph-memory gate for one root deserialization. Explicit non-positive values are rejected.                                                   |
-| `max_unbacked_container_items`         | `int`                           | `8192`      | Maximum collection elements and map entries whose repeated reads are not backed by input progress. Zero is strict.                                       |
-| `policy`                               | `DeserializationPolicy \| None` | `None`      | Deserialization policy used for security checks. Strongly recommended when `strict=False`.                                                               |
-| `field_nullable`                       | `bool`                          | `False`     | Treat dataclass fields as nullable by default.                                                                                                           |
-| `meta_compressor`                      | `Any`                           | `None`      | Optional metadata compressor used for compatible-mode metadata encoding.                                                                                 |
-| `fory_factory`                         | `Callable \| None`              | `None`      | `ThreadSafeFory` factory hook. When set, `ThreadSafeFory` creates instances via this callback; otherwise it forwards `**kwargs` to `Fory` construction.  |
+| Parameter                              | Type                            | Default     | Description                                                                                                                                                                                      |
+| -------------------------------------- | ------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `xlang`                                | `bool`                          | `True`      | Use xlang mode. Set `False` for Python native mode.                                                                                                                                              |
+| `ref`                                  | `bool`                          | `False`     | Enable reference tracking for shared/circular references. Disable for better performance if your data has no shared references.                                                                  |
+| `strict`                               | `bool`                          | `True`      | Enforce declared-type (`target_type`) or registered-type boundaries on deserialization. Compatible unknown registered remote structs use the data-only `UnknownStruct` carrier on untyped reads. |
+| `compatible`                           | `bool \| None`                  | `None`      | Schema evolution mode. `None` enables compatible mode in both xlang and native mode. Set `False` only when every reader and writer uses the same schema.                                         |
+| `max_depth`                            | `int`                           | `50`        | Maximum deserialization depth for security, preventing stack overflow attacks.                                                                                                                   |
+| `max_type_fields`                      | `int`                           | `512`       | Maximum fields accepted in one received remote struct metadata body.                                                                                                                             |
+| `max_type_meta_bytes`                  | `int`                           | `4096`      | Maximum encoded body bytes accepted for one received TypeDef body, excluding the 8-byte header and any extended-size varint.                                                                     |
+| `max_schema_versions_per_type`         | `int`                           | `10`        | Maximum cached remote metadata versions for one logical type.                                                                                                                                    |
+| `max_average_schema_versions_per_type` | `int`                           | `3`         | Average cached remote metadata versions across cached remote types. The effective global floor is `8192` schemas.                                                                                |
+| `max_graph_memory_bytes`               | `int`                           | `134217728` | Approximate graph-memory gate for one root deserialization. Explicit non-positive values are rejected.                                                                                           |
+| `max_unbacked_container_items`         | `int`                           | `8192`      | Maximum collection elements and map entries whose repeated reads are not backed by input progress. Zero is strict.                                                                               |
+| `policy`                               | `DeserializationPolicy \| None` | `None`      | Deserialization policy used for security checks. Strongly recommended when `strict=False`.                                                                                                       |
+| `field_nullable`                       | `bool`                          | `False`     | Treat dataclass fields as nullable by default.                                                                                                                                                   |
+| `meta_compressor`                      | `Any`                           | `None`      | Optional metadata compressor used for compatible-mode metadata encoding.                                                                                                                         |
+| `fory_factory`                         | `Callable \| None`              | `None`      | `ThreadSafeFory` factory hook. When set, `ThreadSafeFory` creates instances via this callback; otherwise it forwards `**kwargs` to `Fory` construction.                                          |
 
 Schema-version limits bound cached metadata only. When a schema-version or
 logical-type cache limit is reached, valid data still deserializes after full
@@ -89,19 +89,24 @@ uncached schema may cost more; existing cached schemas remain reusable.
 ```python
 # Serialization (serialize/deserialize are identical to dumps/loads)
 data: bytes = fory.serialize(obj)
-obj = fory.deserialize(data)
+obj = fory.deserialize(data, target_type=MyClass)  # Declared-type read (no registration needed for dataclasses/enums/containers)
+obj = fory.deserialize(data)                       # Untyped read (built-ins and registered types)
 
 # Alternative API (aliases)
 data: bytes = fory.dumps(obj)
+obj = fory.loads(data, target_type=MyClass)
 obj = fory.loads(data)
 
-# Type registration by id
+# Optional type registration by id (must finish before the first root operation)
 fory.register(MyClass, type_id=123)
 fory.register(MyClass, type_id=123, serializer=custom_serializer)
 
-# Type registration by name
+# Optional type registration by name
 fory.register(MyClass, name="my.package.MyClass")
 fory.register(MyClass, name="my.package.MyClass", serializer=custom_serializer)
+
+# Union registration
+fory.register_union(MyUnion, type_id=200, serializer=MyUnionSerializer)
 ```
 
 ## Xlang And Native Mode Comparison
@@ -121,11 +126,17 @@ fory.register(MyClass, name="my.package.MyClass", serializer=custom_serializer)
 Xlang mode is the default and restricts payloads to types compatible across Fory implementations:
 
 ```python
+from dataclasses import dataclass
 import pyfory
 
-fory = pyfory.Fory(xlang=True, ref=True)
-fory.register(MyDataClass, name="com.example.MyDataClass")
+@dataclass
+class MyDataClass:
+    field1: str
+    field2: pyfory.Int32
+
+fory = pyfory.Fory(xlang=True)
 data = fory.serialize(MyDataClass(field1="value", field2=42))
+result = fory.deserialize(data, MyDataClass)
 ```
 
 Use `compatible=False` for xlang payloads only when every reader and writer always uses the same schema and you want faster serialization and smaller size. Use it only after verifying that every language uses that schema, or when native types are generated from Fory schema IDL.
@@ -165,7 +176,10 @@ fory = pyfory.Fory(
     max_depth=20,
 )
 
-fory.register(UserModel, name="example.User")
+# Plain dataclasses deserialize directly with target_type:
+# user = fory.deserialize(data, UserModel)
+# Register types upfront only for untyped reads, polymorphic fields, or custom serializers:
+# fory.register(UserModel, name="example.User")
 ```
 
 ### Native Mode With Dynamic Types

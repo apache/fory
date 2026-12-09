@@ -245,3 +245,38 @@ def test_union_failure_depth_reset():
 
     assert fory.deserialize(fory.serialize(42)) == 42
     assert fory.read_context.depth == 0
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_union_with_typed_container_cases(compatible):
+    from typing import Dict, List
+    import pyfory
+    from pyfory.union import Union as ForyUnion
+
+    class TypedContainerUnion(ForyUnion):
+        @classmethod
+        def _from_case_id(cls, case_id: int, value):
+            return cls(case_id, value)
+
+    fory = Fory(xlang=True, compatible=compatible, strict=True)
+    case_types = {
+        0: List[pyfory.Int32],
+        1: Dict[str, pyfory.Int32],
+    }
+    fory.register_union(
+        TypedContainerUnion,
+        type_id=250,
+        serializer=UnionSerializer(fory.type_resolver, TypedContainerUnion, case_types),
+    )
+
+    u_list = TypedContainerUnion(0, [1, 2, 3])
+    res_list = fory.deserialize(fory.serialize(u_list))
+    assert isinstance(res_list, TypedContainerUnion)
+    assert res_list.case_id() == 0
+    assert res_list.value() == [1, 2, 3]
+
+    u_map = TypedContainerUnion(1, {"a": 10, "b": 20})
+    res_map = fory.deserialize(fory.serialize(u_map))
+    assert isinstance(res_map, TypedContainerUnion)
+    assert res_map.case_id() == 1
+    assert res_map.value() == {"a": 10, "b": 20}

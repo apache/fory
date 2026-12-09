@@ -44,14 +44,14 @@ Maven:
 <dependency>
   <groupId>org.apache.fory</groupId>
   <artifactId>fory-core</artifactId>
-  <version>1.7.7</version>
+  <version>1.7.8</version>
 </dependency>
 ```
 
 Gradle:
 
 ```kotlin
-implementation("org.apache.fory:fory-core:1.7.7")
+implementation("org.apache.fory:fory-core:1.7.8")
 ```
 
 Run this complete xlang round trip:
@@ -73,15 +73,18 @@ public final class ForyExample {
   }
 
   public static void main(String[] args) {
-    Fory fory = Fory.builder().withXlang(true).build();
-    fory.register(User.class, 1);
+    Fory fory = Fory.builder().build();
 
     byte[] bytes = fory.serialize(new User(1, "Alice"));
-    User decoded = (User) fory.deserialize(bytes);
+    User decoded = fory.deserialize(bytes, User.class);
     System.out.println(decoded.name);
   }
 }
 ```
+
+Passing a target type (`User.class` or `TypeRef<List<User>>`) deserializes concrete models without
+registering them; see [type registration](../object-serialization/java/type-registration.md) when
+using polymorphic fields, untyped reads, custom serializers, or special native classes.
 
 Reuse a `Fory` instance within one thread instead of rebuilding it for every
 value. `Fory` is not thread-safe; use `ThreadSafeFory` for shared concurrent
@@ -97,7 +100,7 @@ Fory JSON maps Java objects to standard JSON text and UTF-8 bytes. Add
 `fory-json` instead of `fory-core` when the application only needs JSON:
 
 ```kotlin
-implementation("org.apache.fory:fory-json:1.7.7")
+implementation("org.apache.fory:fory-json:1.7.8")
 ```
 
 Add the import to `ForyExample.java`:

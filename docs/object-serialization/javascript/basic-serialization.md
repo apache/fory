@@ -29,40 +29,39 @@ import Fory from "@apache-fory/core";
 const fory = new Fory();
 ```
 
-Create one instance, register your schemas, and reuse it. Fory caches the generated serializers after the first `register` call, so recreating it on every request wastes that work.
+Create one instance and reuse it. Fory generates and caches serializers on the instance, so recreating it on every request wastes that work.
 
 ## Define a Schema with `Type.struct`
 
-The most common path is to define a schema and register it.
+The recommended default path is to define an unbound schema (omitting `typeId` and `typeName`) and pass it directly to `fory.serialize` and `fory.deserialize` without calling `fory.register(...)`.
 
 ```ts
 import Fory, { Type } from "@apache-fory/core";
 
-const accountType = Type.struct(
-  { typeName: "example.account" },
-  {
-    id: Type.int64(),
-    owner: Type.string(),
-    active: Type.bool(),
-    nickname: Type.string().setNullable(true),
-  },
-);
+const accountType = Type.struct({
+  id: Type.int64(),
+  owner: Type.string(),
+  active: Type.bool(),
+  nickname: Type.string().setNullable(true),
+});
 
 const fory = new Fory();
-const { serialize, deserialize } = fory.register(accountType);
 ```
 
 ## Serialize and Deserialize
 
 ```ts
-const bytes = serialize({
-  id: 42n,
-  owner: "Alice",
-  active: true,
-  nickname: null,
-});
+const bytes = fory.serialize(
+  {
+    id: 42n,
+    owner: "Alice",
+    active: true,
+    nickname: null,
+  },
+  accountType,
+);
 
-const value = deserialize(bytes);
+const value = fory.deserialize(bytes, accountType);
 console.log(value);
 // { id: 42n, owner: 'Alice', active: true, nickname: null }
 ```
@@ -86,7 +85,35 @@ const bytes = fory.serialize(
 const value = fory.deserialize(bytes);
 ```
 
-This is convenient for dynamic payloads, but explicit schemas are usually better for stable interfaces and cross-language contracts.
+This is convenient for built-in dynamic payloads. If you want to deserialize user-defined structs, enums, or unions without passing a schema on every call—or carry them inside `Type.any()` fields—give the schema a `typeName` or `typeId` and register it once with `fory.register(...)` before the first root operation:
+
+```ts
+const registeredAccountType = Type.struct(
+  { typeName: "example.Account" },
+  {
+    id: Type.int64(),
+    owner: Type.string(),
+    active: Type.bool(),
+    nickname: Type.string().setNullable(true),
+  },
+);
+
+const fory = new Fory();
+const { serialize, deserialize } = fory.register(registeredAccountType);
+
+const bytes = serialize({
+  id: 42n,
+  owner: "Alice",
+  active: true,
+  nickname: null,
+});
+
+// Deserialize with the bound helper or directly via untyped fory.deserialize(bytes)
+const fromHelper = deserialize(bytes);
+const fromDynamic = fory.deserialize(bytes);
+```
+
+See [Type Registration](type-registration.md) for numeric ID vs. name registration, registration freeze rules, and asymmetric registration interoperability.
 
 ## Primitive Values
 
@@ -122,72 +149,86 @@ Dynamic root serialization (calling `fory.serialize(someNumber)` without a schem
 ## Arrays, Maps, and Sets
 
 ```ts
-const inventoryType = Type.struct("example.inventory", {
+const inventoryType = Type.struct({
   tags: Type.list(Type.string()),
   counts: Type.map(Type.string(), Type.int32()),
   labels: Type.set(Type.string()),
 });
 
 const fory = new Fory({ ref: true });
-const { serialize, deserialize } = fory.register(inventoryType);
 
-const bytes = serialize({
-  tags: ["hot", "new"],
-  counts: new Map([
-    ["apple", 3],
-    ["pear", 8],
-  ]),
-  labels: new Set(["featured", "seasonal"]),
-});
+const bytes = fory.serialize(
+  {
+    tags: ["hot", "new"],
+    counts: new Map([
+      ["apple", 3],
+      ["pear", 8],
+    ]),
+    labels: new Set(["featured", "seasonal"]),
+  },
+  inventoryType,
+);
 
-const value = deserialize(bytes);
+const value = fory.deserialize(bytes, inventoryType);
+```
+
+Top-level typed containers also work directly with unbound element schemas without calling `fory.register(...)`:
+
+```ts
+const pointType = Type.struct({ x: Type.int32(), y: Type.int32() });
+const pointListType = Type.list(pointType);
+const pointMapType = Type.map(Type.string(), pointType);
+
+const listBytes = fory.serialize([{ x: 1, y: 2 }], pointListType);
+const listValue = fory.deserialize(listBytes, pointListType);
 ```
 
 ## Nested Structs
 
 ```ts
-const addressType = Type.struct("example.address", {
+const addressType = Type.struct({
   city: Type.string(),
   country: Type.string(),
 });
 
-const userType = Type.struct("example.user", {
+const userType = Type.struct({
   name: Type.string(),
-  address: Type.struct("example.address", {
-    city: Type.string(),
-    country: Type.string(),
-  }),
+  address: addressType,
 });
 
 const fory = new Fory();
-const { serialize, deserialize } = fory.register(userType);
 
-const bytes = serialize({
-  name: "Alice",
-  address: { city: "Hangzhou", country: "CN" },
-});
+const bytes = fory.serialize(
+  {
+    name: "Alice",
+    address: { city: "Hangzhou", country: "CN" },
+  },
+  userType,
+);
 
-const user = deserialize(bytes);
+const user = fory.deserialize(bytes, userType);
 ```
 
 If a nested value can be missing, mark it nullable:
 
 ```ts
-const wrapperType = Type.struct("example.wrapper", {
-  child: Type.struct("example.child", {
-    name: Type.string(),
-  }).setNullable(true),
+const childType = Type.struct({
+  name: Type.string(),
+});
+
+const wrapperType = Type.struct({
+  child: childType.clone().setNullable(true),
 });
 ```
 
 ## Decorator-Based Registration
 
-TypeScript decorators are also supported.
+TypeScript decorators are supported without registration when `@Type.struct()` is called with no arguments:
 
 ```ts
 import Fory, { Type } from "@apache-fory/core";
 
-@Type.struct("example.user")
+@Type.struct()
 class User {
   @Type.int64()
   id!: bigint;
@@ -197,22 +238,24 @@ class User {
 }
 
 const fory = new Fory();
-const { serialize, deserialize } = fory.register(User);
 
 const user = new User();
 user.id = 1n;
 user.name = "Alice";
 
-const copy = deserialize(serialize(user));
+const bytes = fory.serialize(user);
+const copy = fory.deserialize(bytes, User);
 console.log(copy instanceof User); // true
 ```
+
+Passing a `typeId` or `typeName` to `@Type.struct(...)` requires calling `fory.register(User)` before first use.
 
 ## Nullability
 
 Field nullability is explicit in schema-based structs.
 
 ```ts
-const nullableType = Type.struct("example.optional_user", {
+const nullableType = Type.struct({
   name: Type.string(),
   email: Type.string().setNullable(true),
 });
@@ -255,7 +298,7 @@ Things to keep in mind:
 
 For a message to survive a round trip between JavaScript and another language:
 
-1. **Same type identity** on both sides — same numeric ID, or same `typeName`.
+1. **Declared target schemas on both sides** — or, when either side deserializes dynamically/untyped, the **same wire identity** (same numeric `typeId` or same `typeName`) registered on both sides.
 2. **Compatible field types** — a `Type.int32()` field in JavaScript matches Java `int`, Go `int32`, C# `int`.
 3. **Same nullability** — if one side marks a field nullable, the other should too.
 4. Compatible schema evolution on both sides. JavaScript enables it by default.
@@ -263,34 +306,32 @@ For a message to survive a round trip between JavaScript and another language:
 
 ### Step-by-Step: JavaScript to Another Peer
 
-1. Define the JavaScript schema with the same type name or numeric ID used by the peer.
-2. Register the schema in both peers.
-3. Match field types, nullability, and schema-evolution settings.
-4. Test a real payload end-to-end before shipping.
+1. Define the JavaScript schema matching the peer's fields (omit `typeId` and `typeName` for declared-type deserialization, or give both peers the same `typeId`/`typeName` and register them when either peer deserializes dynamically).
+2. Match field types, nullability, and schema-evolution settings.
+3. Test a real payload end-to-end before shipping.
 
 JavaScript side:
 
 ```ts
 import Fory, { Type } from "@apache-fory/core";
 
-const messageType = Type.struct(
-  { typeName: "example.message" },
-  {
-    id: Type.int64(),
-    content: Type.string(),
-  },
-);
+const messageType = Type.struct({
+  id: Type.int64(),
+  content: Type.string(),
+});
 
 const fory = new Fory();
-const { serialize } = fory.register(messageType);
 
-const bytes = serialize({
-  id: 1n,
-  content: "hello from JavaScript",
-});
+const bytes = fory.serialize(
+  {
+    id: 1n,
+    content: "hello from JavaScript",
+  },
+  messageType,
+);
 ```
 
-On the other side, register the same `example.message` type (same name or same numeric ID) using the peer language's API:
+On the other side, deserialize into the peer's declared `Message` type (or register matching `typeId` / `typeName` on both sides if the peer reads without a target type):
 
 - [Java guide](../java/index.md)
 - [Python guide](../python/index.md)
@@ -343,15 +384,12 @@ listed below.
 
 ### Polymorphic Fields
 
-`Type.any()` lets a field hold different concrete types, but it is harder to keep in sync across languages. Prefer explicit field schemas whenever possible.
+`Type.any()` lets a field hold different concrete types, but every user-defined type carried inside `Type.any()` must specify a `typeId` or `typeName` and be registered with `fory.register(...)` on both peers. Prefer explicit field schemas whenever possible.
 
 ```ts
-const wrapperType = Type.struct(
-  { typeId: 3001 },
-  {
-    payload: Type.any(),
-  },
-);
+const wrapperType = Type.struct({
+  payload: Type.any(),
+});
 ```
 
 ### Enums
@@ -359,12 +397,15 @@ const wrapperType = Type.struct(
 Enum member **order** must match across languages. Fory encodes enums by ordinal position, not by value.
 
 ```ts
-const Color = { Red: 1, Green: 2, Blue: 3 };
+const Color = { Red: 1, Green: 2, Blue: 3 } as const;
+const colorType = Type.enum(Color);
+
 const fory = new Fory();
-fory.register(Type.enum({ typeId: 210 }, Color));
+const bytes = fory.serialize(Color.Red, colorType);
+const decoded = fory.deserialize(bytes, colorType);
 ```
 
-Use the same type ID or type name in every peer.
+Pass a shared `typeId` or `typeName` and call `fory.register(...)` only when the enum is used dynamically inside `Type.any()` or untyped cross-peer reads.
 
 ### Safety Limits
 
@@ -389,42 +430,40 @@ console.log(result);
 
 ### Custom values
 
-```javascript
+```ts
 import Fory, { Type } from "@apache-fory/core";
 
-// Describe data structures using JSON schema
-const description = Type.struct(
-  { typeName: "example.foo" },
-  {
-    foo: Type.string(),
-  },
-);
+const description = Type.struct({
+  foo: Type.string(),
+});
 const fory = new Fory();
-const { serialize, deserialize } = fory.register(description);
-const input = serialize({ foo: "hello fory" });
-const result = deserialize(input);
+const input = fory.serialize({ foo: "hello fory" }, description);
+const result = fory.deserialize(input, description);
 console.log(result);
 ```
 
 ### Shared and circular references
 
-```javascript
+```ts
 import Fory, { Type } from "@apache-fory/core";
 
-const description = Type.struct("example.foo", {
+const description = Type.struct({
   foo: Type.string(),
-  bar: Type.struct("example.foo").setTrackingRef(true),
 });
+description.options!.props!.bar = description
+  .clone()
+  .setNullable(true)
+  .setTrackingRef(true);
 
 const fory = new Fory({ ref: true });
-const { serialize, deserialize } = fory.register(description);
 const data: any = {
   foo: "hello fory",
+  bar: null,
 };
 data.bar = data;
-const input = serialize(data);
-const result = deserialize(input);
-console.log(result.bar.foo === result.foo);
+const input = fory.serialize(data, description);
+const result = fory.deserialize(input, description);
+console.log(result.bar === result);
 ```
 
 ## Related Topics

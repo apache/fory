@@ -45,7 +45,7 @@ include(FetchContent)
 FetchContent_Declare(
   fory
   GIT_REPOSITORY https://github.com/apache/fory.git
-  GIT_TAG v1.7.7
+  GIT_TAG v1.7.8
   SOURCE_SUBDIR cpp
 )
 FetchContent_MakeAvailable(fory)
@@ -74,8 +74,7 @@ struct User {
 FORY_STRUCT(User, id, name);
 
 int main() {
-  auto fory = fory::serialization::Fory::builder().xlang(true).build();
-  fory.register_struct<User>(1);
+  auto fory = fory::serialization::Fory::builder().build();
 
   auto bytes = fory.serialize(User{1, "Alice"});
   assert(bytes.ok());
@@ -92,6 +91,10 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ./build/fory_example
 ```
+
+`fory.deserialize<User>(data)` deserializes concrete structs directly without registering them; see
+[type registration](../object-serialization/cpp/type-registration.md) when using polymorphic
+pointers, untyped reads, or custom serializers.
 
 See [C++ Object Serialization](../object-serialization/cpp/index.md) for Bazel,
 Windows, error handling, and thread-safe instances; then continue to

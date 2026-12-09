@@ -54,6 +54,8 @@ type mapSerializer struct {
 	declaredValueBytes int
 	keySerializer      Serializer
 	valueSerializer    Serializer
+	keyDeclType        bool
+	valueDeclType      bool
 	keyReferencable    bool
 	valueReferencable  bool
 	hasGenerics        bool // True when map is a struct field with declared key/value types
@@ -134,7 +136,7 @@ func (s mapSerializer) writeNullValueEntry(ctx *WriteContext, key reflect.Value,
 	buf := ctx.Buffer()
 	ctxErr := ctx.Err()
 
-	if s.hasGenerics && s.keySerializer != nil {
+	if s.hasGenerics && s.keySerializer != nil && s.keyDeclType {
 		if s.keyReferencable && trackRef {
 			buf.WriteInt8(NULL_VALUE_KEY_DECL_TYPE_TRACKING_REF)
 			s.keySerializer.Write(ctx, RefModeTracking, false, true, key)
@@ -182,7 +184,7 @@ func (s mapSerializer) writeNullKeyEntry(ctx *WriteContext, value reflect.Value,
 	buf := ctx.Buffer()
 	ctxErr := ctx.Err()
 
-	if s.hasGenerics && s.valueSerializer != nil {
+	if s.hasGenerics && s.valueSerializer != nil && s.valueDeclType {
 		if s.valueReferencable && trackRef {
 			buf.WriteInt8(NULL_KEY_VALUE_DECL_TYPE_TRACKING_REF)
 			s.valueSerializer.Write(ctx, RefModeTracking, false, true, value)
@@ -241,23 +243,37 @@ func (s mapSerializer) writeChunk(ctx *WriteContext, iter *reflect.MapIter, entr
 	valueWriteRef := s.valueReferencable
 
 	// Determine key serializer and write type info if needed
-	if s.hasGenerics && s.keySerializer != nil {
+	if s.hasGenerics && s.keySerializer != nil && s.keyDeclType {
 		header |= KEY_DECL_TYPE
 		keySer = s.keySerializer
 	} else {
-		keyTypeInfo, _ := getTypeInfoForValue(*entryKey, resolver)
+		keyTypeInfo, err := getTypeInfoForValue(*entryKey, resolver)
+		if err != nil {
+			ctx.SetError(FromError(err))
+			return false
+		}
 		resolver.WriteTypeInfo(buf, keyTypeInfo, ctx.Err())
+		if ctx.HasError() {
+			return false
+		}
 		keySer = keyTypeInfo.Serializer
 		keyWriteRef = s.keyReferencable && keyTypeInfo.NeedWriteRef
 	}
 
 	// Determine value serializer and write type info if needed
-	if s.hasGenerics && s.valueSerializer != nil {
+	if s.hasGenerics && s.valueSerializer != nil && s.valueDeclType {
 		header |= VALUE_DECL_TYPE
 		valSer = s.valueSerializer
 	} else {
-		valueTypeInfo, _ := getTypeInfoForValue(*entryVal, resolver)
+		valueTypeInfo, err := getTypeInfoForValue(*entryVal, resolver)
+		if err != nil {
+			ctx.SetError(FromError(err))
+			return false
+		}
 		resolver.WriteTypeInfo(buf, valueTypeInfo, ctx.Err())
+		if ctx.HasError() {
+			return false
+		}
 		valSer = valueTypeInfo.Serializer
 		valueWriteRef = s.valueReferencable && valueTypeInfo.NeedWriteRef
 	}
@@ -529,7 +545,11 @@ func (s mapSerializer) readSingleValue(ctx *ReadContext, buf *ByteBuffer, ctxErr
 		}
 
 		// Read type info and data
-		ti := resolver.ReadTypeInfo(buf, ctxErr)
+		var expectedType reflect.Type
+		if staticType != nil && staticType.Kind() != reflect.Interface {
+			expectedType = staticType
+		}
+		ti := resolver.readTypeInfoWithExpectedType(buf, expectedType, ctxErr)
 		if ctxErr.HasError() {
 			return reflect.Value{}
 		}
@@ -570,7 +590,11 @@ func (s mapSerializer) readSingleValue(ctx *ReadContext, buf *ByteBuffer, ctxErr
 	valType := staticType
 
 	if !isDeclared {
-		typeInfo = resolver.ReadTypeInfo(buf, ctxErr)
+		var expectedType reflect.Type
+		if staticType != nil && staticType.Kind() != reflect.Interface {
+			expectedType = staticType
+		}
+		typeInfo = resolver.readTypeInfoWithExpectedType(buf, expectedType, ctxErr)
 		if ctxErr.HasError() {
 			return reflect.Value{}
 		}
@@ -651,7 +675,11 @@ func (s mapSerializer) readChunk(ctx *ReadContext, mapVal reflect.Value, header 
 	var keySer, valSer Serializer
 
 	if !keyDeclType {
-		keyTypeInfo = resolver.ReadTypeInfo(buf, ctxErr)
+		var expectedKeyType reflect.Type
+		if targetKeyType != nil && targetKeyType.Kind() != reflect.Interface {
+			expectedKeyType = targetKeyType
+		}
+		keyTypeInfo = resolver.readTypeInfoWithExpectedType(buf, expectedKeyType, ctxErr)
 		if ctxErr.HasError() {
 			return 0
 		}
@@ -672,7 +700,11 @@ func (s mapSerializer) readChunk(ctx *ReadContext, mapVal reflect.Value, header 
 	}
 
 	if !valDeclType {
-		valueTypeInfo = resolver.ReadTypeInfo(buf, ctxErr)
+		var expectedValueType reflect.Type
+		if targetValueType != nil && targetValueType.Kind() != reflect.Interface {
+			expectedValueType = targetValueType
+		}
+		valueTypeInfo = resolver.readTypeInfoWithExpectedType(buf, expectedValueType, ctxErr)
 		if ctxErr.HasError() {
 			return 0
 		}

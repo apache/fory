@@ -189,8 +189,8 @@ func serializerReadDataAlwaysAdvances(serializer Serializer) bool {
 
 func typeIDReadDataAlwaysAdvances(typeID TypeId) bool {
 	switch typeID {
-	case NONE, UNKNOWN, STRUCT, COMPATIBLE_STRUCT, NAMED_STRUCT,
-		NAMED_COMPATIBLE_STRUCT, EXT, NAMED_EXT:
+	case NONE, UNKNOWN, STRUCT, TYPED_STRUCT, COMPATIBLE_STRUCT, NAMED_STRUCT,
+		EXT, TYPED_EXT, NAMED_EXT:
 		return false
 	default:
 		return true

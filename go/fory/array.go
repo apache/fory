@@ -195,6 +195,7 @@ func (s *arrayConcreteValueSerializer) ReadData(ctx *ReadContext, value reflect.
 
 	var trackRefs bool
 	var hasNull bool
+	elemSerializer := s.elemSerializer
 	if length > 0 {
 		// Read collection flags (same format as slices)
 		collectFlag := buf.ReadInt8(err)
@@ -207,17 +208,40 @@ func (s *arrayConcreteValueSerializer) ReadData(ctx *ReadContext, value reflect.
 		hasNull = (collectFlag & CollectionHasNull) != 0
 		if (collectFlag & CollectionIsSameType) != 0 {
 			if (collectFlag & CollectionIsDeclElementType) == 0 {
-				ctx.TypeResolver().ReadTypeInfo(buf, err)
+				elemType := value.Type().Elem()
+				var expected reflect.Type
+				if elemType.Kind() != reflect.Interface {
+					expected = elemType
+				}
+				elemTypeInfo := ctx.TypeResolver().readTypeInfoWithExpectedType(buf, expected, err)
+				if ctx.HasError() {
+					return
+				}
+				if elemTypeInfo != nil && elemTypeInfo.Serializer != nil {
+					if elemType.Kind() != reflect.Interface {
+						elemSerializer = serializerForConcreteType(elemType, elemTypeInfo, err)
+						if ctx.HasError() {
+							return
+						}
+						if elemType.Kind() != reflect.Ptr {
+							if ptrSer, ok := elemSerializer.(*ptrToValueSerializer); ok {
+								elemSerializer = ptrSer.valueSerializer
+							}
+						}
+					} else {
+						elemSerializer = elemTypeInfo.Serializer
+					}
+				}
 			}
 		}
 	}
 
-	elementReadAlwaysAdvances := trackRefs || hasNull || serializerReadDataAlwaysAdvances(s.elemSerializer)
+	elementReadAlwaysAdvances := trackRefs || hasNull || serializerReadDataAlwaysAdvances(elemSerializer)
 	if !elementReadAlwaysAdvances {
 		checkpoint := buf.logicalReaderIndex()
 		for i := 0; i < length; i++ {
 			elem := value.Index(i)
-			s.elemSerializer.ReadData(ctx, elem)
+			elemSerializer.ReadData(ctx, elem)
 			if ctx.HasError() {
 				return
 			}
@@ -242,15 +266,15 @@ func (s *arrayConcreteValueSerializer) ReadData(ctx *ReadContext, value reflect.
 
 		if trackRefs {
 			// When tracking refs, the element serializer handles ref flags
-			s.elemSerializer.Read(ctx, RefModeTracking, false, false, elem)
+			elemSerializer.Read(ctx, RefModeTracking, false, false, elem)
 		} else if hasNull {
 			flag := buf.ReadInt8(err)
 			if flag == NullFlag {
 				continue
 			}
-			s.elemSerializer.ReadData(ctx, elem)
+			elemSerializer.ReadData(ctx, elem)
 		} else {
-			s.elemSerializer.ReadData(ctx, elem)
+			elemSerializer.ReadData(ctx, elem)
 		}
 		if ctx.HasError() {
 			return

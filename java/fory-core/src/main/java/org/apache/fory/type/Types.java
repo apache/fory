@@ -109,128 +109,138 @@ public class Types {
    */
   public static final int MAP = 24;
 
-  /** enum: a data type consisting of a set of named values. */
+  /** enum: an unbound enum whose schema identity is supplied by the static target. */
   public static final int ENUM = 25;
 
-  /** named_enum: an enum whose value will be serialized as the registered name. */
-  public static final int NAMED_ENUM = 26;
+  /** typed_enum: an enum registered by numeric user type ID. */
+  public static final int TYPED_ENUM = 26;
+
+  /** named_enum: an enum registered by namespace and type name. */
+  public static final int NAMED_ENUM = 27;
+
+  /** struct: an unbound non-evolving struct whose schema identity comes from the static target. */
+  public static final int STRUCT = 28;
+
+  /** typed_struct: a non-evolving struct registered by numeric user type ID. */
+  public static final int TYPED_STRUCT = 29;
+
+  /** named_struct: a non-evolving struct registered by namespace and type name. */
+  public static final int NAMED_STRUCT = 30;
 
   /**
-   * A morphic(final) type serialized by Fory Struct serializer. i.e. it doesn't have subclasses.
-   * Suppose we're deserializing {@code List<SomeClass>}, we can save dynamic serializer dispatch
-   * since `SomeClass` is morphic(final).
+   * compatible_struct: an evolving struct whose wire identity (UNBOUND, BY_ID, or BY_NAME) is
+   * encoded in its shared TypeDef header.
    */
-  public static final int STRUCT = 27;
+  public static final int COMPATIBLE_STRUCT = 31;
 
-  /** A morphic(final) type serialized by Fory compatible Struct serializer. */
-  public static final int COMPATIBLE_STRUCT = 28;
+  /** ext: an unbound custom-serializer type whose serializer is bound by the static target. */
+  public static final int EXT = 32;
 
-  /** A `struct` whose type mapping will be encoded as a name. */
-  public static final int NAMED_STRUCT = 29;
+  /** typed_ext: a custom-serializer type registered by numeric user type ID. */
+  public static final int TYPED_EXT = 33;
 
-  /** A `compatible_struct` whose type mapping will be encoded as a name. */
-  public static final int NAMED_COMPATIBLE_STRUCT = 30;
+  /** named_ext: a custom-serializer type registered by namespace and type name. */
+  public static final int NAMED_EXT = 34;
 
-  /** A type which will be serialized by a custom serializer. */
-  public static final int EXT = 31;
+  /** union: an unbound tagged union value whose schema identity is not embedded. */
+  public static final int UNION = 35;
 
-  /** An `ext` type whose type mapping will be encoded as a name. */
-  public static final int NAMED_EXT = 32;
+  /** typed_union: a union value with embedded numeric union type ID. */
+  public static final int TYPED_UNION = 36;
 
-  /** A tagged union value whose schema identity is not embedded. */
-  public static final int UNION = 33;
-
-  /** A union value with embedded numeric union type ID. */
-  public static final int TYPED_UNION = 34;
-
-  /** A union value with embedded union type name/TypeDef. */
-  public static final int NAMED_UNION = 35;
+  /** named_union: a union value with embedded union type name/TypeDef. */
+  public static final int NAMED_UNION = 37;
 
   /** Represents an empty/unit value with no data (e.g., for empty union alternatives). */
-  public static final int NONE = 36;
+  public static final int NONE = 38;
 
   /**
    * An absolute length of time, independent of any calendar/timezone, as a count of nanoseconds.
    */
-  public static final int DURATION = 37;
+  public static final int DURATION = 39;
 
   /**
    * A point in time, independent of any calendar/timezone, as a count of nanoseconds. The count is
    * relative to an epoch at UTC midnight on January 1, 1970.
    */
-  public static final int TIMESTAMP = 38;
+  public static final int TIMESTAMP = 40;
 
   /**
    * A naive date without timezone. The count is days relative to an epoch at UTC midnight on Jan 1,
    * 1970.
    */
-  public static final int DATE = 39;
+  public static final int DATE = 41;
 
   /** Exact decimal value represented as an integer value in two's complement. */
-  public static final int DECIMAL = 40;
+  public static final int DECIMAL = 42;
 
   /** A variable-length array of bytes. */
-  public static final int BINARY = 41;
+  public static final int BINARY = 43;
 
   /**
    * A multidimensional array where every sub-array can have different sizes but all have the same
    * type. Only numeric components allowed. Other arrays will be taken as List. The implementation
    * should support interoperability between array and list.
    */
-  public static final int ARRAY = 42;
+  public static final int ARRAY = 44;
 
   /** One dimensional bool array. */
-  public static final int BOOL_ARRAY = 43;
+  public static final int BOOL_ARRAY = 45;
 
   /** One dimensional int8 array. */
-  public static final int INT8_ARRAY = 44;
+  public static final int INT8_ARRAY = 46;
 
   /** One dimensional int16 array. */
-  public static final int INT16_ARRAY = 45;
+  public static final int INT16_ARRAY = 47;
 
   /** One dimensional int32 array. */
-  public static final int INT32_ARRAY = 46;
+  public static final int INT32_ARRAY = 48;
 
   /** One dimensional int64 array. */
-  public static final int INT64_ARRAY = 47;
+  public static final int INT64_ARRAY = 49;
 
   /** One dimensional uint8 array. */
-  public static final int UINT8_ARRAY = 48;
+  public static final int UINT8_ARRAY = 50;
 
   /** One dimensional uint16 array. */
-  public static final int UINT16_ARRAY = 49;
+  public static final int UINT16_ARRAY = 51;
 
   /** One dimensional uint32 array. */
-  public static final int UINT32_ARRAY = 50;
+  public static final int UINT32_ARRAY = 52;
 
   /** One dimensional uint64 array. */
-  public static final int UINT64_ARRAY = 51;
+  public static final int UINT64_ARRAY = 53;
 
   /** One dimensional float8 array. */
-  public static final int FLOAT8_ARRAY = 52;
+  public static final int FLOAT8_ARRAY = 54;
 
   /** One dimensional float16 array. */
-  public static final int FLOAT16_ARRAY = 53;
+  public static final int FLOAT16_ARRAY = 55;
 
   /** One dimensional BFloat16 array. */
-  public static final int BFLOAT16_ARRAY = 54;
+  public static final int BFLOAT16_ARRAY = 56;
 
   /** One dimensional float32 array. */
-  public static final int FLOAT32_ARRAY = 55;
+  public static final int FLOAT32_ARRAY = 57;
 
   /** One dimensional float64 array. */
-  public static final int FLOAT64_ARRAY = 56;
+  public static final int FLOAT64_ARRAY = 58;
 
   /** Bound value for range checks (types with id &gt;= BOUND are not internal types). */
   public static final int BOUND = 64;
 
   public static final int INVALID_USER_TYPE_ID = -1;
 
+  /** 2-bit wire identity kinds used in Fory 2.0 TypeDef headers and TypeInfo ownership. */
+  public static final byte IDENTITY_UNBOUND = 0;
+
+  public static final byte IDENTITY_BY_ID = 1;
+  public static final byte IDENTITY_BY_NAME = 2;
+
   // Helper methods
   public static boolean isNamedType(int value) {
     switch (value) {
       case NAMED_STRUCT:
-      case NAMED_COMPATIBLE_STRUCT:
       case NAMED_ENUM:
       case NAMED_EXT:
       case NAMED_UNION:
@@ -240,35 +250,81 @@ public class Types {
     }
   }
 
-  /** Return true if type is user type and registered by id. */
-  public static boolean isUserTypeRegisteredById(int typeId) {
+  /** Return true if type is a non-evolving unbound user type with no wire identity bytes. */
+  public static boolean isUnboundType(int typeId) {
     switch (typeId) {
-      case Types.ENUM:
-      case Types.STRUCT:
-      case Types.COMPATIBLE_STRUCT:
-      case Types.EXT:
-      case Types.TYPED_UNION:
+      case ENUM:
+      case STRUCT:
+      case EXT:
+      case UNION:
         return true;
       default:
         return false;
     }
   }
 
+  /** Return true if type is a non-evolving user type followed by inline varuint32 userTypeId. */
+  public static boolean isTypedUserType(int typeId) {
+    switch (typeId) {
+      case TYPED_ENUM:
+      case TYPED_STRUCT:
+      case TYPED_EXT:
+      case TYPED_UNION:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** Return true if type carries a numeric user type ID when encoded with BY_ID identity. */
+  public static boolean isUserTypeRegisteredById(int typeId) {
+    switch (typeId) {
+      case TYPED_ENUM:
+      case TYPED_STRUCT:
+      case COMPATIBLE_STRUCT:
+      case TYPED_EXT:
+      case TYPED_UNION:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /** Strip user registration identity (BY_ID/BY_NAME) to canonical field-schema category. */
+  public static int stripUserIdentity(int typeId) {
+    switch (typeId) {
+      case TYPED_ENUM:
+      case NAMED_ENUM:
+        return ENUM;
+      case TYPED_STRUCT:
+      case NAMED_STRUCT:
+        return STRUCT;
+      case TYPED_EXT:
+      case NAMED_EXT:
+        return EXT;
+      case TYPED_UNION:
+      case NAMED_UNION:
+        return UNION;
+      default:
+        return typeId;
+    }
+  }
+
   public static boolean isStructType(int value) {
     return value == STRUCT
-        || value == COMPATIBLE_STRUCT
+        || value == TYPED_STRUCT
         || value == NAMED_STRUCT
-        || value == NAMED_COMPATIBLE_STRUCT;
+        || value == COMPATIBLE_STRUCT;
   }
 
   public static boolean isExtType(int value) {
     assert value < 0xff;
-    return value == EXT || value == NAMED_EXT;
+    return value == EXT || value == TYPED_EXT || value == NAMED_EXT;
   }
 
   public static boolean isEnumType(int value) {
     assert value < 0xff;
-    return value == ENUM || value == NAMED_ENUM;
+    return value == ENUM || value == TYPED_ENUM || value == NAMED_ENUM;
   }
 
   public static boolean isUnionType(int value) {
@@ -277,12 +333,7 @@ public class Types {
   }
 
   public static boolean isUserDefinedType(int typeId) {
-    return isStructType(typeId)
-        || isExtType(typeId)
-        || isEnumType(typeId)
-        || typeId == UNION
-        || typeId == TYPED_UNION
-        || typeId == NAMED_UNION;
+    return typeId >= ENUM && typeId <= NAMED_UNION;
   }
 
   public static boolean isPrimitiveType(int typeId) {

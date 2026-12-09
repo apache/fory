@@ -159,69 +159,90 @@ fn skip_decimal(context: &mut ReadContext) -> Result<(), Error> {
 
 #[cold]
 #[inline(never)]
-pub fn skip_any_value(context: &mut ReadContext, read_ref_flag: bool) -> Result<(), Error> {
-    if !consume_ref_flag(context, read_ref_flag, false)? {
-        return Ok(());
-    }
-
-    // Read type_id first
+fn skip_read_type_info(
+    context: &mut ReadContext,
+    nullable: bool,
+) -> Result<(FieldType, Option<Rc<crate::TypeInfo>>), Error> {
     let type_id = context.reader.read_u8()? as u32;
     if type_id == types::UNKNOWN {
         return Err(Error::type_error(
             "UNKNOWN type id cannot appear as a concrete value",
         ));
     }
-    let internal_id = type_id;
-    let _user_type_id = if types::needs_user_type_id(type_id) && type_id != types::COMPATIBLE_STRUCT
-    {
+    let user_type_id = if types::needs_user_type_id(type_id) {
         Some(context.reader.read_var_u32()?)
     } else {
         None
     };
-
-    // NONE type has no data - return early
-    if internal_id == types::NONE {
-        return Ok(());
-    }
-
-    // For struct-like types, also read meta_index to get type_info
-    // This is critical for polymorphic collections where elements are struct types.
-    let (field_type, type_info_opt) = match internal_id {
+    let (field_type, type_info_opt) = match type_id {
         types::LIST | types::SET => (
-            FieldType::new(type_id, true, vec![unknown_field_type()]),
+            FieldType::new(type_id, nullable, vec![unknown_field_type()]),
             None,
         ),
         types::MAP => (
             FieldType::new(
                 type_id,
-                true,
+                nullable,
                 vec![unknown_field_type(), unknown_field_type()],
             ),
             None,
         ),
-        types::COMPATIBLE_STRUCT | types::NAMED_COMPATIBLE_STRUCT => {
-            // For compatible struct types, read type meta inline using streaming protocol
+        types::COMPATIBLE_STRUCT => {
             let type_info = context.read_type_meta()?;
-            (FieldType::new(type_id, true, Vec::new()), Some(type_info))
+            (
+                FieldType::new(type_id, nullable, Vec::new()),
+                Some(type_info),
+            )
         }
-        types::NAMED_ENUM | types::NAMED_EXT | types::NAMED_STRUCT | types::NAMED_UNION => {
+        types::NAMED_ENUM | types::NAMED_UNION => {
+            if context.is_share_meta() {
+                let _ = context.read_type_meta()?;
+            } else {
+                let _ = context.read_meta_string()?;
+                let _ = context.read_meta_string()?;
+            }
+            (FieldType::new(type_id, nullable, Vec::new()), None)
+        }
+        types::NAMED_EXT | types::NAMED_STRUCT => {
             if context.is_share_meta() {
                 let type_info = context.read_type_meta()?;
-                (FieldType::new(type_id, true, Vec::new()), Some(type_info))
+                (
+                    FieldType::new(type_id, nullable, Vec::new()),
+                    Some(type_info),
+                )
             } else {
                 let namespace = context.read_meta_string()?.to_owned();
                 let type_name = context.read_meta_string()?.to_owned();
-                let rc_namespace = Rc::from(namespace);
-                let rc_type_name = Rc::from(type_name);
+                let rc_namespace = Rc::from(namespace.clone());
+                let rc_type_name = Rc::from(type_name.clone());
                 let type_info = context
                     .get_type_resolver()
                     .get_type_info_by_meta_string_name(rc_namespace, rc_type_name)
+                    .or_else(|| {
+                        context.get_type_resolver().get_type_info_by_name(
+                            namespace.original.as_str(),
+                            type_name.original.as_str(),
+                        )
+                    })
                     .ok_or_else(|| crate::Error::type_error("Name harness not found"))?;
-                (FieldType::new(type_id, true, Vec::new()), Some(type_info))
+                (
+                    FieldType::new(type_id, nullable, Vec::new()),
+                    Some(type_info),
+                )
             }
         }
+        types::ENUM | types::TYPED_ENUM | types::UNION | types::TYPED_UNION => (
+            FieldType::new_with_user_type_id(
+                type_id,
+                user_type_id.unwrap_or(u32::MAX),
+                nullable,
+                false,
+                Vec::new(),
+            ),
+            None,
+        ),
         _ => {
-            let type_info = if let Some(user_type_id) = _user_type_id {
+            let type_info = if let Some(user_type_id) = user_type_id {
                 context
                     .get_type_resolver()
                     .get_user_type_info_by_id(user_type_id)
@@ -231,8 +252,8 @@ pub fn skip_any_value(context: &mut ReadContext, read_ref_flag: bool) -> Result<
             (
                 FieldType::new_with_user_type_id(
                     type_id,
-                    _user_type_id.unwrap_or(u32::MAX),
-                    true,
+                    user_type_id.unwrap_or(u32::MAX),
+                    nullable,
                     false,
                     Vec::new(),
                 ),
@@ -240,6 +261,19 @@ pub fn skip_any_value(context: &mut ReadContext, read_ref_flag: bool) -> Result<
             )
         }
     };
+    Ok((field_type, type_info_opt))
+}
+
+#[cold]
+#[inline(never)]
+pub fn skip_any_value(context: &mut ReadContext, read_ref_flag: bool) -> Result<(), Error> {
+    if !consume_ref_flag(context, read_ref_flag, false)? {
+        return Ok(());
+    }
+    let (field_type, type_info_opt) = skip_read_type_info(context, true)?;
+    if field_type.type_id == types::NONE {
+        return Ok(());
+    }
     // Don't read ref flag again in skip_value since we already handled it.
     // Pass type_info so skip_struct doesn't try to read type_id/meta_index again.
     skip_value(
@@ -322,15 +356,9 @@ fn skip_collection(context: &mut ReadContext, field_type: &FieldType) -> Result<
 
     let (type_info, elem_field_type);
     let elem_type = if !is_declared {
-        let type_info_rc = context.read_any_type_info()?;
-        elem_field_type = FieldType::new_with_user_type_id(
-            type_info_rc.get_type_id() as u32,
-            type_info_rc.get_user_type_id(),
-            has_null,
-            false,
-            Vec::new(),
-        );
-        type_info = Some(type_info_rc);
+        let (ft, ti) = skip_read_type_info(context, has_null)?;
+        elem_field_type = ft;
+        type_info = ti;
         &elem_field_type
     } else {
         type_info = None;
@@ -412,15 +440,9 @@ fn skip_map(context: &mut ReadContext, field_type: &FieldType) -> Result<(), Err
             let value_track_ref = (header & crate::serializer::map::TRACKING_VALUE_REF) != 0;
             let (value_type_info, value_field_type);
             let value_type = if !value_declared {
-                let type_info = context.read_any_type_info()?;
-                value_field_type = FieldType::new_with_user_type_id(
-                    type_info.get_type_id() as u32,
-                    type_info.get_user_type_id(),
-                    true,
-                    false,
-                    Vec::new(),
-                );
-                value_type_info = Some(type_info);
+                let (ft, ti) = skip_read_type_info(context, true)?;
+                value_field_type = ft;
+                value_type_info = ti;
                 &value_field_type
             } else {
                 value_type_info = None;
@@ -445,15 +467,9 @@ fn skip_map(context: &mut ReadContext, field_type: &FieldType) -> Result<(), Err
             let key_track_ref = (header & crate::serializer::map::TRACKING_KEY_REF) != 0;
             let (key_type_info, key_field_type);
             let key_type = if !key_declared {
-                let type_info = context.read_any_type_info()?;
-                key_field_type = FieldType::new_with_user_type_id(
-                    type_info.get_type_id() as u32,
-                    type_info.get_user_type_id(),
-                    true,
-                    false,
-                    Vec::new(),
-                );
-                key_type_info = Some(type_info);
+                let (ft, ti) = skip_read_type_info(context, true)?;
+                key_field_type = ft;
+                key_type_info = ti;
                 &key_field_type
             } else {
                 key_type_info = None;
@@ -486,15 +502,9 @@ fn skip_map(context: &mut ReadContext, field_type: &FieldType) -> Result<(), Err
         // Read key type info if not declared
         let (key_type_info, key_field_type);
         let key_type = if !key_declared {
-            let type_info = context.read_any_type_info()?;
-            key_field_type = FieldType::new_with_user_type_id(
-                type_info.get_type_id() as u32,
-                type_info.get_user_type_id(),
-                true,
-                false,
-                Vec::new(),
-            );
-            key_type_info = Some(type_info);
+            let (ft, ti) = skip_read_type_info(context, true)?;
+            key_field_type = ft;
+            key_type_info = ti;
             &key_field_type
         } else {
             key_type_info = None;
@@ -504,15 +514,9 @@ fn skip_map(context: &mut ReadContext, field_type: &FieldType) -> Result<(), Err
         // Read value type info if not declared
         let (value_type_info, value_field_type);
         let value_type = if !value_declared {
-            let type_info = context.read_any_type_info()?;
-            value_field_type = FieldType::new_with_user_type_id(
-                type_info.get_type_id() as u32,
-                type_info.get_user_type_id(),
-                true,
-                false,
-                Vec::new(),
-            );
-            value_type_info = Some(type_info);
+            let (ft, ti) = skip_read_type_info(context, true)?;
+            value_field_type = ft;
+            value_type_info = ti;
             &value_field_type
         } else {
             value_type_info = None;
@@ -586,7 +590,7 @@ fn skip_struct(
         let remote_type_id = owned_type_info.get_type_id() as u32;
         if type_id_num != types::UNKNOWN && remote_type_id != types::UNKNOWN {
             ensure!(
-                type_id_num == remote_type_id,
+                types::is_struct_type_id(remote_type_id),
                 Error::type_mismatch(type_id_num, remote_type_id)
             );
         }
@@ -645,7 +649,7 @@ fn skip_ext(
         owned_type_info = context.read_any_type_info()?;
         let remote_type_id = owned_type_info.get_type_id() as u32;
         ensure!(
-            type_id_num == remote_type_id,
+            types::is_ext_type_id(remote_type_id),
             Error::type_mismatch(type_id_num, remote_type_id)
         );
         &owned_type_info
@@ -679,13 +683,12 @@ fn skip_value(
 
     // Handle user-defined types (struct/enum/ext/union)
     if types::is_user_type(type_id_num) {
-        if type_id_num == types::COMPATIBLE_STRUCT
-            || type_id_num == types::STRUCT
-            || type_id_num == types::NAMED_STRUCT
-            || type_id_num == types::NAMED_COMPATIBLE_STRUCT
-        {
+        if types::is_struct_type_id(type_id_num) {
             return skip_struct(context, type_id_num, type_info);
-        } else if type_id_num == types::ENUM || type_id_num == types::NAMED_ENUM {
+        } else if type_id_num == types::ENUM
+            || type_id_num == types::TYPED_ENUM
+            || type_id_num == types::NAMED_ENUM
+        {
             let _ordinal = context.reader.read_var_u32()?;
             return Ok(());
         } else if type_id_num == types::UNION
@@ -694,7 +697,7 @@ fn skip_value(
         {
             let _ordinal = context.reader.read_var_u32()?;
             return skip_any_value(context, true);
-        } else if type_id_num == types::EXT || type_id_num == types::NAMED_EXT {
+        } else if types::is_ext_type_id(type_id_num) {
             return skip_ext(context, type_id_num, type_info);
         } else {
             return Err(Error::type_error(format!(
@@ -825,59 +828,22 @@ fn skip_value(
         }
 
         // ============ ENUM ============
-        types::ENUM => {
-            let _ordinal = context.reader.read_var_u32()?;
-        }
-
-        // ============ NAMED_ENUM ============
-        types::NAMED_ENUM => {
+        types::ENUM | types::TYPED_ENUM | types::NAMED_ENUM => {
             let _ordinal = context.reader.read_var_u32()?;
         }
 
         // ============ STRUCT ============
-        types::STRUCT => {
-            return skip_struct(context, type_id_num, type_info);
-        }
-
-        // ============ COMPATIBLE_STRUCT ============
-        types::COMPATIBLE_STRUCT => {
-            return skip_struct(context, type_id_num, type_info);
-        }
-
-        // ============ NAMED_STRUCT ============
-        types::NAMED_STRUCT => {
-            return skip_struct(context, type_id_num, type_info);
-        }
-
-        // ============ NAMED_COMPATIBLE_STRUCT ============
-        types::NAMED_COMPATIBLE_STRUCT => {
+        types::STRUCT | types::TYPED_STRUCT | types::NAMED_STRUCT | types::COMPATIBLE_STRUCT => {
             return skip_struct(context, type_id_num, type_info);
         }
 
         // ============ EXT ============
-        types::EXT => {
-            return skip_ext(context, type_id_num, type_info);
-        }
-
-        // ============ NAMED_EXT ============
-        types::NAMED_EXT => {
+        types::EXT | types::TYPED_EXT | types::NAMED_EXT => {
             return skip_ext(context, type_id_num, type_info);
         }
 
         // ============ UNION ============
-        types::UNION => {
-            let _ = context.reader.read_var_u32()?;
-            return skip_any_value(context, true);
-        }
-
-        // ============ TYPED_UNION ============
-        types::TYPED_UNION => {
-            let _ = context.reader.read_var_u32()?;
-            return skip_any_value(context, true);
-        }
-
-        // ============ NAMED_UNION ============
-        types::NAMED_UNION => {
+        types::UNION | types::TYPED_UNION | types::NAMED_UNION => {
             let _ = context.reader.read_var_u32()?;
             return skip_any_value(context, true);
         }

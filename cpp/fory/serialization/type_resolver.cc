@@ -36,10 +36,10 @@ namespace serialization {
 
 using namespace meta;
 
-// Constants from xlang spec
+// Constants from Fory 2.0 xlang spec
 constexpr size_t SMALL_NUM_FIELDS_THRESHOLD = 0b11111;
-constexpr uint8_t REGISTER_BY_NAME_FLAG = 0b100000;
-constexpr uint8_t COMPATIBLE_TYPEDEF_FLAG = 0b01000000;
+constexpr uint8_t IDENTITY_KIND_SHIFT = 5;
+constexpr uint8_t IDENTITY_KIND_MASK = 0b01100000;
 constexpr uint8_t STRUCT_TYPEDEF_FLAG = 0b10000000;
 constexpr uint8_t NON_STRUCT_RESERVED_BITS_MASK = 0b01110000;
 constexpr size_t FIELD_NAME_SIZE_THRESHOLD = 0b1111;
@@ -58,11 +58,16 @@ constexpr uint64_t TYPE_META_HASH_BITS_MASK = ~uint64_t{0}
 
 Result<void, Error> FieldType::write_to(Buffer &buffer, bool write_flag,
                                         bool nullable_val) const {
-  uint32_t header = type_id;
+  // Fory 2.0 (P0-1): strip registration identity from user FieldType IDs so
+  // schemas match across registered and unregistered peers.
+  uint32_t header = strip_user_type_identity(type_id);
   if (write_flag) {
     header <<= 2;
     if (nullable_val) {
       header |= 2;
+    }
+    if (track_ref) {
+      header |= 1;
     }
     buffer.write_var_uint32(header);
   } else {
@@ -389,25 +394,18 @@ write_meta_name(Buffer &buffer, const std::string &name,
   return Result<void, Error>();
 }
 
-inline bool is_compatible_struct_type_id(uint32_t type_id) {
-  return type_id == static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT) ||
-         type_id == static_cast<uint32_t>(TypeId::NAMED_COMPATIBLE_STRUCT);
-}
-
 inline Result<uint8_t, Error> type_meta_kind_code(uint32_t type_id) {
+  // Fory 2.0 identity-only TypeMeta (bit7 = 0):
+  // 0 = NAMED_ENUM, 1 = NAMED_STRUCT, 2 = NAMED_EXT, 3 = NAMED_UNION.
   switch (static_cast<TypeId>(type_id)) {
-  case TypeId::ENUM:
-    return static_cast<uint8_t>(0);
   case TypeId::NAMED_ENUM:
+    return static_cast<uint8_t>(0);
+  case TypeId::NAMED_STRUCT:
     return static_cast<uint8_t>(1);
-  case TypeId::EXT:
-    return static_cast<uint8_t>(2);
   case TypeId::NAMED_EXT:
-    return static_cast<uint8_t>(3);
-  case TypeId::TYPED_UNION:
-    return static_cast<uint8_t>(4);
+    return static_cast<uint8_t>(2);
   case TypeId::NAMED_UNION:
-    return static_cast<uint8_t>(5);
+    return static_cast<uint8_t>(3);
   default:
     return Unexpected(Error::type_error("Unsupported TypeMeta kind"));
   }
@@ -416,16 +414,12 @@ inline Result<uint8_t, Error> type_meta_kind_code(uint32_t type_id) {
 inline Result<uint32_t, Error> type_id_from_type_meta_kind(uint8_t kind_code) {
   switch (kind_code) {
   case 0:
-    return static_cast<uint32_t>(TypeId::ENUM);
-  case 1:
     return static_cast<uint32_t>(TypeId::NAMED_ENUM);
+  case 1:
+    return static_cast<uint32_t>(TypeId::NAMED_STRUCT);
   case 2:
-    return static_cast<uint32_t>(TypeId::EXT);
-  case 3:
     return static_cast<uint32_t>(TypeId::NAMED_EXT);
-  case 4:
-    return static_cast<uint32_t>(TypeId::TYPED_UNION);
-  case 5:
+  case 3:
     return static_cast<uint32_t>(TypeId::NAMED_UNION);
   default:
     return Unexpected(Error::invalid_data("Unsupported TypeMeta kind code"));
@@ -597,21 +591,23 @@ parse_type_meta_body(Buffer &body, const TypeMeta *local_type_info,
 
   uint32_t type_id = 0;
   uint32_t user_type_id = kInvalidUserTypeId;
+  IdentityKind identity_kind = IdentityKind::UNBOUND;
   std::string namespace_str;
   std::string type_name;
   bool register_by_name = false;
   size_t num_fields = 0;
 
   if ((meta_header & STRUCT_TYPEDEF_FLAG) != 0) {
-    register_by_name = (meta_header & REGISTER_BY_NAME_FLAG) != 0;
-    const bool compatible = (meta_header & COMPATIBLE_TYPEDEF_FLAG) != 0;
-    if (register_by_name) {
-      type_id = static_cast<uint32_t>(
-          compatible ? TypeId::NAMED_COMPATIBLE_STRUCT : TypeId::NAMED_STRUCT);
-    } else {
-      type_id = static_cast<uint32_t>(compatible ? TypeId::COMPATIBLE_STRUCT
-                                                 : TypeId::STRUCT);
+    // Field-bearing COMPATIBLE_STRUCT: [1][identity_kind:2][num_fields:5].
+    const uint8_t raw_ik = static_cast<uint8_t>(
+        (meta_header & IDENTITY_KIND_MASK) >> IDENTITY_KIND_SHIFT);
+    if (FORY_PREDICT_FALSE(raw_ik == 3)) {
+      return Unexpected(
+          Error::invalid_data("Reserved TypeMeta identity_kind 3"));
     }
+    identity_kind = static_cast<IdentityKind>(raw_ik);
+    register_by_name = (identity_kind == IdentityKind::BY_NAME);
+    type_id = static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT);
     num_fields = meta_header & SMALL_NUM_FIELDS_THRESHOLD;
     if (num_fields == SMALL_NUM_FIELDS_THRESHOLD) {
       const uint32_t extra = body.read_var_uint32(error);
@@ -622,6 +618,7 @@ parse_type_meta_body(Buffer &body, const TypeMeta *local_type_info,
     }
     FORY_RETURN_IF_ERROR(check_type_meta_fields(num_fields, max_type_fields));
   } else {
+    // Identity-only NAMED_* TypeMeta: [0][000][kind_code:4], 0 fields on wire.
     if (FORY_PREDICT_FALSE((meta_header & NON_STRUCT_RESERVED_BITS_MASK) !=
                            0)) {
       return Unexpected(Error::invalid_data("Invalid TypeMeta kind header"));
@@ -629,10 +626,11 @@ parse_type_meta_body(Buffer &body, const TypeMeta *local_type_info,
     FORY_TRY(decoded_type_id,
              type_id_from_type_meta_kind(meta_header & 0b1111));
     type_id = decoded_type_id;
-    register_by_name = is_namespaced_type(static_cast<TypeId>(type_id));
+    identity_kind = IdentityKind::BY_NAME;
+    register_by_name = true;
   }
 
-  if (register_by_name) {
+  if (identity_kind == IdentityKind::BY_NAME) {
     static const MetaStringDecoder k_namespace_decoder('.', '_');
     static const MetaStringDecoder k_type_name_decoder('$', '_');
 
@@ -647,7 +645,7 @@ parse_type_meta_body(Buffer &body, const TypeMeta *local_type_info,
                             sizeof(k_type_name_encodings) /
                                 sizeof(k_type_name_encodings[0])));
     type_name = std::move(tn);
-  } else {
+  } else if (identity_kind == IdentityKind::BY_ID) {
     const uint32_t uid = body.read_var_uint32(error);
     if (FORY_PREDICT_FALSE(!error.ok())) {
       return Unexpected(std::move(error));
@@ -689,6 +687,7 @@ parse_type_meta_body(Buffer &body, const TypeMeta *local_type_info,
   meta->hash = meta_hash;
   meta->type_id = type_id;
   meta->user_type_id = user_type_id;
+  meta->identity_kind = identity_kind;
   meta->namespace_str = std::move(namespace_str);
   meta->type_name = std::move(type_name);
   meta->register_by_name = register_by_name;
@@ -702,6 +701,17 @@ TypeMeta TypeMeta::from_fields(uint32_t tid, const std::string &ns,
                                const std::string &name, bool by_name,
                                uint32_t user_type_id,
                                std::vector<FieldInfo> fields) {
+  IdentityKind ik =
+      by_name ? IdentityKind::BY_NAME
+              : (user_type_id != kInvalidUserTypeId ? IdentityKind::BY_ID
+                                                    : IdentityKind::UNBOUND);
+  return from_fields(tid, ik, ns, name, user_type_id, std::move(fields));
+}
+
+TypeMeta TypeMeta::from_fields(uint32_t tid, IdentityKind ik,
+                               const std::string &ns, const std::string &name,
+                               uint32_t user_type_id,
+                               std::vector<FieldInfo> fields) {
   for (const auto &field : fields) {
     FORY_CHECK(!field.field_name.empty())
         << "Type '" << name << "' contains a field with empty name";
@@ -709,9 +719,10 @@ TypeMeta TypeMeta::from_fields(uint32_t tid, const std::string &ns,
   TypeMeta meta;
   meta.type_id = tid;
   meta.user_type_id = user_type_id;
+  meta.identity_kind = ik;
   meta.namespace_str = ns;
   meta.type_name = name;
-  meta.register_by_name = by_name;
+  meta.register_by_name = (ik == IdentityKind::BY_NAME);
   meta.field_infos = std::move(fields);
   meta.hash = 0; // Will be computed during serialization
   return meta;
@@ -720,45 +731,68 @@ TypeMeta TypeMeta::from_fields(uint32_t tid, const std::string &ns,
 Result<std::vector<uint8_t>, Error> TypeMeta::to_bytes() const {
   Buffer layer_buffer;
 
-  bool is_struct = is_struct_type(static_cast<TypeId>(type_id));
-  size_t num_fields = field_infos.size();
-  if (FORY_PREDICT_FALSE(!is_struct && num_fields != 0)) {
+  const bool is_compatible_struct =
+      type_id == static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT);
+  const size_t num_fields = is_compatible_struct ? field_infos.size() : 0;
+  if (FORY_PREDICT_FALSE(!is_compatible_struct &&
+                         type_id !=
+                             static_cast<uint32_t>(TypeId::NAMED_STRUCT) &&
+                         !field_infos.empty())) {
     return Unexpected(
         Error::invalid_data("Non-struct TypeMeta cannot carry field metadata"));
   }
-  std::unordered_set<int32_t> field_tags;
-  for (const auto &field : field_infos) {
-    if (field.field_id >= 0) {
-      if (field_tags.empty()) {
-        field_tags.reserve(num_fields);
-      }
-      if (!field_tags.emplace(field.field_id).second) {
-        return Unexpected(Error::invalid("Duplicate field tag"));
+
+  if (is_compatible_struct) {
+    std::unordered_set<int32_t> field_tags;
+    for (const auto &field : field_infos) {
+      if (field.field_id >= 0) {
+        if (field_tags.empty()) {
+          field_tags.reserve(num_fields);
+        }
+        if (!field_tags.emplace(field.field_id).second) {
+          return Unexpected(Error::invalid("Duplicate field tag"));
+        }
       }
     }
-  }
 
-  if (is_struct) {
     uint8_t meta_header =
         STRUCT_TYPEDEF_FLAG |
+        static_cast<uint8_t>(static_cast<uint8_t>(identity_kind)
+                             << IDENTITY_KIND_SHIFT) |
         static_cast<uint8_t>(std::min(num_fields, SMALL_NUM_FIELDS_THRESHOLD));
-    if (is_compatible_struct_type_id(type_id)) {
-      meta_header |= COMPATIBLE_TYPEDEF_FLAG;
-    }
-    if (register_by_name) {
-      meta_header |= REGISTER_BY_NAME_FLAG;
-    }
     layer_buffer.write_uint8(meta_header);
 
     if (num_fields >= SMALL_NUM_FIELDS_THRESHOLD) {
-      layer_buffer.write_var_uint32(num_fields - SMALL_NUM_FIELDS_THRESHOLD);
+      layer_buffer.write_var_uint32(
+          static_cast<uint32_t>(num_fields - SMALL_NUM_FIELDS_THRESHOLD));
+    }
+
+    if (identity_kind == IdentityKind::BY_NAME) {
+      FORY_RETURN_NOT_OK(write_meta_name(
+          layer_buffer, namespace_str, k_namespace_encoder,
+          k_namespace_encoding_list, k_namespace_encodings,
+          sizeof(k_namespace_encodings) / sizeof(k_namespace_encodings[0])));
+      FORY_RETURN_NOT_OK(write_meta_name(
+          layer_buffer, type_name, k_type_name_encoder,
+          k_type_name_encoding_list, k_type_name_encodings,
+          sizeof(k_type_name_encodings) / sizeof(k_type_name_encodings[0])));
+    } else if (identity_kind == IdentityKind::BY_ID) {
+      if (user_type_id == kInvalidUserTypeId) {
+        return Unexpected(
+            Error::type_error("User type id is required for BY_ID TypeMeta"));
+      }
+      layer_buffer.write_var_uint32(user_type_id);
+    }
+
+    for (const auto &field : field_infos) {
+      FORY_TRY(field_bytes, field.to_bytes());
+      layer_buffer.write_bytes(field_bytes.data(), field_bytes.size());
     }
   } else {
+    // Identity-only TypeMeta for NAMED_{ENUM,STRUCT,EXT,UNION}: 0 fields on
+    // wire.
     FORY_TRY(kind_code, type_meta_kind_code(type_id));
     layer_buffer.write_uint8(kind_code);
-  }
-
-  if (register_by_name) {
     FORY_RETURN_NOT_OK(write_meta_name(
         layer_buffer, namespace_str, k_namespace_encoder,
         k_namespace_encoding_list, k_namespace_encodings,
@@ -767,18 +801,6 @@ Result<std::vector<uint8_t>, Error> TypeMeta::to_bytes() const {
         layer_buffer, type_name, k_type_name_encoder, k_type_name_encoding_list,
         k_type_name_encodings,
         sizeof(k_type_name_encodings) / sizeof(k_type_name_encodings[0])));
-  } else {
-    if (user_type_id == kInvalidUserTypeId) {
-      return Unexpected(
-          Error::type_error("User type id is required for this type"));
-    }
-    layer_buffer.write_var_uint32(user_type_id);
-  }
-
-  // write field infos
-  for (const auto &field : field_infos) {
-    FORY_TRY(field_bytes, field.to_bytes());
-    layer_buffer.write_bytes(field_bytes.data(), field_bytes.size());
   }
 
   // Now write global binary header
@@ -1049,15 +1071,17 @@ bool name_sorter(const FieldInfo &a, const FieldInfo &b) {
 uint32_t exact_schema_type_id(uint32_t type_id) {
   switch (static_cast<TypeId>(type_id)) {
   case TypeId::STRUCT:
-  case TypeId::COMPATIBLE_STRUCT:
+  case TypeId::TYPED_STRUCT:
   case TypeId::NAMED_STRUCT:
-  case TypeId::NAMED_COMPATIBLE_STRUCT:
+  case TypeId::COMPATIBLE_STRUCT:
   case TypeId::UNKNOWN:
     return static_cast<uint32_t>(TypeId::STRUCT);
   case TypeId::ENUM:
+  case TypeId::TYPED_ENUM:
   case TypeId::NAMED_ENUM:
     return static_cast<uint32_t>(TypeId::ENUM);
   case TypeId::EXT:
+  case TypeId::TYPED_EXT:
   case TypeId::NAMED_EXT:
     return static_cast<uint32_t>(TypeId::EXT);
   case TypeId::UNION:
@@ -1163,17 +1187,23 @@ bool direct_field_types_compatible(const FieldType &local,
 uint32_t compatible_fingerprint_type_id(uint32_t type_id) {
   switch (static_cast<TypeId>(type_id)) {
   case TypeId::STRUCT:
-  case TypeId::COMPATIBLE_STRUCT:
+  case TypeId::TYPED_STRUCT:
   case TypeId::NAMED_STRUCT:
-  case TypeId::NAMED_COMPATIBLE_STRUCT:
+  case TypeId::COMPATIBLE_STRUCT:
   case TypeId::UNKNOWN:
     return static_cast<uint32_t>(TypeId::STRUCT);
   case TypeId::ENUM:
+  case TypeId::TYPED_ENUM:
   case TypeId::NAMED_ENUM:
     return static_cast<uint32_t>(TypeId::ENUM);
   case TypeId::EXT:
+  case TypeId::TYPED_EXT:
   case TypeId::NAMED_EXT:
     return static_cast<uint32_t>(TypeId::EXT);
+  case TypeId::UNION:
+  case TypeId::TYPED_UNION:
+  case TypeId::NAMED_UNION:
+    return static_cast<uint32_t>(TypeId::UNION);
   case TypeId::BINARY:
   case TypeId::INT8_ARRAY:
   case TypeId::UINT8_ARRAY:
@@ -1470,6 +1500,20 @@ TypeMeta::assign_local_dispatch_ids(const TypeMeta *local_type,
   return Result<void, Error>();
 }
 
+bool TypeMeta::is_isomorphic_to_local(
+    const TypeMeta &local_type, const std::vector<FieldInfo> &remote_fields) {
+  const auto &local_fields = local_type.field_infos;
+  if (remote_fields.size() != local_fields.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < local_fields.size(); ++i) {
+    if (remote_fields[i].matched_field_id != static_cast<int16_t>(i * 2)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 int64_t TypeMeta::compute_hash(const std::vector<uint8_t> &meta_bytes) {
   return compute_type_meta_hash(meta_bytes.data(), meta_bytes.size());
 }
@@ -1590,17 +1634,7 @@ std::string TypeMeta::compute_struct_fingerprint(
   fingerprint.reserve(sorted_fields.size() * 24);
 
   auto fingerprint_type_id = [](uint32_t type_id) -> uint32_t {
-    if (type_id == static_cast<uint32_t>(TypeId::ENUM) ||
-        type_id == static_cast<uint32_t>(TypeId::NAMED_ENUM) ||
-        type_id == static_cast<uint32_t>(TypeId::STRUCT) ||
-        type_id == static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT) ||
-        type_id == static_cast<uint32_t>(TypeId::NAMED_STRUCT) ||
-        type_id == static_cast<uint32_t>(TypeId::NAMED_COMPATIBLE_STRUCT) ||
-        type_id == static_cast<uint32_t>(TypeId::EXT) ||
-        type_id == static_cast<uint32_t>(TypeId::NAMED_EXT) ||
-        type_id == static_cast<uint32_t>(TypeId::UNION) ||
-        type_id == static_cast<uint32_t>(TypeId::TYPED_UNION) ||
-        type_id == static_cast<uint32_t>(TypeId::NAMED_UNION)) {
+    if (is_user_type(static_cast<TypeId>(type_id))) {
       return static_cast<uint32_t>(TypeId::UNKNOWN);
     }
     return type_id;
@@ -1673,10 +1707,13 @@ std::unique_ptr<TypeInfo> TypeInfo::deep_clone() const {
   auto cloned = std::make_unique<TypeInfo>();
   cloned->type_id = type_id;
   cloned->user_type_id = user_type_id;
+  cloned->identity_kind = identity_kind;
   cloned->namespace_name = namespace_name;
   cloned->type_name = type_name;
   cloned->register_by_name = register_by_name;
   cloned->is_external = is_external;
+  cloned->exact_local_schema = exact_local_schema;
+  cloned->local_slot_index = local_slot_index;
   cloned->sorted_indices = sorted_indices;
   cloned->name_to_index = name_to_index;
   cloned->type_def = type_def;
@@ -1752,6 +1789,11 @@ encode_meta_string(const std::string &value, bool is_namespace) {
   return cached;
 }
 
+uint32_t TypeResolver::next_local_type_slot_index() {
+  static std::atomic<uint32_t> counter{0};
+  return counter.fetch_add(1, std::memory_order_relaxed);
+}
+
 Result<const TypeInfo *, Error>
 TypeResolver::get_type_info(const std::type_index &type_index) const {
   // For runtime polymorphic lookups (e.g., smart pointers with dynamic types)
@@ -1819,32 +1861,34 @@ TypeResolver::build_final_type_resolver() {
 
     // Build complete TypeMeta
     TypeMeta meta = TypeMeta::from_fields(
-        partial_ptr->type_id, partial_ptr->namespace_name,
-        partial_ptr->type_name, partial_ptr->register_by_name,
+        partial_ptr->type_id, partial_ptr->identity_kind,
+        partial_ptr->namespace_name, partial_ptr->type_name,
         partial_ptr->user_type_id, std::move(sorted_fields));
 
-    // Serialize TypeMeta to bytes
-    FORY_TRY(type_def, meta.to_bytes());
-
-    // Update the TypeInfo in place
-    partial_ptr->type_def = std::move(type_def);
-
-    // Parse the serialized TypeMeta back to create unique_ptr<TypeMeta>
-    Buffer buffer(partial_ptr->type_def.data(),
-                  static_cast<uint32_t>(partial_ptr->type_def.size()), false);
-    buffer.writer_index(static_cast<uint32_t>(partial_ptr->type_def.size()));
-    // This metadata was just generated from local registration state. Remote
-    // receive limits are enforced only on remote metadata parse/cache-miss
-    // paths, so large trusted local schemas do not fail during finalization.
-    FORY_TRY(parsed_meta,
-             TypeMeta::from_bytes(buffer, nullptr,
-                                  std::numeric_limits<uint32_t>::max(),
-                                  std::numeric_limits<uint32_t>::max()));
-    partial_ptr->type_meta = std::move(parsed_meta);
+    const bool carries_wire_type_meta =
+        partial_ptr->type_id ==
+            static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT) ||
+        is_namespaced_type(static_cast<TypeId>(partial_ptr->type_id));
+    if (carries_wire_type_meta) {
+      // Serialize wire TypeMeta to bytes (field-bearing for COMPATIBLE_STRUCT,
+      // identity-only 0-field header for NAMED_{ENUM,STRUCT,EXT,UNION}).
+      FORY_TRY(type_def, meta.to_bytes());
+      int64_t wire_header = 0;
+      std::memcpy(&wire_header, type_def.data(), sizeof(wire_header));
+      meta.hash = static_cast<int64_t>(static_cast<uint64_t>(wire_header) >>
+                                       TYPE_META_HASH_SHIFT);
+      partial_ptr->type_def = std::move(type_def);
+    }
+    partial_ptr->type_meta = std::make_unique<TypeMeta>(std::move(meta));
   }
 
   // Clear partial_type_infos in the final resolver since they're all completed
   final_resolver->partial_type_infos_.clear();
+
+  // Populate O(1) local slots for every registered type.
+  for (const auto &info : final_resolver->type_infos_) {
+    final_resolver->bind_registered_local_slot(info.get());
+  }
 
   return final_resolver;
 }
@@ -1890,6 +1934,9 @@ std::unique_ptr<TypeResolver> TypeResolver::clone() const {
   }
   for (const auto &[key, old_ptr] : type_info_by_runtime_type_) {
     cloned->type_info_by_runtime_type_[key] = remap_type_info(old_ptr);
+  }
+  for (const auto &info : cloned->type_infos_) {
+    cloned->bind_registered_local_slot(info.get());
   }
   // Note: Don't copy partial_type_infos_ - clone should only be used on
   // finalized resolvers

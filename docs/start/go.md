@@ -20,7 +20,7 @@ license: |
 ---
 
 Fory Go provides xlang and native Object Serialization, generated models, and
-Fory gRPC. It is published as `github.com/apache/fory/go/fory` and requires Go
+Fory gRPC. It is published as `github.com/apache/fory/go/fory/v2` and requires Go
 1.25 or later.
 
 ## Verify the Toolchain
@@ -38,7 +38,7 @@ Create a module and install the released Fory module:
 mkdir fory-example
 cd fory-example
 go mod init example.com/fory-example
-go get github.com/apache/fory/go/fory@v1.7.7
+go get github.com/apache/fory/go/fory/v2
 ```
 
 If a Go proxy has not picked up a new submodule tag yet, retry later or use
@@ -50,7 +50,7 @@ package main
 import (
     "fmt"
 
-    "github.com/apache/fory/go/fory"
+    "github.com/apache/fory/go/fory/v2"
 )
 
 type User struct {
@@ -59,10 +59,7 @@ type User struct {
 }
 
 func main() {
-    f := fory.New(fory.WithXlang(true))
-    if err := f.RegisterStruct(User{}, 1); err != nil {
-        panic(err)
-    }
+    f := fory.New()
 
     bytes, err := f.Serialize(&User{ID: 1, Name: "Alice"})
     if err != nil {
@@ -80,6 +77,10 @@ func main() {
 ```bash
 go run .
 ```
+
+Passing a typed destination (`&decoded`) deserializes concrete structs without registering them;
+see [type registration](../object-serialization/go/type-registration.md) when using interface or
+polymorphic fields, untyped reads, or custom serializers.
 
 Use [xlang mode](../object-serialization/go/basic-serialization.md#cross-language-interoperability) for cross-language data
 and [native mode](../object-serialization/go/native.md) for Go-only data.

@@ -19,15 +19,24 @@ using System.Buffers;
 
 namespace Apache.Fory;
 
+public enum IdentityKind : byte
+{
+    Unbound = 0,
+    ById = 1,
+    ByName = 2,
+}
+
 internal static class TypeMetaConstants
 {
     // 8 size bits + 1 compression bit + 3 reserved bits.
     public const int TypeMetaHashShift = 12;
     public const ulong TypeMetaHashMask = ulong.MaxValue << TypeMetaHashShift;
     public const int SmallNumFieldsThreshold = 0b1_1111;
-    public const byte RegisterByNameFlag = 0b10_0000;
-    public const byte CompatibleFlag = 0b0100_0000;
-    public const byte StructFlag = 0b1000_0000;
+    public const int IdentityKindShift = 5;
+    public const byte IdentityKindMask = 0b0110_0000;
+    public const byte FieldBearingFlag = 0b1000_0000;
+    public const byte IdentityOnlyReservedMask = 0b0111_0000;
+    public const byte IdentityOnlyKindMask = 0b1111;
     public const int FieldNameSizeThreshold = 0b1111;
     public const int BigNameThreshold = 0b11_1111;
     public const ulong TypeMetaCompressedFlag = 1UL << 8;
@@ -142,11 +151,33 @@ public sealed class TypeMetaFieldType : IEquatable<TypeMetaFieldType>
         TypeId is >= (uint)global::Apache.Fory.TypeId.Bool and <= (uint)global::Apache.Fory.TypeId.Map ||
         TypeId is >= (uint)global::Apache.Fory.TypeId.Duration and <= (uint)global::Apache.Fory.TypeId.Float64Array;
 
+    internal static uint StripUserTypeIdentity(uint typeId)
+    {
+        return typeId switch
+        {
+            (uint)global::Apache.Fory.TypeId.Enum or
+            (uint)global::Apache.Fory.TypeId.TypedEnum or
+            (uint)global::Apache.Fory.TypeId.NamedEnum => (uint)global::Apache.Fory.TypeId.Enum,
+            (uint)global::Apache.Fory.TypeId.Struct or
+            (uint)global::Apache.Fory.TypeId.TypedStruct or
+            (uint)global::Apache.Fory.TypeId.NamedStruct => (uint)global::Apache.Fory.TypeId.Struct,
+            (uint)global::Apache.Fory.TypeId.CompatibleStruct => (uint)global::Apache.Fory.TypeId.CompatibleStruct,
+            (uint)global::Apache.Fory.TypeId.Ext or
+            (uint)global::Apache.Fory.TypeId.TypedExt or
+            (uint)global::Apache.Fory.TypeId.NamedExt => (uint)global::Apache.Fory.TypeId.Ext,
+            (uint)global::Apache.Fory.TypeId.Union or
+            (uint)global::Apache.Fory.TypeId.TypedUnion or
+            (uint)global::Apache.Fory.TypeId.NamedUnion => (uint)global::Apache.Fory.TypeId.Union,
+            _ => typeId,
+        };
+    }
+
     internal void Write(ByteWriter writer, bool writeFlags, bool? nullableOverride = null)
     {
+        uint wireTypeId = StripUserTypeIdentity(TypeId);
         if (writeFlags)
         {
-            uint header = TypeId << 2;
+            uint header = wireTypeId << 2;
             if (nullableOverride ?? Nullable)
             {
                 header |= 0b10;
@@ -161,17 +192,17 @@ public sealed class TypeMetaFieldType : IEquatable<TypeMetaFieldType>
         }
         else
         {
-            writer.WriteUInt8(unchecked((byte)TypeId));
+            writer.WriteUInt8(unchecked((byte)wireTypeId));
         }
 
-        if (TypeId is (uint)global::Apache.Fory.TypeId.List or (uint)global::Apache.Fory.TypeId.Set)
+        if (wireTypeId is (uint)global::Apache.Fory.TypeId.List or (uint)global::Apache.Fory.TypeId.Set)
         {
             TypeMetaFieldType element = Generics.Count > 0
                 ? Generics[0]
                 : new TypeMetaFieldType((uint)global::Apache.Fory.TypeId.Unknown, true);
             element.Write(writer, true, element.Nullable);
         }
-        else if (TypeId == (uint)global::Apache.Fory.TypeId.Map)
+        else if (wireTypeId == (uint)global::Apache.Fory.TypeId.Map)
         {
             TypeMetaFieldType key = Generics.Count > 0
                 ? Generics[0]
@@ -446,25 +477,50 @@ public sealed class TypeMeta : IEquatable<TypeMeta>
         IReadOnlyList<TypeMetaFieldInfo> fields,
         bool compressed = false,
         ulong headerHash = 0)
+        : this(
+            typeId,
+            userTypeId,
+            namespaceName,
+            typeName,
+            registerByName ? IdentityKind.ByName : IdentityKind.ById,
+            fields,
+            compressed,
+            headerHash)
     {
-        if (registerByName)
+    }
+
+    public TypeMeta(
+        uint? typeId,
+        uint? userTypeId,
+        MetaString namespaceName,
+        MetaString typeName,
+        IdentityKind identityKind,
+        IReadOnlyList<TypeMetaFieldInfo> fields,
+        bool compressed = false,
+        ulong headerHash = 0)
+    {
+        if (!typeId.HasValue)
+        {
+            throw new EncodingException("type id is required");
+        }
+
+        if (identityKind == IdentityKind.ByName)
         {
             if (typeName.Value.Length == 0)
             {
                 throw new EncodingException("type name is required in register-by-name mode");
             }
         }
-        else
+        else if (identityKind == IdentityKind.ById)
         {
-            if (!typeId.HasValue)
-            {
-                throw new EncodingException("type id is required in register-by-id mode");
-            }
-
             if (!userTypeId.HasValue || userTypeId.Value == TypeMetaConstants.NoUserTypeId)
             {
                 throw new EncodingException("user type id is required in register-by-id mode");
             }
+        }
+        else if (identityKind != IdentityKind.Unbound)
+        {
+            throw new EncodingException($"unsupported TypeMeta identity kind {identityKind}");
         }
 
         IReadOnlyList<TypeMetaFieldInfo> ownedFields = Array.AsReadOnly(fields.ToArray());
@@ -484,10 +540,10 @@ public sealed class TypeMeta : IEquatable<TypeMeta>
         }
 
         TypeId = typeId;
-        UserTypeId = userTypeId;
-        NamespaceName = namespaceName;
-        TypeName = typeName;
-        RegisterByName = registerByName;
+        UserTypeId = identityKind == IdentityKind.ById ? userTypeId : null;
+        NamespaceName = identityKind == IdentityKind.ByName ? namespaceName : MetaString.Empty('.', '_');
+        TypeName = identityKind == IdentityKind.ByName ? typeName : MetaString.Empty('$', '_');
+        IdentityKind = identityKind;
         Fields = ownedFields;
         Compressed = compressed;
         HeaderHash = headerHash;
@@ -502,7 +558,9 @@ public sealed class TypeMeta : IEquatable<TypeMeta>
 
     public MetaString TypeName { get; }
 
-    public bool RegisterByName { get; }
+    public IdentityKind IdentityKind { get; }
+
+    public bool RegisterByName => IdentityKind == IdentityKind.ByName;
 
     public IReadOnlyList<TypeMetaFieldInfo> Fields { get; }
 
@@ -521,6 +579,78 @@ public sealed class TypeMeta : IEquatable<TypeMeta>
 
         AssignFieldIds(this, localFieldInfos);
         _hasAssignedFieldIds = true;
+    }
+
+    internal TypeMeta AdaptToLocal(
+        IReadOnlyList<TypeMetaFieldInfo> localFieldInfos,
+        TypeMeta? localTypeMeta)
+    {
+        // Isomorphic Fast-Path Promotion: when remote fields match the local target's exact
+        // order, identity, and direct wire types (e.g., asymmetric registration), promote to
+        // the target's local TypeMeta so generated code hits the exact-match inline path.
+        if (localTypeMeta is not null && IsIsomorphicTo(localFieldInfos))
+        {
+            return localTypeMeta;
+        }
+
+        // Never mutate the shared L1 wire TypeMeta: clone per-field descriptors for this target
+        // so structurally identical UNBOUND payloads (e.g. Point2D vs Vector2D) never collide.
+        TypeMetaFieldInfo[] clonedFields = new TypeMetaFieldInfo[Fields.Count];
+        for (int i = 0; i < Fields.Count; i++)
+        {
+            TypeMetaFieldInfo field = Fields[i];
+            clonedFields[i] = new TypeMetaFieldInfo(field.FieldId, field.FieldName, field.FieldType);
+        }
+
+        TypeMeta adapted = new(
+            TypeId,
+            UserTypeId,
+            NamespaceName,
+            TypeName,
+            IdentityKind,
+            clonedFields,
+            Compressed,
+            HeaderHash);
+        AssignFieldIds(adapted, localFieldInfos);
+        adapted._hasAssignedFieldIds = true;
+        return adapted;
+    }
+
+    internal bool IsIsomorphicTo(IReadOnlyList<TypeMetaFieldInfo> localFieldInfos)
+    {
+        if (Fields.Count != localFieldInfos.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < Fields.Count; i++)
+        {
+            TypeMetaFieldInfo remoteField = Fields[i];
+            TypeMetaFieldInfo localField = localFieldInfos[i];
+            if (!MatchesFieldIdentity(remoteField, localField) ||
+                !IsDirectFieldType(remoteField.FieldType, localField.FieldType))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool MatchesFieldIdentity(TypeMetaFieldInfo remoteField, TypeMetaFieldInfo localField)
+    {
+        if (remoteField.FieldId >= 0 || localField.FieldId >= 0)
+        {
+            return remoteField.FieldId == localField.FieldId;
+        }
+
+        if (string.Equals(remoteField.FieldName, localField.FieldName, StringComparison.Ordinal))
+        {
+            return true;
+        }
+
+        string normalized = TypeMetaUtils.LowerCamelToLowerUnderscore(remoteField.FieldName);
+        return string.Equals(normalized, localField.FieldName, StringComparison.Ordinal);
     }
 
     public byte[] Encode()
@@ -566,47 +696,63 @@ public sealed class TypeMeta : IEquatable<TypeMeta>
         byte[] encodedBody = reader.ReadBytes(metaSize);
         ByteReader bodyReader = new(encodedBody);
         byte metaHeader = bodyReader.ReadUInt8();
-        bool isStruct = (metaHeader & TypeMetaConstants.StructFlag) != 0;
+        bool isFieldBearing = (metaHeader & TypeMetaConstants.FieldBearingFlag) != 0;
         int numFields = 0;
-        bool registerByName;
+        IdentityKind identityKind;
         uint? typeId;
         uint? userTypeId;
         MetaString namespaceName;
         MetaString typeName;
-        if (isStruct)
+        if (isFieldBearing)
         {
-            registerByName = (metaHeader & TypeMetaConstants.RegisterByNameFlag) != 0;
-            bool compatible = (metaHeader & TypeMetaConstants.CompatibleFlag) != 0;
-            typeId = (uint)(registerByName
-                ? compatible ? global::Apache.Fory.TypeId.NamedCompatibleStruct : global::Apache.Fory.TypeId.NamedStruct
-                : compatible ? global::Apache.Fory.TypeId.CompatibleStruct : global::Apache.Fory.TypeId.Struct);
+            int rawIdentity = (metaHeader & TypeMetaConstants.IdentityKindMask) >> TypeMetaConstants.IdentityKindShift;
+            if (rawIdentity == 3)
+            {
+                throw new InvalidDataException("invalid TypeMeta identity kind 3");
+            }
+
+            identityKind = (IdentityKind)rawIdentity;
+            typeId = (uint)global::Apache.Fory.TypeId.CompatibleStruct;
             numFields = metaHeader & TypeMetaConstants.SmallNumFieldsThreshold;
             if (numFields == TypeMetaConstants.SmallNumFieldsThreshold)
             {
-                numFields += (int)bodyReader.ReadVarUInt32();
+                uint extraFields = bodyReader.ReadVarUInt32();
+                if (extraFields > (uint)(int.MaxValue - numFields))
+                {
+                    throw new InvalidDataException("TypeMeta field count overflow");
+                }
+
+                numFields += (int)extraFields;
             }
+
             CheckFieldCount(numFields, maxTypeFields);
         }
         else
         {
-            if ((metaHeader & 0b0111_0000) != 0)
+            if ((metaHeader & TypeMetaConstants.IdentityOnlyReservedMask) != 0)
             {
                 throw new InvalidDataException("invalid TypeMeta kind header");
             }
 
-            typeId = NonStructTypeId(metaHeader & 0b1111);
-            registerByName = IsNamedKind(typeId.Value);
+            typeId = IdentityOnlyTypeId(metaHeader & TypeMetaConstants.IdentityOnlyKindMask);
+            identityKind = IdentityKind.ByName;
         }
 
-        if (registerByName)
+        if (identityKind == IdentityKind.ByName)
         {
             namespaceName = ReadName(bodyReader, MetaStringDecoder.Namespace, TypeMetaEncodings.NamespaceMetaStringEncodings);
             typeName = ReadName(bodyReader, MetaStringDecoder.TypeName, TypeMetaEncodings.TypeNameMetaStringEncodings);
             userTypeId = null;
         }
-        else
+        else if (identityKind == IdentityKind.ById)
         {
             userTypeId = bodyReader.ReadVarUInt32();
+            namespaceName = MetaString.Empty('.', '_');
+            typeName = MetaString.Empty('$', '_');
+        }
+        else
+        {
+            userTypeId = null;
             namespaceName = MetaString.Empty('.', '_');
             typeName = MetaString.Empty('$', '_');
         }
@@ -618,9 +764,9 @@ public sealed class TypeMeta : IEquatable<TypeMeta>
             fields.Add(TypeMetaFieldInfo.Read(bodyReader, maxDepth));
         }
 
-        if (!isStruct && fields.Count != 0)
+        if (!isFieldBearing && fields.Count != 0)
         {
-            throw new InvalidDataException("non-struct TypeMeta cannot carry field metadata");
+            throw new InvalidDataException("identity-only TypeMeta cannot carry field metadata");
         }
 
         if (bodyReader.Remaining != 0)
@@ -634,7 +780,7 @@ public sealed class TypeMeta : IEquatable<TypeMeta>
             userTypeId,
             namespaceName,
             typeName,
-            registerByName,
+            identityKind,
             fields,
             compressed: false,
             header >> TypeMetaConstants.TypeMetaHashShift);
@@ -741,51 +887,33 @@ public sealed class TypeMeta : IEquatable<TypeMeta>
         }
     }
 
-    private static uint NonStructKindCode(uint typeId)
+    private static uint IdentityOnlyKindCode(uint typeId)
     {
         return (global::Apache.Fory.TypeId)typeId switch
         {
-            global::Apache.Fory.TypeId.Enum => 0,
-            global::Apache.Fory.TypeId.NamedEnum => 1,
-            global::Apache.Fory.TypeId.Ext => 2,
-            global::Apache.Fory.TypeId.NamedExt => 3,
-            global::Apache.Fory.TypeId.TypedUnion => 4,
-            global::Apache.Fory.TypeId.NamedUnion => 5,
-            _ => throw new EncodingException($"unsupported TypeMeta kind {typeId}"),
+            global::Apache.Fory.TypeId.NamedEnum => 0,
+            global::Apache.Fory.TypeId.NamedStruct => 1,
+            global::Apache.Fory.TypeId.NamedExt => 2,
+            global::Apache.Fory.TypeId.NamedUnion => 3,
+            _ => throw new EncodingException($"unsupported identity-only TypeMeta kind {typeId}"),
         };
     }
 
-    private static uint NonStructTypeId(int kindCode)
+    private static uint IdentityOnlyTypeId(int kindCode)
     {
         return kindCode switch
         {
-            0 => (uint)global::Apache.Fory.TypeId.Enum,
-            1 => (uint)global::Apache.Fory.TypeId.NamedEnum,
-            2 => (uint)global::Apache.Fory.TypeId.Ext,
-            3 => (uint)global::Apache.Fory.TypeId.NamedExt,
-            4 => (uint)global::Apache.Fory.TypeId.TypedUnion,
-            5 => (uint)global::Apache.Fory.TypeId.NamedUnion,
+            0 => (uint)global::Apache.Fory.TypeId.NamedEnum,
+            1 => (uint)global::Apache.Fory.TypeId.NamedStruct,
+            2 => (uint)global::Apache.Fory.TypeId.NamedExt,
+            3 => (uint)global::Apache.Fory.TypeId.NamedUnion,
             _ => throw new InvalidDataException($"unsupported TypeMeta kind code {kindCode}"),
         };
     }
 
-    private static bool IsStructKind(uint typeId)
+    private static bool IsFieldBearingKind(uint typeId)
     {
-        return (global::Apache.Fory.TypeId)typeId is
-            global::Apache.Fory.TypeId.Struct or
-            global::Apache.Fory.TypeId.CompatibleStruct or
-            global::Apache.Fory.TypeId.NamedStruct or
-            global::Apache.Fory.TypeId.NamedCompatibleStruct;
-    }
-
-    private static bool IsNamedKind(uint typeId)
-    {
-        return (global::Apache.Fory.TypeId)typeId is
-            global::Apache.Fory.TypeId.NamedStruct or
-            global::Apache.Fory.TypeId.NamedCompatibleStruct or
-            global::Apache.Fory.TypeId.NamedEnum or
-            global::Apache.Fory.TypeId.NamedExt or
-            global::Apache.Fory.TypeId.NamedUnion;
+        return typeId == (uint)global::Apache.Fory.TypeId.CompatibleStruct;
     }
 
     /// <summary>
@@ -1052,17 +1180,19 @@ public sealed class TypeMeta : IEquatable<TypeMeta>
         return typeId switch
         {
             (uint)global::Apache.Fory.TypeId.Struct or
-            (uint)global::Apache.Fory.TypeId.CompatibleStruct or
+            (uint)global::Apache.Fory.TypeId.TypedStruct or
             (uint)global::Apache.Fory.TypeId.NamedStruct or
-            (uint)global::Apache.Fory.TypeId.NamedCompatibleStruct or
+            (uint)global::Apache.Fory.TypeId.CompatibleStruct or
             (uint)global::Apache.Fory.TypeId.Ext or
+            (uint)global::Apache.Fory.TypeId.TypedExt or
             (uint)global::Apache.Fory.TypeId.NamedExt or
             (uint)global::Apache.Fory.TypeId.Unknown => (uint)global::Apache.Fory.TypeId.Struct,
             (uint)global::Apache.Fory.TypeId.Enum or
+            (uint)global::Apache.Fory.TypeId.TypedEnum or
             (uint)global::Apache.Fory.TypeId.NamedEnum => (uint)global::Apache.Fory.TypeId.Enum,
             (uint)global::Apache.Fory.TypeId.Union or
-            (uint)global::Apache.Fory.TypeId.NamedUnion or
-            (uint)global::Apache.Fory.TypeId.TypedUnion => (uint)global::Apache.Fory.TypeId.Union,
+            (uint)global::Apache.Fory.TypeId.TypedUnion or
+            (uint)global::Apache.Fory.TypeId.NamedUnion => (uint)global::Apache.Fory.TypeId.Union,
             _ => typeId,
         };
     }
@@ -1075,45 +1205,41 @@ public sealed class TypeMeta : IEquatable<TypeMeta>
             throw new EncodingException("type id is required");
         }
 
-        bool isStruct = IsStructKind(TypeId.Value);
-        if (!isStruct && Fields.Count != 0)
+        bool isFieldBearing = IsFieldBearingKind(TypeId.Value);
+        if (!isFieldBearing)
         {
-            throw new EncodingException("non-struct TypeMeta cannot carry field metadata");
-        }
-
-        byte metaHeader;
-        if (isStruct)
-        {
-            metaHeader = (byte)(TypeMetaConstants.StructFlag |
-                                Math.Min(Fields.Count, TypeMetaConstants.SmallNumFieldsThreshold));
-            if (TypeId.Value is (uint)global::Apache.Fory.TypeId.CompatibleStruct or
-                (uint)global::Apache.Fory.TypeId.NamedCompatibleStruct)
+            if (IdentityKind != IdentityKind.ByName)
             {
-                metaHeader |= TypeMetaConstants.CompatibleFlag;
+                throw new EncodingException($"identity-only TypeMeta kind {TypeId.Value} requires BY_NAME identity");
             }
 
-            if (RegisterByName)
+            if (Fields.Count != 0)
             {
-                metaHeader |= TypeMetaConstants.RegisterByNameFlag;
+                throw new EncodingException("identity-only TypeMeta cannot carry field metadata");
             }
-        }
-        else
-        {
-            metaHeader = (byte)NonStructKindCode(TypeId.Value);
+
+            byte identityOnlyHeader = (byte)IdentityOnlyKindCode(TypeId.Value);
+            writer.WriteUInt8(identityOnlyHeader);
+            WriteName(writer, NamespaceName, TypeMetaEncodings.NamespaceMetaStringEncodings);
+            WriteName(writer, TypeName, TypeMetaEncodings.TypeNameMetaStringEncodings);
+            return writer.ToArray();
         }
 
+        byte metaHeader = (byte)(TypeMetaConstants.FieldBearingFlag |
+                                 ((byte)IdentityKind << TypeMetaConstants.IdentityKindShift) |
+                                 Math.Min(Fields.Count, TypeMetaConstants.SmallNumFieldsThreshold));
         writer.WriteUInt8(metaHeader);
-        if (isStruct && Fields.Count >= TypeMetaConstants.SmallNumFieldsThreshold)
+        if (Fields.Count >= TypeMetaConstants.SmallNumFieldsThreshold)
         {
             writer.WriteVarUInt32((uint)(Fields.Count - TypeMetaConstants.SmallNumFieldsThreshold));
         }
 
-        if (RegisterByName)
+        if (IdentityKind == IdentityKind.ByName)
         {
             WriteName(writer, NamespaceName, TypeMetaEncodings.NamespaceMetaStringEncodings);
             WriteName(writer, TypeName, TypeMetaEncodings.TypeNameMetaStringEncodings);
         }
-        else
+        else if (IdentityKind == IdentityKind.ById)
         {
             if (!UserTypeId.HasValue || UserTypeId == TypeMetaConstants.NoUserTypeId)
             {
@@ -1191,7 +1317,7 @@ public sealed class TypeMeta : IEquatable<TypeMeta>
                UserTypeId == other.UserTypeId &&
                NamespaceName.Equals(other.NamespaceName) &&
                TypeName.Equals(other.TypeName) &&
-               RegisterByName == other.RegisterByName &&
+               IdentityKind == other.IdentityKind &&
                Fields.SequenceEqual(other.Fields) &&
                Compressed == other.Compressed &&
                HeaderHash == other.HeaderHash;
@@ -1209,7 +1335,7 @@ public sealed class TypeMeta : IEquatable<TypeMeta>
         hc.Add(UserTypeId);
         hc.Add(NamespaceName);
         hc.Add(TypeName);
-        hc.Add(RegisterByName);
+        hc.Add(IdentityKind);
         hc.Add(Compressed);
         hc.Add(HeaderHash);
         foreach (TypeMetaFieldInfo f in Fields)

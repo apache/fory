@@ -19,7 +19,7 @@ under the License.
 
 # Apache Fory™ Rust
 
-[![Crates.io](https://img.shields.io/badge/crates.io-v1.7.7-blue?logo=rust)](https://crates.io/crates/fory)
+[![Crates.io](https://img.shields.io/badge/crates.io-v1.7.8-blue?logo=rust)](https://crates.io/crates/fory)
 [![Documentation](https://docs.rs/fory/badge.svg)](https://docs.rs/fory)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](https://github.com/apache/fory/blob/main/LICENSE)
 
@@ -42,9 +42,9 @@ The Rust implementation provides versatile and high-performance serialization wi
 
 | Crate                                                                       | Description                                               | Version                                       |
 | --------------------------------------------------------------------------- | --------------------------------------------------------- | --------------------------------------------- |
-| [`fory`](https://github.com/apache/fory/blob/main/rust/fory)                | User-facing API, runtime types, and derive macros         | [1.7.7](https://crates.io/crates/fory)        |
-| [`fory-core`](https://github.com/apache/fory/blob/main/rust/fory-core/)     | Lower-level runtime crate for advanced integrations       | [1.7.7](https://crates.io/crates/fory-core)   |
-| [`fory-derive`](https://github.com/apache/fory/blob/main/rust/fory-derive/) | Lower-level procedural macro crate for direct runtime use | [1.7.7](https://crates.io/crates/fory-derive) |
+| [`fory`](https://github.com/apache/fory/blob/main/rust/fory)                | User-facing API, runtime types, and derive macros         | [1.7.8](https://crates.io/crates/fory)        |
+| [`fory-core`](https://github.com/apache/fory/blob/main/rust/fory-core/)     | Lower-level runtime crate for advanced integrations       | [1.7.8](https://crates.io/crates/fory-core)   |
+| [`fory-derive`](https://github.com/apache/fory/blob/main/rust/fory-derive/) | Lower-level procedural macro crate for direct runtime use | [1.7.8](https://crates.io/crates/fory-derive) |
 
 Most applications should depend on `fory` only. It re-exports the derive
 macros and the public runtime types needed by generated code. Use `fory-core`
@@ -57,14 +57,13 @@ Add Apache Fory™ to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-fory = "1.7.7"
+fory = "1.7.8"
 ```
 
 ### Basic Example
 
 ```rust
-use fory::{Fory, Error, Reader};
-use fory::{ForyEnum, ForyStruct, ForyUnion};
+use fory::{Error, Fory, ForyStruct, Reader};
 
 #[derive(ForyStruct, Debug, PartialEq)]
 struct User {
@@ -74,8 +73,9 @@ struct User {
 }
 
 fn main() -> Result<(), Error> {
-    let mut fory = Fory::builder().xlang(true).build();
-    fory.register::<User>(1)?;
+    // Defaults: xlang=true, compatible=true, track_ref=false.
+    // Concrete declared types serialize and deserialize without registration.
+    let fory = Fory::default();
 
     let user = User {
         name: "Alice".to_string(),
@@ -115,8 +115,7 @@ Apache Fory™ provides automatic serialization of complex object graphs, preser
 - Efficient binary encoding with variable-length integers
 
 ```rust
-use fory::{Fory, Error};
-use fory::{ForyEnum, ForyStruct, ForyUnion};
+use fory::{Fory, ForyStruct};
 use std::collections::HashMap;
 
 #[derive(ForyStruct, Debug, PartialEq)]
@@ -135,9 +134,7 @@ struct Address {
     country: String,
 }
 
-let mut fory = Fory::builder().xlang(true).build();
-fory.register_by_name::<Address>("example.Address").unwrap();
-fory.register_by_name::<Person>("example.Person").unwrap();
+let fory = Fory::default();
 
 let person = Person {
     name: "John Doe".to_string(),
@@ -153,7 +150,7 @@ let person = Person {
     ]),
 };
 
-let bytes = fory.serialize(&person).unwrap();
+let bytes = fory.serialize(&person)?;
 let decoded: Person = fory.deserialize(&bytes)?;
 assert_eq!(person, decoded);
 ```
@@ -211,11 +208,9 @@ To serialize circular references like parent-child relationships or doubly-linke
 - All clones of a weak pointer share the same internal cell for automatic updates
 
 ```rust
-use fory::{Fory, Error};
-use fory::{ForyEnum, ForyStruct, ForyUnion};
-use fory::RcWeak;
-use std::rc::Rc;
+use fory::{Fory, ForyStruct, RcWeak};
 use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(ForyStruct, Debug)]
 struct Node {
@@ -224,8 +219,7 @@ struct Node {
     children: Vec<Rc<RefCell<Node>>>,
 }
 
-let mut fory = Fory::builder().xlang(false).build();
-fory.register::<Node>(2000)?;
+let fory = Fory::builder().xlang(false).track_ref(true).build();
 
 // Build a parent-child tree
 let parent = Rc::new(RefCell::new(Node {
@@ -326,9 +320,9 @@ struct Zoo {
 }
 
 let mut fory = Fory::builder().xlang(false).build();
+// Register concrete trait implementations; Zoo is read by concrete type and needs no registration.
 fory.register::<Dog>(100)?;
 fory.register::<Cat>(101)?;
-fory.register::<Zoo>(102)?;
 
 let zoo = Zoo {
     star_animal: Box::new(Dog {
@@ -359,12 +353,11 @@ Apache Fory™ supports schema evolution in **Compatible mode**, allowing serial
 **Compatibility rules:**
 
 - Field names must match (case-sensitive)
-- Type changes are not supported (except nullable/non-nullable)
-- Nested struct types must be registered on both sides
+- Type changes are supported only for nullable/non-nullable changes and selected lossless scalar conversions
+- Nested concrete structs evolve automatically without registration; matching IDs or names are only required for dynamic/polymorphic fields or untyped cross-peer reads
 
 ```rust
-use fory::Fory;
-use fory::{ForyEnum, ForyStruct, ForyUnion};
+use fory::{Fory, ForyStruct};
 use std::collections::HashMap;
 
 #[derive(ForyStruct, Debug)]
@@ -384,11 +377,7 @@ struct PersonV2 {
     metadata: HashMap<String, String>,
 }
 
-let mut fory1 = Fory::builder().xlang(true).build();
-fory1.register_by_name::<PersonV1>("example.Person").unwrap();
-
-let mut fory2 = Fory::builder().xlang(true).build();
-fory2.register_by_name::<PersonV2>("example.Person").unwrap();
+let fory = Fory::default();
 
 let person_v1 = PersonV1 {
     name: "Alice".to_string(),
@@ -397,10 +386,10 @@ let person_v1 = PersonV1 {
 };
 
 // Serialize with V1
-let bytes = fory1.serialize(&person_v1).unwrap();
+let bytes = fory.serialize(&person_v1)?;
 
-// Deserialize with V2 - missing fields get default values
-let person_v2: PersonV2 = fory2.deserialize(&bytes)?;
+// Deserialize with V2 without registration - missing fields get default values
+let person_v2: PersonV2 = fory.deserialize(&bytes)?;
 assert_eq!(person_v2.name, "Alice");
 assert_eq!(person_v2.age, 30);
 assert_eq!(person_v2.phone, None);
@@ -436,8 +425,7 @@ enum Value {
     Object { name: String, value: i32 },
 }
 
-let mut fory = Fory::builder().xlang(false).build();
-fory.register::<Value>(1)?;
+let fory = Fory::builder().xlang(false).build();
 
 let value = Value::Object { name: "score".to_string(), value: 100 };
 let bytes = fory.serialize(&value)?;
@@ -474,9 +462,9 @@ Apache Fory™ supports tuples up to 22 elements out of the box with efficient s
 2. **Compatible mode**: Uses collection protocol with type metadata for schema evolution
 
 ```rust
-use fory::{Fory, Error};
+use fory::Fory;
 
-let mut fory = Fory::builder().xlang(false).build();
+let fory = Fory::builder().xlang(false).build();
 
 // Tuple with heterogeneous types
 let data: (i32, String, bool, Vec<i32>) = (
@@ -527,8 +515,7 @@ impl Serializer for Point {
     }
 }
 
-let mut fory = Fory::builder().xlang(false).build();
-fory.register_serializer::<Point>(100)?;
+let fory = Fory::builder().xlang(false).build();
 
 let point = Point {
     value: 42,
@@ -539,8 +526,11 @@ assert_eq!(point, decoded);
 ```
 
 Custom serializers implement the body-only `write_data` and `read_data`
-operations. Fory's complete-value `write` and `read` operations add reference
-and type-information framing.
+operations and work without registration for concrete declared targets. Register
+a custom serializer with `register_serializer` or `register_serializer_by_name`
+only when it appears behind `dyn Any`, `dyn Trait`, `UnknownCase`, or untyped
+cross-peer reads. Fory's complete-value `write` and `read` operations add
+reference and type-information framing.
 
 ### 8. Standard Row Format
 
@@ -610,7 +600,7 @@ Standard rows use an 8-byte-aligned null bitmap and one 8-byte slot per struct f
 
 ## Cross-Language Serialization
 
-Apache Fory™ supports seamless data exchange across multiple languages:
+Apache Fory™ supports seamless data exchange across multiple languages. Concrete declared types interoperate across languages without registration. Register matching type IDs or names when any peer deserializes dynamically without a declared target type, or uses `dyn Any`, `dyn Trait`, or `UnknownCase`:
 
 ```rust
 use fory::Fory;
@@ -618,11 +608,11 @@ use fory::Fory;
 // Use xlang mode, the Rust default.
 let mut fory = Fory::builder().xlang(true).build();
 
-// Register types with consistent IDs across languages
+// Optional for concrete declared reads; required for dynamic/untyped peers
 fory.register::<MyStruct>(100)?;
 
-// Or use name-based registration
-fory.register_by_name::<MyStruct>("com.example.MyStruct")?;
+// Or, on a separate Fory instance, use name-based registration:
+// fory.register_by_name::<MyStruct>("com.example.MyStruct")?;
 ```
 
 See [xlang_type_mapping.md](https://fory.apache.org/docs/specification/xlang_type_mapping) for type mapping across languages.

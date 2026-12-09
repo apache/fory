@@ -36,7 +36,7 @@ Create a console project and add the released package:
 ```bash
 dotnet new console -n ForyExample
 cd ForyExample
-dotnet add package Apache.Fory --version 1.7.7
+dotnet add package Apache.Fory --version 1.7.8
 ```
 
 Replace `Program.cs` with:
@@ -56,7 +56,6 @@ public static class Program
     public static void Main()
     {
         Fory fory = Fory.Builder().Build();
-        fory.Register<User>(1);
 
         byte[] bytes = fory.Serialize(new User { Id = 1, Name = "Alice" });
         User decoded = fory.Deserialize<User>(bytes);
@@ -68,6 +67,10 @@ public static class Program
 ```bash
 dotnet run
 ```
+
+`fory.Deserialize<User>(bytes)` deserializes concrete `[ForyStruct]` types without registering them;
+see [type registration](../object-serialization/csharp/type-registration.md) when using polymorphic
+fields, untyped reads, or custom serializers.
 
 C# uses xlang mode. Continue with
 [C# Object Serialization](../object-serialization/csharp/index.md),

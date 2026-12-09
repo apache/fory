@@ -450,8 +450,10 @@ template <typename... Ts> struct Serializer<std::tuple<Ts...>> {
         if (FORY_PREDICT_FALSE(ctx.has_error())) {
           return TupleType{};
         }
-        return read_tuple_homogeneous<true, TupleType>(
-            ctx, length, track_ref, has_null, elem_type_info, IndexSeq{});
+        if (elem_type_info != nullptr) {
+          return read_tuple_homogeneous<true, TupleType>(
+              ctx, length, track_ref, has_null, elem_type_info, IndexSeq{});
+        }
       }
       return read_tuple_homogeneous<false, TupleType>(
           ctx, length, track_ref, has_null, nullptr, IndexSeq{});

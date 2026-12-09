@@ -28,7 +28,7 @@ use crate::context::{ReadContext, WriteContext};
 use crate::error::Error;
 use crate::meta::FieldType;
 use crate::resolver::{RefFlag, RefMode, TypeInfo, TypeResolver};
-use crate::serializer::{core::read_group_type_info, core::read_value_type_info, Serializer};
+use crate::serializer::{core::read_value_type_info, Serializer};
 use crate::type_id::{TypeId, SIZE_OF_REF_AND_TYPE};
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
@@ -213,15 +213,6 @@ macro_rules! array_read_typed {
     }};
 }
 
-macro_rules! array_group_type_info {
-    (value, $C:ty, $context:expr) => {
-        read_group_type_info::<$C, false>($context)
-    };
-    (field, $C:ty, $context:expr) => {
-        read_group_type_info::<$C, true>($context)
-    };
-}
-
 macro_rules! read_object_array_body {
     ($layer:ident, $T:ident, $C:ident, $N:ident, $context:expr, $remote:expr) => {{
         let context = $context;
@@ -250,10 +241,13 @@ macro_rules! read_object_array_body {
                         $layer, $T, $C, $N, context, $remote, ref_mode, has_null, track_ref
                     );
                 }
-                let type_info = array_group_type_info!($layer, $C, context)?;
-                return try_init_array(|| {
-                    <$C as Serializer>::read_with_type_info(context, ref_mode, &type_info)
-                });
+                let type_info = <$C as Serializer>::read_group_type_info(context)?;
+                return match type_info {
+                    Some(type_info) => try_init_array(|| {
+                        <$C as Serializer>::read_with_type_info(context, ref_mode, &type_info)
+                    }),
+                    None => try_init_array(|| <$C as Serializer>::read(context, ref_mode, false)),
+                };
             }
             return try_init_array(|| <$C as Serializer>::read(context, ref_mode, true));
         }

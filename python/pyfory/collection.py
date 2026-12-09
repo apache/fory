@@ -70,10 +70,11 @@ def _settle_unbacked_container_items(read_context, completed, start_index):
 def _needs_element_type_info(type_id):
     return type_id in {
         TypeId.STRUCT,
-        TypeId.COMPATIBLE_STRUCT,
+        TypeId.TYPED_STRUCT,
         TypeId.NAMED_STRUCT,
-        TypeId.NAMED_COMPATIBLE_STRUCT,
+        TypeId.COMPATIBLE_STRUCT,
         TypeId.EXT,
+        TypeId.TYPED_EXT,
         TypeId.NAMED_EXT,
     }
 
@@ -88,9 +89,10 @@ class CollectionSerializer(Serializer):
         "elem_tracking_ref",
         "elem_type",
         "elem_type_info",
+        "_expected_elem_type_info",
     )
 
-    def __init__(self, type_resolver, type_, elem_serializer=None, elem_tracking_ref=None):
+    def __init__(self, type_resolver, type_, elem_serializer=None, elem_tracking_ref=None, elem_type_info=None):
         super().__init__(type_resolver, type_)
         self.read_data_always_advances = True
         self.elem_serializer = elem_serializer
@@ -101,9 +103,11 @@ class CollectionSerializer(Serializer):
         if elem_serializer is None:
             self.elem_type = None
             self.elem_type_info = self.type_resolver.get_type_info(None)
+            self._expected_elem_type_info = elem_type_info
         else:
             self.elem_type = elem_serializer.type_
-            self.elem_type_info = self.type_resolver.get_type_info(self.elem_type)
+            self.elem_type_info = elem_type_info if elem_type_info is not None else self.type_resolver.get_type_info(self.elem_type)
+            self._expected_elem_type_info = self.elem_type_info
             if elem_tracking_ref is None:
                 self.elem_tracking_ref = int(elem_serializer.need_to_write_ref)
 
@@ -225,7 +229,7 @@ class CollectionSerializer(Serializer):
             if (collect_flag & COLL_IS_DECL_ELEMENT_TYPE) == 0:
                 typeinfo = self.type_resolver.read_type_info(
                     read_context,
-                    self.elem_type_info if self.elem_serializer is not None else None,
+                    self._expected_elem_type_info,
                 )
                 serializer = typeinfo.serializer
             else:
@@ -306,14 +310,15 @@ class CollectionSerializer(Serializer):
         read_context.increase_depth()
         tracking_ref = (collect_flag & COLL_TRACKING_REF) != 0
         has_null = (collect_flag & COLL_HAS_NULL) != 0
+        expected = self._expected_elem_type_info
         if tracking_ref:
             for _ in range(length):
-                self._add_element(collection_, get_next_element(read_context))
+                self._add_element(collection_, get_next_element(read_context, expected))
             read_context.decrease_depth()
             return
         if not has_null:
             for _ in range(length):
-                typeinfo = self.type_resolver.read_type_info(read_context)
+                typeinfo = self.type_resolver.read_type_info(read_context, expected)
                 elem = None if typeinfo is None else read_context.read_no_ref(serializer=typeinfo.serializer)
                 self._add_element(collection_, elem)
             read_context.decrease_depth()
@@ -323,7 +328,7 @@ class CollectionSerializer(Serializer):
             if head_flag == NULL_FLAG:
                 elem = None
             else:
-                typeinfo = self.type_resolver.read_type_info(read_context)
+                typeinfo = self.type_resolver.read_type_info(read_context, expected)
                 elem = None if typeinfo is None else read_context.read_no_ref(serializer=typeinfo.serializer)
             self._add_element(collection_, elem)
         read_context.decrease_depth()
@@ -369,11 +374,11 @@ class SetCollectionSerializer(CollectionSerializer):
         collection_.add(element)
 
 
-def get_next_element(read_context):
+def get_next_element(read_context, expected_typeinfo=None):
     ref_id = read_context.try_preserve_ref_id()
     if ref_id < NOT_NULL_VALUE_FLAG:
         return read_context.get_read_ref()
-    typeinfo = read_context.type_resolver.read_type_info(read_context)
+    typeinfo = read_context.type_resolver.read_type_info(read_context, expected_typeinfo)
     obj = typeinfo.serializer.read(read_context)
     read_context.set_read_ref(ref_id, obj)
     return obj
@@ -410,6 +415,8 @@ class MappingSerializer(Serializer):
         value_tracking_ref=None,
         key_write_type_info=False,
         value_write_type_info=False,
+        key_type_info=None,
+        value_type_info=None,
     ):
         super().__init__(type_resolver, type_)
         self.read_data_always_advances = True
@@ -419,6 +426,18 @@ class MappingSerializer(Serializer):
         # reader must still accept declared chunks from an exact peer.
         self.key_write_serializer = None if key_write_type_info else key_serializer
         self.value_write_serializer = None if value_write_type_info else value_serializer
+        if key_type_info is not None:
+            self.key_type_info = key_type_info
+        elif key_serializer is not None:
+            self.key_type_info = type_resolver.get_type_info(key_serializer.type_, create=False)
+        else:
+            self.key_type_info = None
+        if value_type_info is not None:
+            self.value_type_info = value_type_info
+        elif value_serializer is not None:
+            self.value_type_info = type_resolver.get_type_info(value_serializer.type_, create=False)
+        else:
+            self.value_type_info = None
         self.key_tracking_ref = False
         self.value_tracking_ref = False
         if key_serializer is not None:
@@ -572,7 +591,7 @@ class MappingSerializer(Serializer):
                         else:
                             key = self._read_obj_no_ref(key_serializer, read_context)
                     else:
-                        key = read_context.read_ref()
+                        key = read_context.read_ref_expected(self.key_type_info) if self.key_type_info is not None else read_context.read_ref()
                     dict.__setitem__(map_, key, None)
                 elif not value_has_null:
                     track_value_ref = (chunk_header & TRACKING_VALUE_REF) != 0
@@ -587,7 +606,7 @@ class MappingSerializer(Serializer):
                         else:
                             value = self._read_obj_no_ref(value_serializer, read_context)
                     else:
-                        value = read_context.read_ref()
+                        value = read_context.read_ref_expected(self.value_type_info) if self.value_type_info is not None else read_context.read_ref()
                     dict.__setitem__(map_, None, value)
                 else:
                     dict.__setitem__(map_, None, None)
@@ -610,9 +629,9 @@ class MappingSerializer(Serializer):
             if chunk_size == 0 or chunk_size > size:
                 _raise_invalid_map_chunk_size(chunk_size, size)
             if not key_is_declared_type:
-                key_serializer = self.type_resolver.read_type_info(read_context).serializer
+                key_serializer = self.type_resolver.read_type_info(read_context, self.key_type_info).serializer
             if not value_is_declared_type:
-                value_serializer = self.type_resolver.read_type_info(read_context).serializer
+                value_serializer = self.type_resolver.read_type_info(read_context, self.value_type_info).serializer
             entry_read_always_advances = (
                 track_key_ref or track_value_ref or key_serializer.read_data_always_advances or value_serializer.read_data_always_advances
             )

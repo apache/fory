@@ -27,7 +27,7 @@ namespace Apache.Fory.Generator;
 public sealed partial class ForyModelGenerator : IIncrementalGenerator
 {
     private const int MaxFieldId = (1 << 29) - 1;
-    private const uint UInt8ArrayTypeId = 48;
+    private const uint UInt8ArrayTypeId = 50;
 
     private static readonly SymbolDisplayFormat FullNameFormat =
         SymbolDisplayFormat.FullyQualifiedFormat.WithMiscellaneousOptions(

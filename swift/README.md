@@ -53,7 +53,7 @@ The Swift implementation provides high-performance object graph serialization wi
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/apache/fory.git", from: "1.7.7")
+    .package(url: "https://github.com/apache/fory.git", from: "1.7.8")
 ],
 targets: [
     .target(
@@ -83,7 +83,6 @@ struct User: Equatable {
 }
 
 let fory = Fory()
-try fory.register(User.self, id: 1)
 
 let input = User(name: "alice", age: 30)
 let data = try fory.serialize(input)
@@ -111,7 +110,7 @@ assert(output2 == input)
 
 ### 1. Object Graph Serialization
 
-Use Fory model macros, register user types, then serialize/deserialize.
+Use Fory model macros, then serialize and deserialize directly with declared types—no wire-identity registration is required for typed reads.
 
 ```swift
 import Fory
@@ -134,8 +133,6 @@ struct Person: Equatable {
 }
 
 let fory = Fory()
-try fory.register(Address.self, id: 100)
-try fory.register(Person.self, id: 101)
 
 let person = Person(
     id: 42,
@@ -157,7 +154,7 @@ assert(decoded == person)
 Enable reference tracking for class/reference graphs:
 
 ```swift
-let fory = Fory(ref: true, compatible: false)
+let fory = Fory(ref: true)
 ```
 
 Shared reference identity is preserved:
@@ -190,8 +187,6 @@ final class AnimalPair {
 }
 
 let fory = Fory(ref: true)
-try fory.register(Animal.self, id: 200)
-try fory.register(AnimalPair.self, id: 201)
 
 let shared = Animal(name: "cat")
 let input = AnimalPair(first: shared, second: shared)
@@ -298,10 +293,7 @@ struct PersonV2 {
 }
 
 let writer = Fory()
-try writer.register(PersonV1.self, id: 1)
-
 let reader = Fory()
-try reader.register(PersonV2.self, id: 1)
 
 let v1 = PersonV1(name: "alice", age: 30, address: "main st")
 let bytes = try writer.serialize(v1)
@@ -317,10 +309,11 @@ Compatible mode supports:
 - Add fields
 - Remove fields
 - Reorder fields
+- Lossless scalar conversions between `Bool`, `String`, numeric scalars, and `Decimal`
 
 Not supported:
 
-- Arbitrary field type changes (for example `Int32` to `String`)
+- Arbitrary incompatible field type changes or lossy scalar conversions
 
 ### 5. Field Encoding Overrides
 
@@ -397,9 +390,7 @@ enum StringOrLong: Equatable {
     case number(Int64)
 }
 
-let fory = Fory(compatible: false)
-try fory.register(Color.self, id: 300)
-try fory.register(StringOrLong.self, id: 301)
+let fory = Fory()
 
 let a = try fory.serialize(Color.green)
 let b = try fory.serialize(StringOrLong.text("hello"))
@@ -410,6 +401,8 @@ let value: StringOrLong = try fory.deserialize(b)
 assert(color == .green)
 assert(value == .text("hello"))
 ```
+
+Register user-defined payload types if `@ForyUnknownCase` must preserve dynamic user payloads.
 
 ### 7. External-Type Serialization
 
@@ -422,8 +415,6 @@ struct UserSerializer {
     var name: String
     var age: UInt32
 }
-
-try fory.register(UserSerializer.self, id: 400)
 
 let data = try fory.serialize(user, with: UserSerializer.self)
 let decoded = try fory.deserialize(data, with: UserSerializer.self)
@@ -461,7 +452,7 @@ Recommended preset:
 let fory = Fory()
 ```
 
-Type registration can be ID-based or name-based:
+Declared-type serialization interoperates across languages directly without wire-identity registration when each peer reads into its declared target type. When any peer deserializes dynamically (`Any`, `AnyObject`, application protocols, `DynamicSerializer`, `@ForyUnknownCase` with dynamic user payloads, or untyped cross-peer reads), register consistent IDs or names across peers:
 
 ```swift
 try fory.register(MyType.self, id: 100)
@@ -470,15 +461,15 @@ try fory.register(MyType.self, name: "com.example.MyType")
 
 Cross-language rules:
 
-- Keep registration mappings consistent across peers
+- Prefer declared target types on both peers; register matching IDs or names across peers when dynamic or untyped reads are used
 - Use compatible mode for independently evolving schemas
-- Register all user-defined concrete types used inside dynamic payloads
+- Register all user-defined concrete types used inside dynamic payloads before the first root operation
 
 ## Performance Notes
 
-- Prefer `trackRef=false` for value-only payloads to avoid reference-table overhead
-- Reuse the same `Fory` instance and register types once per process/service lifecycle
-- Use `compatible=false` only when every reader and writer always uses the same schema and you want
+- Prefer `ref: false` for value-only payloads to avoid reference-table overhead
+- Reuse the same `Fory` instance per thread/service lifecycle; if you register types for dynamic reads, finish registration before the first root operation
+- Use `compatible: false` only when every reader and writer always uses the same schema and you want
   faster serialization and smaller size
 
 ## Development

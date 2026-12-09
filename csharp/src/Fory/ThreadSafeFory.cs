@@ -29,6 +29,7 @@ public sealed class ThreadSafeFory : IDisposable
     private readonly List<Action<Fory>> _registrations = [];
     private readonly ThreadLocal<Fory> _threadLocalFory;
     private bool _disposed;
+    private bool _frozen;
 
     internal ThreadSafeFory(Config config)
     {
@@ -181,7 +182,21 @@ public sealed class ThreadSafeFory : IDisposable
         get
         {
             ThrowIfDisposed();
+            if (!Volatile.Read(ref _frozen))
+            {
+                Freeze();
+            }
+
             return _threadLocalFory.Value!;
+        }
+    }
+
+    private void Freeze()
+    {
+        lock (_registrationLock)
+        {
+            ThrowIfDisposed();
+            Volatile.Write(ref _frozen, true);
         }
     }
 
@@ -209,6 +224,12 @@ public sealed class ThreadSafeFory : IDisposable
         lock (_registrationLock)
         {
             ThrowIfDisposed();
+            if (_frozen)
+            {
+                throw new InvalidOperationException(
+                    "Cannot register types or serializers after Fory has been used for serialization or deserialization.");
+            }
+
             _registrations.Add(registration);
             foreach (Fory fory in _threadLocalFory.Values)
             {

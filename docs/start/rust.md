@@ -36,7 +36,7 @@ Add the public crate:
 
 ```toml title="Cargo.toml"
 [dependencies]
-fory = "1.7.7"
+fory = "1.7.8"
 ```
 
 ```rust
@@ -49,8 +49,7 @@ struct User {
 }
 
 fn main() -> Result<(), Error> {
-    let mut fory = Fory::builder().xlang(true).build();
-    fory.register::<User>(1)?;
+    let fory = Fory::builder().build();
 
     let user = User {
         id: 1,
@@ -63,11 +62,14 @@ fn main() -> Result<(), Error> {
 }
 ```
 
+Typed deserialization (`fory.deserialize::<User>(&bytes)`) works without registering types; see
+[type registration](../object-serialization/rust/type-registration.md) when using polymorphic trait
+objects, `dyn Any` reads, or custom serializers.
+
 Use [xlang mode](../object-serialization/rust/basic-serialization.md#cross-language-interoperability) for cross-language data
 and [native mode](../object-serialization/rust/native.md) for Rust-only data.
-Continue with [Rust Object Serialization](../object-serialization/rust/index.md),
-[configuration](../object-serialization/rust/configuration.md), and
-[type registration](../object-serialization/rust/type-registration.md).
+Continue with [Rust Object Serialization](../object-serialization/rust/index.md) and
+[configuration](../object-serialization/rust/configuration.md).
 
 ## Other Capabilities
 

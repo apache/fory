@@ -17,7 +17,7 @@
 
 import typing
 
-from pyfory.type_id import TypeId
+from pyfory.type_id import IdentityKind, TypeId
 from pyfory.annotation import (
     BFloat16 as _BFloat16,
     Float16 as _Float16,
@@ -41,7 +41,7 @@ from pyfory.annotation import (
     UInt64 as _UInt64,
 )
 
-__all__ = ["TypeId"]
+__all__ = ["TypeId", "IdentityKind"]
 
 
 _primitive_types = {
@@ -239,19 +239,32 @@ def is_map_type(type_):
 
 _polymorphic_type_ids = {
     TypeId.STRUCT,
-    TypeId.COMPATIBLE_STRUCT,
+    TypeId.TYPED_STRUCT,
     TypeId.NAMED_STRUCT,
-    TypeId.NAMED_COMPATIBLE_STRUCT,
+    TypeId.COMPATIBLE_STRUCT,
     TypeId.EXT,
+    TypeId.TYPED_EXT,
     TypeId.NAMED_EXT,
     TypeId.UNKNOWN,
 }
 
+_enum_type_ids = {
+    TypeId.ENUM,
+    TypeId.TYPED_ENUM,
+    TypeId.NAMED_ENUM,
+}
+
 _struct_type_ids = {
     TypeId.STRUCT,
-    TypeId.COMPATIBLE_STRUCT,
+    TypeId.TYPED_STRUCT,
     TypeId.NAMED_STRUCT,
-    TypeId.NAMED_COMPATIBLE_STRUCT,
+    TypeId.COMPATIBLE_STRUCT,
+}
+
+_ext_type_ids = {
+    TypeId.EXT,
+    TypeId.TYPED_EXT,
+    TypeId.NAMED_EXT,
 }
 
 _union_type_ids = {
@@ -260,12 +273,20 @@ _union_type_ids = {
     TypeId.NAMED_UNION,
 }
 
-_user_type_id_required = {
+_user_type_ids = _enum_type_ids | _struct_type_ids | _ext_type_ids | _union_type_ids
+
+_typed_user_type_ids = {
+    TypeId.TYPED_ENUM,
+    TypeId.TYPED_STRUCT,
+    TypeId.TYPED_EXT,
+    TypeId.TYPED_UNION,
+}
+
+_unbound_user_type_ids = {
     TypeId.ENUM,
     TypeId.STRUCT,
-    TypeId.COMPATIBLE_STRUCT,
     TypeId.EXT,
-    TypeId.TYPED_UNION,
+    TypeId.UNION,
 }
 
 
@@ -273,8 +294,28 @@ def is_polymorphic_type(type_id: int) -> bool:
     return type_id in _polymorphic_type_ids
 
 
+def is_enum_type(type_id: int) -> bool:
+    return type_id in _enum_type_ids
+
+
 def is_struct_type(type_id: int) -> bool:
     return type_id in _struct_type_ids
+
+
+def is_ext_type(type_id: int) -> bool:
+    return type_id in _ext_type_ids
+
+
+def is_user_type(type_id: int) -> bool:
+    return type_id in _user_type_ids
+
+
+def is_typed_user_type(type_id: int) -> bool:
+    return type_id in _typed_user_type_ids
+
+
+def is_unbound_user_type(type_id: int) -> bool:
+    return type_id in _unbound_user_type_ids
 
 
 def is_union_type(type_or_id) -> bool:
@@ -289,5 +330,19 @@ def is_union_type(type_or_id) -> bool:
     return type_id in _union_type_ids
 
 
-def needs_user_type_id(type_id: int) -> bool:
-    return type_id in _user_type_id_required
+def needs_user_type_id(type_id: int, identity_kind: int = IdentityKind.BY_ID) -> bool:
+    if type_id in _typed_user_type_ids:
+        return True
+    return type_id == TypeId.COMPATIBLE_STRUCT and identity_kind == IdentityKind.BY_ID
+
+
+def strip_user_type_identity(type_id: int) -> int:
+    if type_id in _enum_type_ids:
+        return TypeId.ENUM
+    if type_id in (TypeId.STRUCT, TypeId.TYPED_STRUCT, TypeId.NAMED_STRUCT):
+        return TypeId.STRUCT
+    if type_id in _ext_type_ids:
+        return TypeId.EXT
+    if type_id in _union_type_ids:
+        return TypeId.UNION
+    return type_id

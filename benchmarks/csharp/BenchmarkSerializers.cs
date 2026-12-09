@@ -38,16 +38,19 @@ internal sealed class ForySerializer<TWrite, TRead> : IBenchmarkSerializer<TWrit
     private readonly ForyRuntime _writer = ForyRuntime.Builder().Compatible(true).Build();
     private readonly ForyRuntime _reader = ForyRuntime.Builder().Compatible(true).Build();
 
-    public ForySerializer(bool schemaMismatch)
+    public ForySerializer(bool schemaMismatch, bool registerTypes = true)
     {
-        BenchmarkTypeRegistry.RegisterAll(_writer);
-        if (schemaMismatch)
+        if (registerTypes)
         {
-            BenchmarkTypeRegistry.RegisterAllV2(_reader);
-        }
-        else
-        {
-            BenchmarkTypeRegistry.RegisterAll(_reader);
+            BenchmarkTypeRegistry.RegisterAll(_writer);
+            if (schemaMismatch)
+            {
+                BenchmarkTypeRegistry.RegisterAllV2(_reader);
+            }
+            else
+            {
+                BenchmarkTypeRegistry.RegisterAll(_reader);
+            }
         }
     }
 

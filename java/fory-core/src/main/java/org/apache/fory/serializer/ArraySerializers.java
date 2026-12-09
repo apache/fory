@@ -34,6 +34,7 @@ import org.apache.fory.resolver.TypeResolver;
 import org.apache.fory.serializer.collection.CollectionFlags;
 import org.apache.fory.type.BFloat16;
 import org.apache.fory.type.Float16;
+import org.apache.fory.type.TypeUtils;
 import org.apache.fory.type.Types;
 import org.apache.fory.util.Preconditions;
 
@@ -168,6 +169,11 @@ public final class ArraySerializers {
     }
 
     private Object[] newArray(int numElements) {
+      if (TypeUtils.getArrayComponent(type) == UnknownClass.UnknownStruct.class) {
+        // Removed 1D or multi-D object-array fields may carry built-in or mixed elements on the
+        // wire; allocate Object[] so nested unknown arrays store without ArrayStoreException.
+        return new Object[numElements];
+      }
       return (Object[]) Array.newInstance(type.getComponentType(), numElements);
     }
 
@@ -504,7 +510,10 @@ public final class ArraySerializers {
       if ((flags & CollectionFlags.IS_DECL_ELEMENT_TYPE) == CollectionFlags.IS_DECL_ELEMENT_TYPE) {
         serializer = typeResolver.getSerializer(declaredElementType);
       } else {
-        TypeInfo elementTypeInfo = typeResolver.readTypeInfo(readContext, elementTypeInfoHolder);
+        TypeInfo elementTypeInfo =
+            (declaredElementType != null && declaredElementType != Object.class)
+                ? typeResolver.readTypeInfo(readContext, declaredElementType)
+                : typeResolver.readTypeInfo(readContext, elementTypeInfoHolder);
         serializer = resolveElementSerializer(typeResolver, declaredElementType, elementTypeInfo);
       }
       readSameTypeArrayElements(readContext, serializer, flags, value, numElements);
@@ -639,7 +648,10 @@ public final class ArraySerializers {
       TypeResolver typeResolver,
       TypeInfoHolder elementTypeInfoHolder,
       Class<?> declaredElementType) {
-    TypeInfo elementTypeInfo = typeResolver.readTypeInfo(readContext, elementTypeInfoHolder);
+    TypeInfo elementTypeInfo =
+        (declaredElementType != null && declaredElementType != Object.class)
+            ? typeResolver.readTypeInfo(readContext, declaredElementType)
+            : typeResolver.readTypeInfo(readContext, elementTypeInfoHolder);
     Serializer serializer =
         resolveElementSerializer(typeResolver, declaredElementType, elementTypeInfo);
     if (serializer == elementTypeInfo.getSerializer()) {
@@ -719,6 +731,11 @@ public final class ArraySerializers {
     }
 
     private Object[] newArray(int numElements) {
+      if (TypeUtils.getArrayComponent(type) == UnknownClass.UnknownStruct.class) {
+        // Removed 1D or multi-D object-array fields may carry built-in or mixed elements on the
+        // wire; allocate Object[] so nested unknown arrays store without ArrayStoreException.
+        return new Object[numElements];
+      }
       return (Object[]) Array.newInstance(type.getComponentType(), numElements);
     }
 

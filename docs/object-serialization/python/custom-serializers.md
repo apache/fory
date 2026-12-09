@@ -19,16 +19,19 @@ license: |
   limitations under the License.
 ---
 
-Implement custom serialization logic for specialized types.
+Implement custom serialization logic for specialized types. Custom serializers
+always require explicit registration (`register(..., serializer=...)` or
+`register_serializer(...)`) before the first root `serialize` or `deserialize`
+operation.
 
 ## Implementing Custom Serializers
 
 Implement `write/read` once for both Python native and xlang modes:
 
 ```python
+from dataclasses import dataclass
 import pyfory
 from pyfory.serializer import Serializer
-from dataclasses import dataclass
 
 @dataclass
 class Foo:
@@ -59,56 +62,56 @@ result = f.loads(data)
 print(result)  # Foo(f1=42, f2='hello')
 ```
 
-## Buffer API
+## Context Read/Write API
 
 ### Write Methods
 
 ```python
 # Integers
-buffer.write_int8(value)
-buffer.write_int16(value)
-buffer.write_int32(value)
-buffer.write_int64(value)
+write_context.write_int8(value)
+write_context.write_int16(value)
+write_context.write_int32(value)
+write_context.write_int64(value)
 
 # Variable-length integers
-buffer.write_varint32(value)
-buffer.write_varint64(value)
+write_context.write_varint32(value)
+write_context.write_varint64(value)
 
 # Floating point
-buffer.write_float32(value)
-buffer.write_float64(value)
+write_context.write_float32(value)
+write_context.write_float64(value)
 
 # Strings and bytes
-buffer.write_string(value)
-buffer.write_bytes(value)
+write_context.write_string(value)
+write_context.write_bytes(value)
 
 # Boolean
-buffer.write_bool(value)
+write_context.write_bool(value)
 ```
 
 ### Read Methods
 
 ```python
 # Integers
-value = buffer.read_int8()
-value = buffer.read_int16()
-value = buffer.read_int32()
-value = buffer.read_int64()
+value = read_context.read_int8()
+value = read_context.read_int16()
+value = read_context.read_int32()
+value = read_context.read_int64()
 
 # Variable-length integers
-value = buffer.read_varint32()
-value = buffer.read_varint64()
+value = read_context.read_varint32()
+value = read_context.read_varint64()
 
 # Floating point
-value = buffer.read_float32()
-value = buffer.read_float64()
+value = read_context.read_float32()
+value = read_context.read_float64()
 
 # Strings and bytes
-value = buffer.read_string()
-value = buffer.read_bytes(length)
+value = read_context.read_string()
+value = read_context.read_bytes(length)
 
 # Boolean
-value = buffer.read_bool()
+value = read_context.read_bool()
 ```
 
 ## When to Use Custom Serializers
@@ -121,6 +124,9 @@ value = buffer.read_bool()
 
 ## Registering Custom Serializers
 
+Complete custom serializer registration before the first root operation (later
+registration calls raise `RuntimeError`):
+
 ```python
 fory = pyfory.Fory(xlang=False)
 
@@ -129,6 +135,9 @@ fory.register(MyClass, type_id=100, serializer=MySerializer(fory.type_resolver, 
 
 # Register with name (for xlang)
 fory.register(MyClass, name="com.example.MyClass", serializer=MySerializer(fory.type_resolver, MyClass))
+
+# Or replace a serializer directly
+fory.register_serializer(MyClass, MySerializer(fory.type_resolver, MyClass))
 ```
 
 ## Related Topics

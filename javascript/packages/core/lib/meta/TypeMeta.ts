@@ -21,7 +21,7 @@ import { BinaryWriter } from "../writer";
 import { BinaryReader } from "../reader";
 import { Encoding, MetaStringDecoder, MetaStringEncoder } from "./MetaString";
 import { checkFieldId, TypeInfo } from "../typeInfo";
-import { TypeId } from "../type";
+import { TypeId, TypeIdentityKind } from "../type";
 import { x64hash128 } from "../murmurHash3";
 import { fromString } from "../platformBuffer";
 
@@ -83,6 +83,7 @@ export const refTrackingUnableTypeId = (typeId: number): boolean => {
     [
       TypeId.STRING,
       TypeId.ENUM,
+      TypeId.TYPED_ENUM,
       TypeId.NAMED_ENUM,
       TypeId.DURATION,
       TypeId.DATE,
@@ -91,6 +92,31 @@ export const refTrackingUnableTypeId = (typeId: number): boolean => {
     ].includes(typeId as any)
   );
 };
+
+export function stripFieldTypeId(typeId: number): number {
+  switch (typeId) {
+    case TypeId.ENUM:
+    case TypeId.TYPED_ENUM:
+    case TypeId.NAMED_ENUM:
+      return TypeId.ENUM;
+    case TypeId.STRUCT:
+    case TypeId.TYPED_STRUCT:
+    case TypeId.NAMED_STRUCT:
+      return TypeId.STRUCT;
+    case TypeId.COMPATIBLE_STRUCT:
+      return TypeId.COMPATIBLE_STRUCT;
+    case TypeId.EXT:
+    case TypeId.TYPED_EXT:
+    case TypeId.NAMED_EXT:
+      return TypeId.EXT;
+    case TypeId.UNION:
+    case TypeId.TYPED_UNION:
+    case TypeId.NAMED_UNION:
+      return TypeId.UNION;
+    default:
+      return typeId;
+  }
+}
 
 function getPrimitiveTypeSize(typeId: number) {
   switch (typeId) {
@@ -183,12 +209,7 @@ export class FieldInfo {
   }
 
   static writeTypeId(writer: BinaryWriter, typeInfo: InnerFieldInfo, writeFlags = false) {
-    let { typeId } = typeInfo;
-    if (typeId === TypeId.NAMED_ENUM) {
-      typeId = TypeId.ENUM;
-    } else if (typeId === TypeId.NAMED_UNION || typeId === TypeId.TYPED_UNION) {
-      typeId = TypeId.UNION;
-    }
+    let typeId = stripFieldTypeId(typeInfo.typeId);
     const { trackingRef, nullable } = typeInfo;
     if (writeFlags) {
       typeId = typeId << 2;
@@ -231,9 +252,8 @@ export class FieldInfo {
 }
 
 const SMALL_NUM_FIELDS_THRESHOLD = 0b11111;
-const REGISTER_BY_NAME_FLAG = 0b100000;
-const COMPATIBLE_TYPEDEF_FLAG = 0b01000000;
-const STRUCT_TYPEDEF_FLAG = 0b10000000;
+const IDENTITY_KIND_SHIFT = 5;
+const FIELD_BEARING_TYPEDEF_FLAG = 0b10000000;
 const FIELD_NAME_SIZE_THRESHOLD = 0b1111;
 
 const pkgNameEncoding = [
@@ -253,38 +273,30 @@ const typeNameEncoding = [
   Encoding.FIRST_TO_LOWER_SPECIAL,
 ];
 
-function nonStructKindCode(typeId: number): number {
+function identityOnlyKindCode(typeId: number): number {
   switch (typeId) {
-    case TypeId.ENUM:
-      return 0;
     case TypeId.NAMED_ENUM:
+      return 0;
+    case TypeId.NAMED_STRUCT:
       return 1;
-    case TypeId.EXT:
-      return 2;
     case TypeId.NAMED_EXT:
-      return 3;
-    case TypeId.TYPED_UNION:
-      return 4;
+      return 2;
     case TypeId.NAMED_UNION:
-      return 5;
+      return 3;
     default:
-      throw new Error(`unsupported TypeMeta kind ${typeId}`);
+      throw new Error(`unsupported identity-only TypeMeta kind ${typeId}`);
   }
 }
 
-function nonStructTypeId(kindCode: number): number {
+function identityOnlyTypeId(kindCode: number): number {
   switch (kindCode) {
     case 0:
-      return TypeId.ENUM;
-    case 1:
       return TypeId.NAMED_ENUM;
+    case 1:
+      return TypeId.NAMED_STRUCT;
     case 2:
-      return TypeId.EXT;
-    case 3:
       return TypeId.NAMED_EXT;
-    case 4:
-      return TypeId.TYPED_UNION;
-    case 5:
+    case 3:
       return TypeId.NAMED_UNION;
     default:
       throw new Error(`unsupported TypeMeta kind code ${kindCode}`);
@@ -311,10 +323,19 @@ export class TypeMeta {
   private readonly compressed: boolean;
   private bytes: Uint8Array | null = null;
 
+  private type: {
+    typeId: number;
+    identityKind: TypeIdentityKind;
+    typeName: string;
+    namespace: string;
+    userTypeId: number;
+  };
+
   private constructor(
     private fields: FieldInfo[],
-    private type: {
+    type: {
       typeId: number;
+      identityKind?: TypeIdentityKind;
       typeName: string;
       namespace: string;
       userTypeId: number;
@@ -322,6 +343,21 @@ export class TypeMeta {
     headerHash?: number,
     compressed = false,
   ) {
+    const identityKind =
+      type.identityKind !== undefined
+        ? type.identityKind
+        : type.userTypeId !== undefined && type.userTypeId !== -1
+          ? TypeIdentityKind.BY_ID
+          : TypeId.isNamedType(type.typeId) || type.typeName !== ""
+            ? TypeIdentityKind.BY_NAME
+            : TypeIdentityKind.UNBOUND;
+    this.type = {
+      typeId: type.typeId,
+      identityKind,
+      typeName: type.typeName,
+      namespace: type.namespace,
+      userTypeId: type.userTypeId,
+    };
     this.headerHash = headerHash ?? null;
     this.compressed = compressed;
   }
@@ -400,37 +436,45 @@ export class TypeMeta {
     if (TypeId.structType(typeInfo.typeId)) {
       const structTypeInfo = typeInfo;
       const usedFieldIds = new Set<number>();
-      fieldInfo = Object.entries(structTypeInfo.options!.props!).map(([fieldName, typeInfo]) => {
-        let fieldTypeId = typeResolver ? typeResolver.computeTypeId(typeInfo) : typeInfo.typeId;
-        if (fieldTypeId === TypeId.NAMED_ENUM) {
-          fieldTypeId = TypeId.ENUM;
-        } else if (fieldTypeId === TypeId.NAMED_UNION || fieldTypeId === TypeId.TYPED_UNION) {
-          fieldTypeId = TypeId.UNION;
-        }
-        const { trackingRef, nullable, id, userTypeId, options } = typeInfo;
-        const fieldId = id;
-        if (fieldId !== -1) {
-          checkFieldId(fieldId);
-          if (usedFieldIds.has(fieldId)) {
-            throw new Error(`Duplicate field id ${fieldId}`);
+      fieldInfo = Object.entries(structTypeInfo.options!.props!).map(
+        ([fieldName, propTypeInfo]) => {
+          const rawFieldTypeId = typeResolver
+            ? typeResolver.computeTypeId(propTypeInfo)
+            : TypeId.structType(propTypeInfo.typeId) && propTypeInfo.evolving
+              ? TypeId.COMPATIBLE_STRUCT
+              : propTypeInfo.typeId;
+          const fieldTypeId = stripFieldTypeId(rawFieldTypeId);
+          const { trackingRef, nullable, id, userTypeId, options } = propTypeInfo;
+          const fieldId = id;
+          if (fieldId !== -1) {
+            checkFieldId(fieldId);
+            if (usedFieldIds.has(fieldId)) {
+              throw new Error(`Duplicate field id ${fieldId}`);
+            }
+            usedFieldIds.add(fieldId);
           }
-          usedFieldIds.add(fieldId);
-        }
-        return new FieldInfo(
-          fieldName,
-          fieldTypeId,
-          userTypeId,
-          trackingRef,
-          nullable,
-          options!,
-          fieldId,
-        );
-      });
+          return new FieldInfo(
+            fieldName,
+            fieldTypeId,
+            userTypeId,
+            trackingRef,
+            nullable,
+            options!,
+            fieldId,
+          );
+        },
+      );
     }
     fieldInfo = TypeMeta.groupFieldsByType(fieldInfo);
 
+    const resolvedTypeId = typeResolver
+      ? typeResolver.computeTypeId(typeInfo)
+      : TypeId.structType(typeInfo.typeId) && typeInfo.evolving
+        ? TypeId.COMPATIBLE_STRUCT
+        : typeInfo.typeId;
     return new TypeMeta(fieldInfo, {
-      typeId: typeResolver ? typeResolver.computeTypeId(typeInfo) : typeInfo.typeId,
+      typeId: resolvedTypeId,
+      identityKind: typeInfo.identityKind,
       namespace: typeInfo.namespace,
       typeName: typeInfo.typeName,
       userTypeId: typeInfo.userTypeId ?? -1,
@@ -493,41 +537,41 @@ export class TypeMeta {
     const bodyReader = new BinaryReader({});
     bodyReader.reset(body);
     const classHeader = bodyReader.readUint8();
-    const isStruct = (classHeader & STRUCT_TYPEDEF_FLAG) !== 0;
+    const isFieldBearing = (classHeader & FIELD_BEARING_TYPEDEF_FLAG) !== 0;
     let numFields = 0;
 
     let typeId: number;
+    let identityKind: TypeIdentityKind;
     let userTypeId = -1;
     let namespace = "";
     let typeName = "";
-    let registerByName: boolean;
 
-    if (isStruct) {
-      registerByName = (classHeader & REGISTER_BY_NAME_FLAG) !== 0;
-      const compatible = (classHeader & COMPATIBLE_TYPEDEF_FLAG) !== 0;
-      if (registerByName) {
-        typeId = compatible ? TypeId.NAMED_COMPATIBLE_STRUCT : TypeId.NAMED_STRUCT;
-      } else {
-        typeId = compatible ? TypeId.COMPATIBLE_STRUCT : TypeId.STRUCT;
+    if (isFieldBearing) {
+      const idBits = (classHeader >>> IDENTITY_KIND_SHIFT) & 0b11;
+      if (idBits === 3) {
+        throw new Error("invalid TypeMeta identity kind");
       }
+      identityKind = idBits as TypeIdentityKind;
+      typeId = TypeId.COMPATIBLE_STRUCT;
       numFields = classHeader & SMALL_NUM_FIELDS_THRESHOLD;
       if (numFields === SMALL_NUM_FIELDS_THRESHOLD) {
         numFields += bodyReader.readVarUInt32();
       }
       TypeMeta.checkTypeFields(numFields, maxTypeFields);
+      if (identityKind === TypeIdentityKind.BY_ID) {
+        userTypeId = bodyReader.readVarUInt32();
+      } else if (identityKind === TypeIdentityKind.BY_NAME) {
+        namespace = this.readPkgName(bodyReader);
+        typeName = this.readTypeName(bodyReader);
+      }
     } else {
       if ((classHeader & 0b01110000) !== 0) {
         throw new Error("invalid TypeMeta kind header");
       }
-      typeId = nonStructTypeId(classHeader & 0b1111);
-      registerByName = TypeId.isNamedType(typeId);
-    }
-
-    if (registerByName) {
+      typeId = identityOnlyTypeId(classHeader & 0b1111);
+      identityKind = TypeIdentityKind.BY_NAME;
       namespace = this.readPkgName(bodyReader);
       typeName = this.readTypeName(bodyReader);
-    } else {
-      userTypeId = bodyReader.readVarUInt32();
     }
 
     // Read fields
@@ -550,13 +594,11 @@ export class TypeMeta {
       }
       fields.push(fieldInfo);
     }
-    if (!isStruct && fields.length !== 0) {
-      throw new Error("non-struct TypeMeta cannot carry field metadata");
-    }
 
     // Create a basic TypeInfo for the decoded type
     const typeInfo = {
       typeId,
+      identityKind,
       namespace,
       typeName,
       userTypeId,
@@ -660,21 +702,11 @@ export class TypeMeta {
       let typeId = reader.readVarUint32Small7();
       nullable = Boolean(typeId & 0b10);
       trackingRef = Boolean(typeId & 0b1);
-      typeId = typeId >> 2;
-      if (typeId === TypeId.NAMED_ENUM) {
-        typeId = TypeId.ENUM;
-      } else if (typeId === TypeId.NAMED_UNION || typeId === TypeId.TYPED_UNION) {
-        typeId = TypeId.UNION;
-      }
+      typeId = stripFieldTypeId(typeId >> 2);
       this.readNestedTypeInfo(reader, typeId, options, depth);
       return { typeId, userTypeId: -1, nullable, trackingRef, options };
     }
-    let typeId = reader.readUint8();
-    if (typeId === TypeId.NAMED_ENUM) {
-      typeId = TypeId.ENUM;
-    } else if (typeId === TypeId.NAMED_UNION || typeId === TypeId.TYPED_UNION) {
-      typeId = TypeId.UNION;
-    }
+    const typeId = stripFieldTypeId(reader.readUint8());
     this.readNestedTypeInfo(reader, typeId, options, depth);
     return { typeId, userTypeId: -1, nullable, trackingRef, options };
   }
@@ -728,6 +760,10 @@ export class TypeMeta {
 
   getTypeId(): number {
     return this.type.typeId;
+  }
+
+  getIdentityKind(): TypeIdentityKind {
+    return this.type.identityKind;
   }
 
   getNs(): string {
@@ -805,48 +841,41 @@ export class TypeMeta {
 
     const writer = new BinaryWriter({});
     writer.writeUint8(-1); // placeholder for header, update later
-    const isStruct = TypeId.structType(this.type.typeId);
-    if (!isStruct && this.fields.length !== 0) {
-      throw new Error(`non-struct TypeMeta ${this.type.typeId} cannot carry field metadata`);
-    }
-
+    const isFieldBearing = this.type.typeId === TypeId.COMPATIBLE_STRUCT;
     let currentClassHeader: number;
-    if (isStruct) {
+    if (isFieldBearing) {
       currentClassHeader =
-        STRUCT_TYPEDEF_FLAG | Math.min(this.fields.length, SMALL_NUM_FIELDS_THRESHOLD);
-      if (
-        this.type.typeId === TypeId.COMPATIBLE_STRUCT ||
-        this.type.typeId === TypeId.NAMED_COMPATIBLE_STRUCT
-      ) {
-        currentClassHeader |= COMPATIBLE_TYPEDEF_FLAG;
-      }
+        FIELD_BEARING_TYPEDEF_FLAG |
+        (this.type.identityKind << IDENTITY_KIND_SHIFT) |
+        Math.min(this.fields.length, SMALL_NUM_FIELDS_THRESHOLD);
       if (this.fields.length >= SMALL_NUM_FIELDS_THRESHOLD) {
         writer.writeVarUInt32(this.fields.length - SMALL_NUM_FIELDS_THRESHOLD);
       }
-      if (TypeId.isNamedType(this.type.typeId)) {
-        currentClassHeader |= REGISTER_BY_NAME_FLAG;
+      if (this.type.identityKind === TypeIdentityKind.BY_ID) {
+        if (this.type.userTypeId === undefined || this.type.userTypeId === -1) {
+          throw new Error(`userTypeId required for typeId ${this.type.typeId}`);
+        }
+        writer.writeVarUInt32(this.type.userTypeId);
+      } else if (this.type.identityKind === TypeIdentityKind.BY_NAME) {
+        this.writePkgName(writer, this.type.namespace);
+        this.writeTypeName(writer, this.type.typeName);
       }
     } else {
-      currentClassHeader = nonStructKindCode(this.type.typeId);
-    }
-
-    if (!TypeId.isNamedType(this.type.typeId)) {
-      if (this.type.userTypeId === undefined || this.type.userTypeId === -1) {
-        throw new Error(`userTypeId required for typeId ${this.type.typeId}`);
+      if (this.type.identityKind !== TypeIdentityKind.BY_NAME) {
+        throw new Error(
+          `non-evolving TypeMeta ${this.type.typeId} only encodes NAMED_* identity-only metadata`,
+        );
       }
-      writer.writeVarUInt32(this.type.userTypeId);
-    } else {
-      const ns = this.type.namespace;
-      const typename = this.type.typeName;
-      this.writePkgName(writer, ns);
-      this.writeTypeName(writer, typename);
+      currentClassHeader = identityOnlyKindCode(this.type.typeId);
+      this.writePkgName(writer, this.type.namespace);
+      this.writeTypeName(writer, this.type.typeName);
     }
 
     // Update header at position 0
     writer.setUint8Position(0, currentClassHeader);
 
-    // Write fields info
-    if (isStruct) {
+    // Write fields info (only for field-bearing COMPATIBLE_STRUCT; NAMED_STRUCT carries 0 fields)
+    if (isFieldBearing) {
       this.writeFieldsInfo(writer, this.fields);
     }
 

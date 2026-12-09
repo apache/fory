@@ -33,7 +33,7 @@ function decimalMagnitude(byteLength: number): bigint {
 
 function decimalPayload(scale: number, magnitudeLength = 0) {
   const writer = new BinaryWriter();
-  writer.writeUint8(ConfigFlags.isCrossLanguageFlag);
+  writer.writeUint8(ConfigFlags.xlangV2Header);
   writer.writeInt8(RefFlags.NotNullValueFlag);
   writer.writeUint8(TypeId.DECIMAL);
   const bodyOffset = writer.writeGetCursor();
@@ -122,7 +122,7 @@ describe("decimal", () => {
     const rootBytes = fory.serialize(value);
     const reader = new BinaryReader({});
     reader.reset(rootBytes);
-    expect(reader.readUint8()).toBe(ConfigFlags.isCrossLanguageFlag);
+    expect(reader.readUint8()).toBe(ConfigFlags.xlangV2Header);
     expect(reader.readInt8()).toBe(RefFlags.NotNullValueFlag);
     expect(reader.readUint8()).toBe(TypeId.DECIMAL);
 
@@ -139,8 +139,22 @@ describe("decimal", () => {
 
   test("rejects non-canonical big decimal payloads", () => {
     const fory = new Fory({ compatible: false });
-    const zeroBigEncoding = Buffer.from([0x01, 0xff, 0x28, 0x00, 0x01]);
-    const trailingZeroPayload = Buffer.from([0x01, 0xff, 0x28, 0x00, 0x09, 0x01, 0x00]);
+    const zeroBigEncoding = Buffer.from([
+      ConfigFlags.xlangV2Header,
+      0xff,
+      TypeId.DECIMAL,
+      0x00,
+      0x01,
+    ]);
+    const trailingZeroPayload = Buffer.from([
+      ConfigFlags.xlangV2Header,
+      0xff,
+      TypeId.DECIMAL,
+      0x00,
+      0x09,
+      0x01,
+      0x00,
+    ]);
 
     expect(() => fory.deserialize(zeroBigEncoding)).toThrow(/Invalid decimal magnitude length/);
     expect(() => fory.deserialize(trailingZeroPayload)).toThrow(/trailing zero byte/);

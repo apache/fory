@@ -36,10 +36,10 @@ Apache Fory Go is a high-performance serialization library for Go. It supports x
 
 ### Installation
 
-**Requirements**: Go 1.24 or later
+**Requirements**: Go 1.25 or later
 
 ```bash
-go get github.com/apache/fory/go/fory
+go get github.com/apache/fory/go/fory/v2
 ```
 
 ### Basic Usage
@@ -49,7 +49,7 @@ package main
 
 import (
     "fmt"
-    "github.com/apache/fory/go/fory"
+    "github.com/apache/fory/go/fory/v2"
 )
 
 type User struct {
@@ -59,22 +59,17 @@ type User struct {
 }
 
 func main() {
-    // Create an xlang Fory instance.
-    f := fory.New(fory.WithXlang(true))
+    // Create a Fory instance (xlang and compatible mode enabled by default).
+    f := fory.New()
 
-    // Register struct with a type ID
-    if err := f.RegisterStruct(User{}, 1); err != nil {
-        panic(err)
-    }
-
-    // Serialize
+    // Serialize (structs must be passed by pointer)
     user := &User{ID: 1, Name: "Alice", Age: 30}
     data, err := f.Serialize(user)
     if err != nil {
         panic(err)
     }
 
-    // Deserialize
+    // Deserialize directly into a concrete target without registration
     var result User
     if err := f.Deserialize(data, &result); err != nil {
         panic(err)
@@ -122,16 +117,17 @@ See [Supported Types](supported-types.md) for the complete type mapping.
 ## Xlang Serialization
 
 Fory Go is fully compatible with other Fory implementations. Data serialized in
-Go can be deserialized in Java, Python, C++, Rust, JavaScript/TypeScript, C#,
-Swift, Dart, Scala, or Kotlin:
+Go can be deserialized into concrete target types in Java, Python, C++, Rust,
+JavaScript/TypeScript, C#, Swift, Dart, Scala, or Kotlin without registration:
 
 ```go
 // Go serialization
-f := fory.New(fory.WithXlang(true))
-f.RegisterStruct(User{}, 1)
+f := fory.New()
 data, _ := f.Serialize(&User{ID: 1, Name: "Alice"})
-// 'data' can be deserialized by Java, Python, etc.
+// 'data' can be deserialized into User by Java, Python, etc.
 ```
+
+Register matching type IDs or names only when a peer deserializes into dynamic/polymorphic targets (`any` or interfaces) or uses custom extension serializers.
 
 See [Cross-Language Interoperability](basic-serialization.md#cross-language-interoperability) for type mapping and compatibility details.
 

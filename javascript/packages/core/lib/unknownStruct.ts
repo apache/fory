@@ -24,10 +24,11 @@ import {
   TypeMeta,
   refTrackingUnableTypeId,
 } from "./meta/TypeMeta";
-import { RefFlags, Serializer, TypeId } from "./type";
+import { RefFlags, Serializer, TypeId, TypeIdentityKind } from "./type";
 import { Type, TypeInfo } from "./typeInfo";
 import { CollectionAnySerializer } from "./gen/collection";
 import { MapAnySerializer } from "./gen/map";
+import { AnyHelper } from "./gen/any";
 
 const REFERENCE_BYTES = 4;
 const JS_STRUCT_OWNER_BYTES = 6 * REFERENCE_BYTES;
@@ -59,6 +60,7 @@ type PreparedField = {
 
 type PreparedStruct = {
   fields: PreparedField[];
+  skipFields?: PreparedField[];
   graphBytes: number;
 };
 
@@ -175,13 +177,17 @@ export class UnknownStructSerializer implements Serializer {
     return this;
   }
 
-  createReadSerializer(typeMeta: TypeMeta, wireTypeId = typeMeta.getTypeId()): Serializer {
+  createReadSerializer(
+    typeMeta: TypeMeta,
+    wireTypeId = typeMeta.getTypeId(),
+    allowSkipUnbound = false,
+  ): Serializer {
     this.validateTypeMeta(typeMeta);
     this.prepare(typeMeta);
     // The shared fallback is mutable for writer lookup and nested legacy reads.
     // A checked TypeMeta instead owns a stable schema-specific read serializer
     // so cache hits can dispatch without rebinding or inspecting metadata.
-    return new BoundUnknownStructSerializer(this, typeMeta, wireTypeId);
+    return new BoundUnknownStructSerializer(this, typeMeta, wireTypeId, allowSkipUnbound);
   }
 
   prepare(typeMeta: TypeMeta) {
@@ -247,7 +253,7 @@ export class UnknownStructSerializer implements Serializer {
     return result;
   };
 
-  readWithTypeMeta(typeMeta: TypeMeta, fromRef: boolean) {
+  readWithTypeMeta(typeMeta: TypeMeta, fromRef: boolean, allowSkipUnbound = false) {
     const prepared = this.prepare(typeMeta);
     const result = Object.create(null) as UnknownValue;
     Object.defineProperty(result, UNKNOWN_TYPE_META, { value: typeMeta });
@@ -255,8 +261,12 @@ export class UnknownStructSerializer implements Serializer {
     if (fromRef) {
       this.readContext.reference(result);
     }
-    for (const field of prepared.fields) {
-      result[field.name] = this.readField(field);
+    const skipUnbound = allowSkipUnbound || typeMeta.getIdentityKind() === TypeIdentityKind.UNBOUND;
+    const fields = skipUnbound
+      ? (prepared.skipFields ??= typeMeta.getFieldInfo().map((f) => this.prepareField(f, true)))
+      : prepared.fields;
+    for (const field of fields) {
+      result[field.name] = this.readField(field, skipUnbound);
     }
     return result;
   }
@@ -274,8 +284,6 @@ export class UnknownStructSerializer implements Serializer {
     let typeMeta: TypeMeta;
     switch (typeId) {
       case TypeId.COMPATIBLE_STRUCT:
-      case TypeId.NAMED_COMPATIBLE_STRUCT:
-      case TypeId.NAMED_STRUCT:
         typeMeta = this.readContext.readTypeMeta();
         break;
       default:
@@ -352,13 +360,16 @@ export class UnknownStructSerializer implements Serializer {
     throw new Error(`Unsupported unknown Struct field type ${field.type.typeId}`);
   }
 
-  private prepareField(field: InnerFieldInfo & { fieldName?: string }): PreparedField {
-    const prepared = this.prepareInner(field);
+  private prepareField(
+    field: InnerFieldInfo & { fieldName?: string },
+    allowSkipUnbound = false,
+  ): PreparedField {
+    const prepared = this.prepareInner(field, allowSkipUnbound);
     prepared.name = field.fieldName ?? "";
     return prepared;
   }
 
-  private prepareInner(type: InnerFieldInfo): PreparedField {
+  private prepareInner(type: InnerFieldInfo, allowSkipUnbound = false): PreparedField {
     const field = {
       name: "",
       type,
@@ -369,6 +380,7 @@ export class UnknownStructSerializer implements Serializer {
     if (type.typeId === TypeId.LIST || type.typeId === TypeId.SET) {
       const inner = this.prepareInner(
         type.typeId === TypeId.LIST ? type.options!.inner! : type.options!.key!,
+        allowSkipUnbound,
       );
       field.elementDynamic = inner.dynamic;
       field.leaf = inner.leaf;
@@ -376,13 +388,14 @@ export class UnknownStructSerializer implements Serializer {
         this.writeContext,
         this.readContext,
         inner.dynamic ? null : inner.serializer,
+        allowSkipUnbound,
       );
       field.serializer = new FieldBodySerializer(this, field);
       return field;
     }
     if (type.typeId === TypeId.MAP) {
-      const key = this.prepareInner(type.options!.key!);
-      const value = this.prepareInner(type.options!.value!);
+      const key = this.prepareInner(type.options!.key!, allowSkipUnbound);
+      const value = this.prepareInner(type.options!.value!, allowSkipUnbound);
       field.leaf = key.leaf && value.leaf;
       field.keyDynamic = key.dynamic;
       field.valueDynamic = value.dynamic;
@@ -391,6 +404,7 @@ export class UnknownStructSerializer implements Serializer {
         this.readContext,
         key.dynamic ? null : key.serializer,
         value.dynamic ? null : value.serializer,
+        allowSkipUnbound,
       );
       field.serializer = new FieldBodySerializer(this, field);
       return field;
@@ -417,12 +431,40 @@ export class UnknownStructSerializer implements Serializer {
     return this.resolver.getSerializerById(type.typeId, type.userTypeId);
   }
 
-  private readField(field: PreparedField) {
+  private readDynamicRef(allowSkipUnbound: boolean) {
+    if (!allowSkipUnbound) {
+      return this.anySerializer.readRef();
+    }
+    const flag = this.readContext.reader.readInt8();
+    switch (flag) {
+      case RefFlags.NullFlag:
+        return null;
+      case RefFlags.RefFlag:
+        return this.readContext.getReadRef(this.readContext.reader.readVarUInt32());
+      case RefFlags.NotNullValueFlag:
+      case RefFlags.RefValueFlag: {
+        const detected = AnyHelper.detectSerializer(this.readContext, true);
+        return this.readNested(detected, flag === RefFlags.RefValueFlag, false);
+      }
+      default:
+        return null;
+    }
+  }
+
+  private readDynamicNoRef(allowSkipUnbound: boolean) {
+    if (!allowSkipUnbound) {
+      return this.anySerializer.readNoRef(false);
+    }
+    const detected = AnyHelper.detectSerializer(this.readContext, true);
+    return this.readNested(detected, false, false);
+  }
+
+  private readField(field: PreparedField, allowSkipUnbound = false) {
     if (field.dynamic) {
       if (field.type.trackingRef || field.type.nullable) {
-        return this.anySerializer.readRef();
+        return this.readDynamicRef(allowSkipUnbound);
       }
-      return this.anySerializer.readNoRef(false);
+      return this.readDynamicNoRef(allowSkipUnbound);
     }
     if (field.type.trackingRef || field.type.nullable) {
       return this.readFramed(field.serializer, false);
@@ -501,6 +543,7 @@ class BoundUnknownStructSerializer implements Serializer {
     private readonly owner: UnknownStructSerializer,
     private readonly typeMeta: TypeMeta,
     wireTypeId: number,
+    private readonly allowSkipUnbound = false,
   ) {
     this[checkedTypeMetaWireTypeIdSymbol] = wireTypeId;
   }
@@ -550,7 +593,7 @@ class BoundUnknownStructSerializer implements Serializer {
   }
 
   read(fromRef: boolean) {
-    return this.owner.readWithTypeMeta(this.typeMeta, fromRef);
+    return this.owner.readWithTypeMeta(this.typeMeta, fromRef, this.allowSkipUnbound);
   }
 
   readRef() {
@@ -568,18 +611,14 @@ class BoundUnknownStructSerializer implements Serializer {
 
   readTypeInfo() {
     const typeId = this.owner.readContext.reader.readUint8();
-    if (
-      typeId !== TypeId.COMPATIBLE_STRUCT &&
-      typeId !== TypeId.NAMED_COMPATIBLE_STRUCT &&
-      typeId !== TypeId.NAMED_STRUCT
-    ) {
+    if (typeId !== TypeId.COMPATIBLE_STRUCT) {
       throw new Error(`UnknownStruct requires compatible Struct TypeMeta, got ${typeId}`);
     }
     const serializer = (
       this.owner.readContext as unknown as {
-        readTypeMetaSerializer(expectedWireTypeId: number): Serializer;
+        readTypeMetaSerializer(expectedWireTypeId: number, allowSkipUnbound?: boolean): Serializer;
       }
-    ).readTypeMetaSerializer(typeId);
+    ).readTypeMetaSerializer(typeId, this.allowSkipUnbound);
     if (serializer !== this) {
       throw new Error("UnknownStruct TypeMeta owner mismatch");
     }

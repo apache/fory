@@ -106,7 +106,7 @@ private struct SkippedRecursiveOwnerV2: Equatable {
     var keep: Int32 = 0
 }
 
-@ForyStruct(evolving: false)
+@ForyStruct
 private struct NamedCollectionItemV1 {
     @ForyField(id: 1)
     var removed: Int32 = 0
@@ -115,7 +115,7 @@ private struct NamedCollectionItemV1 {
     var keep: Int32 = 0
 }
 
-@ForyStruct(evolving: false)
+@ForyStruct
 private struct NamedCollectionItemV2: Equatable {
     @ForyField(id: 2)
     var keep: Int32 = 0

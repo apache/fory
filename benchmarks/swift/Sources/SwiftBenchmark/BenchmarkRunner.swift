@@ -64,6 +64,8 @@ final class BenchmarkSuite {
     private let config: BenchmarkConfig
     private let foryWriter: Fory
     private let foryReader: Fory
+    private let foryUnregisteredWriter: Fory
+    private let foryUnregisteredReader: Fory
     private let jsonEncoder = JSONEncoder()
     private let jsonDecoder = JSONDecoder()
 
@@ -71,6 +73,8 @@ final class BenchmarkSuite {
         self.config = config
         self.foryWriter = Fory(ref: false, compatible: true)
         self.foryReader = Fory(ref: false, compatible: true)
+        self.foryUnregisteredWriter = Fory(ref: false, compatible: true)
+        self.foryUnregisteredReader = Fory(ref: false, compatible: true)
         try registerV1Types(foryWriter)
         if config.schemaMismatch {
             try registerV2Types(foryReader)
@@ -111,6 +115,16 @@ final class BenchmarkSuite {
             entries: &entries,
             sizeEntries: &sizeEntries
         )
+        try runUnregisteredForyBenchmarks(
+            dataKind: .mediaContentUnregistered,
+            value: BenchmarkDataFactory.makeMediaContent(),
+            validateMismatch: { (decoded: MediaContentV2, expected: MediaContent) in
+                decoded.media.width == Int64(expected.media.width)
+                    && decoded.images.first?.width == Int64(expected.images[0].width)
+            },
+            entries: &entries,
+            sizeEntries: &sizeEntries
+        )
         try runBenchmarks(
             dataKind: .numericStructList,
             value: BenchmarkDataFactory.makeNumericStructList(),
@@ -131,6 +145,18 @@ final class BenchmarkSuite {
         )
         try runBenchmarks(
             dataKind: .mediaContentList,
+            value: BenchmarkDataFactory.makeMediaContentList(),
+            validateMismatch: { (decoded: MediaContentListV2, expected: MediaContentList) in
+                decoded.mediaContentList.first?.media.width
+                    == Int64(expected.mediaContentList[0].media.width)
+                    && decoded.mediaContentList.first?.images.first?.width
+                        == Int64(expected.mediaContentList[0].images[0].width)
+            },
+            entries: &entries,
+            sizeEntries: &sizeEntries
+        )
+        try runUnregisteredForyBenchmarks(
+            dataKind: .mediaContentListUnregistered,
             value: BenchmarkDataFactory.makeMediaContentList(),
             validateMismatch: { (decoded: MediaContentListV2, expected: MediaContentList) in
                 decoded.mediaContentList.first?.media.width
@@ -182,6 +208,66 @@ final class BenchmarkSuite {
             return false
         }
         return true
+    }
+
+    private func runUnregisteredForyBenchmarks<T: Serializer, TRead: Serializer>(
+        dataKind: DataKind,
+        value: T,
+        validateMismatch: (TRead, T) -> Bool,
+        entries: inout [BenchmarkEntry],
+        sizeEntries: inout [SizeEntry]
+    ) throws where T.Target == T, TRead.Target == TRead {
+        if let filter = config.dataFilter, filter != dataKind {
+            return
+        }
+
+        let foryBytes = try foryUnregisteredWriter.serialize(value)
+        sizeEntries.append(
+            SizeEntry(
+                dataType: dataKind.title,
+                fory: foryBytes.count,
+                protobuf: nil,
+                json: nil
+            )
+        )
+        if config.schemaMismatch {
+            let decoded: TRead = try foryUnregisteredReader.deserialize(foryBytes, as: TRead.self)
+            guard validateMismatch(decoded, value) else {
+                throw BenchmarkError.schemaMismatchValidation(dataKind.rawValue)
+            }
+        }
+
+        if shouldRun(dataKind, .fory) {
+            entries.append(
+                try runSingleCase(
+                    serializer: .fory,
+                    dataKind: dataKind,
+                    operation: .serialize,
+                    bytes: foryBytes.count
+                ) {
+                    try self.foryUnregisteredWriter.serialize(value).count
+                }
+            )
+            entries.append(
+                try runSingleCase(
+                    serializer: .fory,
+                    dataKind: dataKind,
+                    operation: .deserialize,
+                    bytes: foryBytes.count
+                ) {
+                    if self.config.schemaMismatch {
+                        let decoded: TRead = try self.foryUnregisteredReader.deserialize(
+                            foryBytes, as: TRead.self)
+                        withExtendedLifetime(decoded) {}
+                    } else {
+                        let decoded: T = try self.foryUnregisteredReader.deserialize(
+                            foryBytes, as: T.self)
+                        withExtendedLifetime(decoded) {}
+                    }
+                    return foryBytes.count
+                }
+            )
+        }
     }
 
     private func runBenchmarks<T: Serializer & Codable & ProtobufConvertible, TRead: Serializer>(

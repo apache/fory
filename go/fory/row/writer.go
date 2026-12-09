@@ -24,7 +24,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	fory "github.com/apache/fory/go/fory"
+	fory "github.com/apache/fory/go/fory/v2"
 )
 
 const maxArrayDataBytes = math.MaxInt32 - 15
