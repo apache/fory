@@ -202,8 +202,8 @@ public final class ForyJsonBuilder {
    * written as before. Property names and subtype names declared in code still reject unpaired
    * surrogates.
    *
-   * <p>Callers must supply a complete, valid JSON value for raw writes such as {@code
-   * @JsonRawValue}.
+   * <p>Callers must supply a complete, valid JSON value for raw writes such as
+   * {@code @JsonRawValue}.
    *
    * <p>The setting is fixed when {@link #build()} is called.
    */
