@@ -31,6 +31,7 @@ import java.util.function.Function;
 import org.apache.fory.meta.TypeExtMeta;
 import org.apache.fory.reflect.FieldAccessor;
 import org.apache.fory.reflect.TypeRef;
+import org.apache.fory.resolver.ClassResolver;
 import org.apache.fory.resolver.RefMode;
 import org.apache.fory.resolver.TypeInfo;
 import org.apache.fory.resolver.TypeInfoHolder;
@@ -212,15 +213,20 @@ public class FieldGroups {
       boolean primitiveListCollection =
           TypeUtils.isPrimitiveListClass(typeRef.getRawType())
               && resolver.isCollectionDescriptor(d);
-      // invoke `copy` to avoid ObjectSerializer construct clear serializer by `clearSerializer`.
       if (resolver.isMonomorphic(descriptor)) {
-        typeInfo = resolver.getTypeInfo(typeRef.getRawType());
+        TypeInfo resolvedTypeInfo = resolver.getTypeInfo(type);
         if (!resolver.isShareMeta()
             && !resolver.isCompatible()
-            && typeInfo.getSerializer() instanceof ReplaceResolveSerializer) {
-          // overwrite replace resolve serializer for final field
-          typeInfo.setSerializer(
-              new FinalFieldReplaceResolveSerializer(resolver, typeInfo.getType()));
+            && resolvedTypeInfo.getSerializer() instanceof ReplaceResolveSerializer) {
+          // The field codec omits class metadata; root values must retain the resolver's codec.
+          ClassResolver classResolver = (ClassResolver) resolver;
+          typeInfo =
+              classResolver.newTypeInfo(
+                  type,
+                  new FinalFieldReplaceResolveSerializer(resolver, type),
+                  resolvedTypeInfo.getTypeId());
+        } else {
+          typeInfo = resolvedTypeInfo;
         }
       } else {
         typeInfo = null;

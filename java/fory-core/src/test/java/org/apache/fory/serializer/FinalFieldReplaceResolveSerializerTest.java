@@ -35,6 +35,9 @@ import lombok.Data;
 import lombok.EqualsAndHashCode;
 import org.apache.fory.Fory;
 import org.apache.fory.ForyTestBase;
+import org.apache.fory.annotation.ForyField;
+import org.apache.fory.context.ReadContext;
+import org.apache.fory.context.WriteContext;
 import org.testng.annotations.Ignore;
 import org.testng.annotations.Test;
 
@@ -43,6 +46,157 @@ import org.testng.annotations.Test;
  * writeReplace/readResolve methods.
  */
 public class FinalFieldReplaceResolveSerializerTest extends ForyTestBase {
+
+  @Data
+  @AllArgsConstructor
+  public static final class ResolvedKey implements Serializable, KeyValue {
+    private final String code;
+
+    private Object readResolve() {
+      return this;
+    }
+  }
+
+  @Data
+  @AllArgsConstructor
+  public static class ResolvedKeyHolder implements Serializable {
+    private final ResolvedKey key;
+  }
+
+  public interface KeyValue {
+    String getCode();
+  }
+
+  @Data
+  @AllArgsConstructor
+  public static class DeclaredKeyHolder {
+    @ForyField(dynamic = ForyField.Dynamic.FALSE)
+    private final KeyValue key;
+  }
+
+  @Test(dataProvider = "twoBoolOptions")
+  public void testFinalFieldSerializationOrder(boolean codegen, boolean referenceTracking) {
+    ResolvedKeyHolder holder = new ResolvedKeyHolder(new ResolvedKey("field"));
+    Fory fresh = replacementFory(codegen, referenceTracking, false);
+    byte[] holderFirst = fresh.serialize(holder);
+
+    Fory warmed = replacementFory(codegen, referenceTracking, false);
+    warmed.serialize(new ResolvedKey("standalone"));
+    byte[] keyFirst = warmed.serialize(holder);
+
+    assertEquals(keyFirst, holderFirst);
+    assertEquals(
+        replacementFory(codegen, referenceTracking, false).deserialize(holderFirst), holder);
+    assertEquals(replacementFory(codegen, referenceTracking, false).deserialize(keyFirst), holder);
+    assertEquals(fresh.deserialize(keyFirst), holder);
+    assertEquals(warmed.deserialize(holderFirst), holder);
+  }
+
+  @Test(dataProvider = "twoBoolOptions")
+  public void testRootSerializationAfterFinalField(boolean codegen, boolean referenceTracking) {
+    ResolvedKey key = new ResolvedKey("standalone");
+    byte[] expected = replacementFory(codegen, referenceTracking, false).serialize(key);
+    Fory fory = replacementFory(codegen, referenceTracking, false);
+    fory.serialize(new ResolvedKeyHolder(new ResolvedKey("field")));
+    byte[] actual = fory.serialize(key);
+
+    assertEquals(actual, expected);
+    assertEquals(replacementFory(codegen, referenceTracking, false).deserialize(actual), key);
+    assertEquals(fory.deserialize(actual), key);
+  }
+
+  @Test(dataProvider = "referenceTrackingConfig")
+  public void testFinalFieldCodegenParity(boolean referenceTracking) {
+    ResolvedKeyHolder holder = new ResolvedKeyHolder(new ResolvedKey("field"));
+    Fory generated = replacementFory(true, referenceTracking, false);
+    byte[] expected = generated.serialize(holder);
+    Fory interpreted = replacementFory(false, referenceTracking, false);
+    assertEquals(interpreted.serialize(holder), expected);
+    assertEquals(interpreted.deserialize(expected), holder);
+
+    Fory async = replacementFory(true, referenceTracking, true);
+    byte[] beforeCompilation = async.serialize(holder);
+    async.ensureSerializersCompiled();
+    byte[] afterCompilation = async.serialize(holder);
+    assertEquals(beforeCompilation, expected);
+    assertEquals(afterCompilation, expected);
+    assertEquals(generated.deserialize(beforeCompilation), holder);
+    assertEquals(generated.deserialize(afterCompilation), holder);
+    ResolvedKey key = new ResolvedKey("standalone");
+    assertEquals(async.serialize(key), generated.serialize(key));
+  }
+
+  @Test(dataProvider = "twoBoolOptions")
+  public void testFinalFieldCustomSerializer(boolean codegen, boolean referenceTracking) {
+    Fory fory = replacementFory(codegen, referenceTracking, false);
+    Serializer<ResolvedKey> serializer =
+        new Serializer<ResolvedKey>(fory.getConfig(), ResolvedKey.class) {
+          @Override
+          public void write(WriteContext writeContext, ResolvedKey value) {
+            writeContext.writeString(value.code);
+          }
+
+          @Override
+          public ResolvedKey read(ReadContext readContext) {
+            return new ResolvedKey(readContext.readString() + "-custom");
+          }
+        };
+    fory.registerSerializer(ResolvedKey.class, serializer);
+    ResolvedKeyHolder holder = new ResolvedKeyHolder(new ResolvedKey("field"));
+    assertEquals(
+        fory.deserialize(fory.serialize(holder)),
+        new ResolvedKeyHolder(new ResolvedKey("field-custom")));
+    assertSame(fory.getTypeResolver().getSerializer(ResolvedKey.class), serializer);
+  }
+
+  @Test(dataProvider = "referenceTrackingConfig")
+  public void testInheritedSerializerOrder(boolean referenceTracking) {
+    ResolvedKey key = new ResolvedKey("field");
+    ResolvedKeyHolder holder = new ResolvedKeyHolder(key);
+    Fory fresh = replacementFory(false, referenceTracking, false);
+    fresh.registerSerializer(KeyValue.class, keyValueSerializer(fresh));
+    byte[] holderFirst = fresh.serialize(holder);
+
+    Fory warmed = replacementFory(false, referenceTracking, false);
+    warmed.registerSerializer(KeyValue.class, keyValueSerializer(warmed));
+    warmed.serialize(key);
+    byte[] keyFirst = warmed.serialize(holder);
+
+    assertEquals(holderFirst, keyFirst);
+    assertEquals(fresh.deserialize(keyFirst), holder);
+    assertEquals(warmed.deserialize(holderFirst), holder);
+  }
+
+  @Test(dataProvider = "referenceTrackingConfig")
+  public void testDeclaredInterfaceSerializer(boolean referenceTracking) {
+    Fory fory = replacementFory(false, referenceTracking, false);
+    fory.registerSerializer(KeyValue.class, keyValueSerializer(fory));
+    DeclaredKeyHolder holder = new DeclaredKeyHolder(new ResolvedKey("field"));
+    assertEquals(fory.deserialize(fory.serialize(holder)), holder);
+  }
+
+  private static Serializer<KeyValue> keyValueSerializer(Fory fory) {
+    return new Serializer<KeyValue>(fory.getConfig(), KeyValue.class) {
+      @Override
+      public void write(WriteContext writeContext, KeyValue value) {
+        writeContext.writeString(value.getCode());
+      }
+
+      @Override
+      public KeyValue read(ReadContext readContext) {
+        return new ResolvedKey(readContext.readString());
+      }
+    };
+  }
+
+  private static Fory replacementFory(
+      boolean codegen, boolean referenceTracking, boolean asyncCompilation) {
+    return builder()
+        .withCodegen(codegen)
+        .withRefTracking(referenceTracking)
+        .withAsyncCompilation(asyncCompilation)
+        .build();
+  }
 
   @Data
   public static class CustomReplaceClass1 implements Serializable {
