@@ -367,3 +367,41 @@ def test_dataclass_serialize():
         assert fory.loads(fory.dumps(cls.g))(10) == 100
         # serialize global class static method
         assert fory.loads(fory.dumps(cls.h))(10) == 100
+
+
+def test_staticmethod_and_classmethod_descriptors():
+    def scale(x):
+        return x * 3
+
+    def make_pair(cls, x):
+        return (cls.__name__, x)
+
+    for ref in (False, True):
+        for compatible in (False, True):
+            fory = Fory(xlang=False, ref=ref, strict=False, compatible=compatible)
+            sm = fory.deserialize(fory.serialize(staticmethod(scale)))
+            assert isinstance(sm, staticmethod)
+            assert sm.__func__(4) == 12
+
+            cm = fory.deserialize(fory.serialize(classmethod(make_pair)))
+            assert isinstance(cm, classmethod)
+            assert cm.__get__(None, int)(5) == ("int", 5)
+
+    for compatible in (False, True):
+        fory = Fory(xlang=False, ref=True, strict=False, compatible=compatible)
+
+        class LocalWithStatic:
+            @staticmethod
+            def add(a, b):
+                return a + b
+
+            @staticmethod
+            def self_cls():
+                return LocalWithStatic
+
+        restored = fory.deserialize(fory.serialize(LocalWithStatic))
+        assert isinstance(restored.__dict__["add"], staticmethod)
+        assert restored.add(2, 5) == 7
+        assert restored().add(3, 4) == 7
+        assert restored.self_cls() is restored
+        assert restored().self_cls() is restored
