@@ -22,6 +22,8 @@ package org.apache.fory.codegen;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
+import static org.testng.Assert.assertNull;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
 
@@ -29,19 +31,29 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URLClassLoader;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import org.apache.fory.Fory;
 import org.apache.fory.TestUtils;
 import org.apache.fory.builder.ObjectCodecBuilder;
 import org.apache.fory.collection.MultiKeyWeakMap;
+import org.apache.fory.reflect.ReflectionUtils;
 import org.apache.fory.test.bean.Foo;
 import org.apache.fory.util.ClassLoaderUtils;
 import org.apache.fory.util.ClassLoaderUtils.ByteArrayClassLoader;
@@ -71,6 +83,8 @@ public class CodeGeneratorTest {
 
   private static WeakHashMap<ClassLoader, DelayedRef<CodeGenerator>> sharedCodeGenerator;
   private static MultiKeyWeakMap<DelayedRef<CodeGenerator>> sharedCodeGenerator2;
+  private static ReentrantLock compileGraphLock;
+  private static Map<Thread, CompileState> blockedCompiles;
 
   static {
     try {
@@ -80,6 +94,12 @@ public class CodeGeneratorTest {
       Field field2 = CodeGenerator.class.getDeclaredField("sharedCodeGenerator2");
       field2.setAccessible(true);
       sharedCodeGenerator2 = (MultiKeyWeakMap) field2.get(null);
+      Field field3 = CodeGenerator.class.getDeclaredField("compileGraphLock");
+      field3.setAccessible(true);
+      compileGraphLock = (ReentrantLock) field3.get(null);
+      Field field4 = CodeGenerator.class.getDeclaredField("blockedCompiles");
+      field4.setAccessible(true);
+      blockedCompiles = (Map) field4.get(null);
     } catch (IllegalAccessException | NoSuchFieldException e) {
       throw new RuntimeException(e);
     }
@@ -277,5 +297,287 @@ public class CodeGeneratorTest {
         "HELLO", classLoader.loadClass("demo.pkg1.A").getMethod("main").invoke(null));
     ClassLoader classLoader2 = codeGenerator.compile(unit1, unit2);
     Assert.assertSame(classLoader, classLoader2);
+  }
+
+  @Test
+  public void testNestedCompileCycle() throws Exception {
+    // Each thread holds the lock of its own unit while generating its code, and the code
+    // generation compiles the other thread's unit, as a codec builder compiles field codecs.
+    CodeGenerator generator = new CodeGenerator(getClass().getClassLoader());
+    String pkg = "demo.cycle2";
+    CyclicBarrier barrier = new CyclicBarrier(2);
+    compileConcurrently(
+        generator,
+        nestingUnit(generator, pkg, "A", "B", barrier),
+        nestingUnit(generator, pkg, "B", "A", barrier));
+  }
+
+  @Test
+  public void testNestedCompileCycleThreeThreads() throws Exception {
+    CodeGenerator generator = new CodeGenerator(getClass().getClassLoader());
+    String pkg = "demo.cycle3";
+    CyclicBarrier barrier = new CyclicBarrier(3);
+    compileConcurrently(
+        generator,
+        nestingUnit(generator, pkg, "A", "B", barrier),
+        nestingUnit(generator, pkg, "B", "C", barrier),
+        nestingUnit(generator, pkg, "C", "A", barrier));
+  }
+
+  @Test
+  public void testNestedCompileCycleTwoGenerators() throws Exception {
+    // Classes of two class loaders that refer to each other are compiled by two generators.
+    CodeGenerator first = new CodeGenerator(getClass().getClassLoader());
+    CodeGenerator second = new CodeGenerator(getClass().getClassLoader());
+    String pkg = "demo.cycle2gen";
+    CyclicBarrier barrier = new CyclicBarrier(2);
+    ExecutorService executor = Executors.newFixedThreadPool(2, CodeGeneratorTest::daemonThread);
+    try {
+      Future<ClassLoader> a =
+          executor.submit(() -> first.compile(nestingUnit(second, pkg, "A", "B", barrier)));
+      Future<ClassLoader> b =
+          executor.submit(() -> second.compile(nestingUnit(first, pkg, "B", "A", barrier)));
+      try {
+        assertLoads(a.get(30, TimeUnit.SECONDS), first, pkg + ".A");
+        assertLoads(b.get(30, TimeUnit.SECONDS), second, pkg + ".B");
+      } catch (TimeoutException e) {
+        throw new AssertionError("Nested compiles in different threads deadlocked", e);
+      }
+      assertNoCompileLockOwner(first);
+      assertNoCompileLockOwner(second);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testNestedCompileWait() throws Exception {
+    CodeGenerator generator = new CodeGenerator(getClass().getClassLoader());
+    String pkg = "demo.shared";
+    AtomicInteger sharedCodeGenerations = new AtomicInteger();
+    CountDownLatch sharedStarted = new CountDownLatch(1);
+    CountDownLatch releaseShared = new CountDownLatch(1);
+    CompileUnit shared =
+        new CompileUnit(
+            pkg,
+            "Shared",
+            () -> {
+              sharedCodeGenerations.incrementAndGet();
+              sharedStarted.countDown();
+              await(releaseShared);
+              return emptyClassCode(pkg, "Shared");
+            });
+    CompileUnit sharedCopy =
+        new CompileUnit(
+            pkg,
+            "Shared",
+            () -> {
+              sharedCodeGenerations.incrementAndGet();
+              return emptyClassCode(pkg, "Shared");
+            });
+    CompileUnit first = nestingUnit(generator, pkg, "First", shared);
+    CompileUnit second = nestingUnit(generator, pkg, "Second", sharedCopy);
+    ExecutorService executor = Executors.newFixedThreadPool(2, CodeGeneratorTest::daemonThread);
+    try {
+      Future<ClassLoader> firstResult = executor.submit(() -> generator.compile(first));
+      await(sharedStarted);
+      AtomicReference<Thread> secondThread = new AtomicReference<>();
+      Future<ClassLoader> secondResult =
+          executor.submit(
+              () -> {
+                secondThread.set(Thread.currentThread());
+                return generator.compile(second);
+              });
+      // The second thread must wait for the first one to finish `Shared`, not compile it again.
+      awaitWaiting(secondThread);
+      assertFalse(secondResult.isDone());
+      releaseShared.countDown();
+      assertLoads(firstResult.get(30, TimeUnit.SECONDS), generator, pkg + ".First");
+      assertLoads(secondResult.get(30, TimeUnit.SECONDS), generator, pkg + ".Second");
+      assertEquals(sharedCodeGenerations.get(), 1);
+      assertNoCompileLockOwner(generator);
+    } finally {
+      releaseShared.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testCustomCallbackCompileWait() throws Exception {
+    CodeGenerator generator = new CodeGenerator(getClass().getClassLoader());
+    String pkg = "demo.callback";
+    AtomicInteger callbackCalls = new AtomicInteger();
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch release = new CountDownLatch(1);
+    CompileUnit unit =
+        new CompileUnit(
+            pkg,
+            "A",
+            () -> {
+              started.countDown();
+              await(release);
+              return emptyClassCode(pkg, "A");
+            });
+    ExecutorService executor = Executors.newFixedThreadPool(2, CodeGeneratorTest::daemonThread);
+    try {
+      Future<ClassLoader> first =
+          executor.submit(
+              () ->
+                  generator.compile(
+                      Collections.singletonList(unit),
+                      state -> {
+                        callbackCalls.incrementAndGet();
+                        state.lock.lock();
+                      }));
+      await(started);
+      AtomicReference<Thread> secondThread = new AtomicReference<>();
+      Future<ClassLoader> second =
+          executor.submit(
+              () -> {
+                secondThread.set(Thread.currentThread());
+                return generator.compile(new CompileUnit(pkg, "A", emptyClassCode(pkg, "A")));
+              });
+      awaitWaiting(secondThread);
+      assertFalse(second.isDone());
+      release.countDown();
+      assertLoads(first.get(30, TimeUnit.SECONDS), generator, pkg + ".A");
+      assertLoads(second.get(30, TimeUnit.SECONDS), generator, pkg + ".A");
+      assertEquals(callbackCalls.get(), 1);
+      assertNoCompileLockOwner(generator);
+    } finally {
+      release.countDown();
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void testReentrantCompile() throws Exception {
+    CodeGenerator generator = new CodeGenerator(getClass().getClassLoader());
+    String pkg = "demo.reentrant";
+    AtomicReference<Thread> ownerAfterNestedCompile = new AtomicReference<>();
+    CompileUnit unit =
+        new CompileUnit(
+            pkg,
+            "A",
+            () -> {
+              generator.compile(new CompileUnit(pkg, "A", emptyClassCode(pkg, "A")));
+              ownerAfterNestedCompile.set(compileState(generator, pkg + ".A").owner);
+              return emptyClassCode(pkg, "A");
+            });
+    assertLoads(generator.compile(unit), generator, pkg + ".A");
+    assertSame(ownerAfterNestedCompile.get(), Thread.currentThread());
+    assertNoCompileLockOwner(generator);
+  }
+
+  private static CompileState compileState(CodeGenerator generator, String className) {
+    return compileStates(generator).get(className);
+  }
+
+  private static Map<String, CompileState> compileStates(CodeGenerator generator) {
+    return (Map<String, CompileState>)
+        ReflectionUtils.getObjectFieldValue(generator, "parallelCompileState");
+  }
+
+  /** Compile states must not keep threads once compilation is done. */
+  private static void assertNoCompileLockOwner(CodeGenerator generator) {
+    for (CompileState state : compileStates(generator).values()) {
+      assertNull(state.owner);
+      assertEquals(state.holdCount, 0);
+    }
+    compileGraphLock.lock();
+    try {
+      for (CompileState waited : blockedCompiles.values()) {
+        assertFalse(compileStates(generator).containsValue(waited));
+      }
+    } finally {
+      compileGraphLock.unlock();
+    }
+  }
+
+  private static String emptyClassCode(String pkg, String name) {
+    return "package " + pkg + ";\npublic class " + name + " {}";
+  }
+
+  /**
+   * Returns a unit whose code generation first compiles a unit of class {@code nested}. The barrier
+   * makes every thread hold its own unit's lock before any of them compiles the nested one.
+   */
+  private static CompileUnit nestingUnit(
+      CodeGenerator generator, String pkg, String name, String nested, CyclicBarrier barrier) {
+    return new CompileUnit(
+        pkg,
+        name,
+        () -> {
+          try {
+            barrier.await(30, TimeUnit.SECONDS);
+          } catch (Exception e) {
+            throw new RuntimeException(e);
+          }
+          generator.compile(new CompileUnit(pkg, nested, emptyClassCode(pkg, nested)));
+          return emptyClassCode(pkg, name);
+        });
+  }
+
+  private static CompileUnit nestingUnit(
+      CodeGenerator generator, String pkg, String name, CompileUnit nested) {
+    return new CompileUnit(
+        pkg,
+        name,
+        () -> {
+          generator.compile(nested);
+          return emptyClassCode(pkg, name);
+        });
+  }
+
+  private static void compileConcurrently(CodeGenerator generator, CompileUnit... units)
+      throws Exception {
+    ExecutorService executor =
+        Executors.newFixedThreadPool(units.length, CodeGeneratorTest::daemonThread);
+    try {
+      List<Future<ClassLoader>> results = new ArrayList<>();
+      for (CompileUnit unit : units) {
+        results.add(executor.submit(() -> generator.compile(unit)));
+      }
+      for (int i = 0; i < units.length; i++) {
+        ClassLoader loader;
+        try {
+          loader = results.get(i).get(30, TimeUnit.SECONDS);
+        } catch (TimeoutException e) {
+          throw new AssertionError("Nested compiles in different threads deadlocked", e);
+        }
+        assertLoads(loader, generator, units[i].getQualifiedClassName());
+      }
+      assertNoCompileLockOwner(generator);
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  private static void assertLoads(ClassLoader loader, CodeGenerator generator, String className)
+      throws ClassNotFoundException {
+    assertSame(
+        loader.loadClass(className), generator.getClassLoader().loadClass(className), className);
+  }
+
+  private static void await(CountDownLatch latch) {
+    try {
+      assertTrue(latch.await(30, TimeUnit.SECONDS));
+    } catch (InterruptedException e) {
+      throw new RuntimeException(e);
+    }
+  }
+
+  private static void awaitWaiting(AtomicReference<Thread> thread) throws InterruptedException {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+    while (thread.get() == null || thread.get().getState() != Thread.State.WAITING) {
+      assertTrue(System.nanoTime() < deadline, "compile did not wait");
+      Thread.sleep(1);
+    }
+  }
+
+  private static Thread daemonThread(Runnable runnable) {
+    Thread thread = new Thread(runnable);
+    thread.setDaemon(true);
+    return thread;
   }
 }

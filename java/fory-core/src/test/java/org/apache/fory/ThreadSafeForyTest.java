@@ -25,12 +25,19 @@ import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 
+import java.io.IOException;
+import java.io.ObjectInputStream;
+import java.io.ObjectOutputStream;
+import java.io.Serializable;
 import java.nio.ByteBuffer;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 import lombok.Data;
 import org.apache.fory.context.MetaReadContext;
@@ -637,6 +644,88 @@ public class ThreadSafeForyTest extends ForyTestBase {
     assertTrue(executorService.awaitTermination(30, TimeUnit.SECONDS));
     if (error.get() != null) {
       throw new AssertionError(error.get());
+    }
+  }
+
+  public static class CycleOwner {
+    public CyclePet pet;
+  }
+
+  public static class CyclePet {
+    public CycleOwner owner;
+  }
+
+  public static class StreamCycleOwner implements Serializable {
+    public StreamCyclePet pet;
+
+    private void writeObject(ObjectOutputStream out) throws IOException {
+      out.defaultWriteObject();
+    }
+
+    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+      in.defaultReadObject();
+    }
+  }
+
+  public static class StreamCyclePet implements Serializable {
+    public StreamCycleOwner owner;
+
+    private void writeObject(ObjectOutputStream out) throws IOException {
+      out.defaultWriteObject();
+    }
+
+    private void readObject(ObjectInputStream in) throws IOException, ClassNotFoundException {
+      in.defaultReadObject();
+    }
+  }
+
+  @Test
+  public void testConcurrentCyclicCodegen() throws Exception {
+    // Each thread generates the codec of one class, which compiles the codec of the other one.
+    ThreadSafeFory fory =
+        Fory.builder().withXlang(false).requireClassRegistration(false).buildThreadLocalFory();
+    assertConcurrentFirstRoundTrip(fory, new CycleOwner(), new CyclePet());
+  }
+
+  @Test
+  public void testConcurrentCyclicObjectStreamCodegen() throws Exception {
+    ThreadSafeFory fory =
+        Fory.builder().withXlang(false).requireClassRegistration(false).buildThreadSafeForyPool(2);
+    assertConcurrentFirstRoundTrip(fory, new StreamCycleOwner(), new StreamCyclePet());
+  }
+
+  private void assertConcurrentFirstRoundTrip(ThreadSafeFory fory, Object... values)
+      throws Exception {
+    // Daemon threads: deadlocked threads cannot be stopped and must not keep the JVM alive.
+    ExecutorService executorService =
+        Executors.newFixedThreadPool(
+            values.length,
+            runnable -> {
+              Thread thread = new Thread(runnable);
+              thread.setDaemon(true);
+              return thread;
+            });
+    try {
+      CyclicBarrier start = new CyclicBarrier(values.length);
+      Future<?>[] results = new Future<?>[values.length];
+      for (int i = 0; i < values.length; i++) {
+        Object value = values[i];
+        results[i] =
+            executorService.submit(
+                () -> {
+                  start.await();
+                  return fory.deserialize(fory.serialize(value));
+                });
+      }
+      for (int i = 0; i < values.length; i++) {
+        try {
+          assertEquals(results[i].get(30, TimeUnit.SECONDS).getClass(), values[i].getClass());
+        } catch (TimeoutException e) {
+          throw new AssertionError("Serialization did not finish, threads deadlocked", e);
+        }
+      }
+    } finally {
+      executorService.shutdownNow();
     }
   }
 }
