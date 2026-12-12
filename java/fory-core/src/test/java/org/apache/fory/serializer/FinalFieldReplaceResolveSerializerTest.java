@@ -36,6 +36,8 @@ import lombok.EqualsAndHashCode;
 import org.apache.fory.Fory;
 import org.apache.fory.ForyTestBase;
 import org.apache.fory.annotation.ForyField;
+import org.apache.fory.builder.Generated;
+import org.apache.fory.config.ForyBuilder;
 import org.apache.fory.context.ReadContext;
 import org.apache.fory.context.WriteContext;
 import org.testng.annotations.Ignore;
@@ -105,18 +107,32 @@ public class FinalFieldReplaceResolveSerializerTest extends ForyTestBase {
     assertEquals(fory.deserialize(actual), key);
   }
 
-  @Test(dataProvider = "referenceTrackingConfig")
-  public void testFinalFieldCodegenParity(boolean referenceTracking) {
+  @Test(dataProvider = "twoBoolOptions", timeOut = 60_000)
+  public void testFinalFieldCodegenParity(boolean referenceTracking, boolean registered)
+      throws InterruptedException {
+    ForyBuilder builder =
+        builder().withRefTracking(referenceTracking).requireClassRegistration(registered);
+    if (registered) {
+      builder.withModule(
+          fory -> {
+            fory.register(ResolvedKey.class, 100);
+            fory.register(ResolvedKeyHolder.class, 101);
+          });
+    }
     ResolvedKeyHolder holder = new ResolvedKeyHolder(new ResolvedKey("field"));
-    Fory generated = replacementFory(true, referenceTracking, false);
+    Fory generated = builder.withCodegen(true).withAsyncCompilation(false).build();
     byte[] expected = generated.serialize(holder);
-    Fory interpreted = replacementFory(false, referenceTracking, false);
+    Fory interpreted = builder.withCodegen(false).build();
     assertEquals(interpreted.serialize(holder), expected);
     assertEquals(interpreted.deserialize(expected), holder);
 
-    Fory async = replacementFory(true, referenceTracking, true);
+    Fory async = builder.withCodegen(true).withAsyncCompilation(true).build();
     byte[] beforeCompilation = async.serialize(holder);
-    async.ensureSerializersCompiled();
+    while (async.getJITContext().hasJITResult(ResolvedKeyHolder.class)) {
+      Thread.sleep(10);
+    }
+    assertTrue(async.getSerializer(ResolvedKeyHolder.class) instanceof Generated);
+    assertEquals(async.deserialize(beforeCompilation), holder);
     byte[] afterCompilation = async.serialize(holder);
     assertEquals(beforeCompilation, expected);
     assertEquals(afterCompilation, expected);

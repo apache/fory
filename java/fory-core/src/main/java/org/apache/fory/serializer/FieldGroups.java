@@ -44,6 +44,7 @@ import org.apache.fory.type.DispatchId;
 import org.apache.fory.type.GenericType;
 import org.apache.fory.type.TypeAnnotationUtils;
 import org.apache.fory.type.TypeUtils;
+import org.apache.fory.type.Types;
 import org.apache.fory.util.StringUtils;
 
 public class FieldGroups {
@@ -215,9 +216,11 @@ public class FieldGroups {
               && resolver.isCollectionDescriptor(d);
       if (resolver.isMonomorphic(descriptor)) {
         TypeInfo resolvedTypeInfo = resolver.getTypeInfo(type);
+        // Generated fields use the canonical codec, including its class token, for EXT types.
         if (!resolver.isShareMeta()
             && !resolver.isCompatible()
-            && resolvedTypeInfo.getSerializer() instanceof ReplaceResolveSerializer) {
+            && resolvedTypeInfo.getSerializer() instanceof ReplaceResolveSerializer
+            && !Types.isExtType(resolvedTypeInfo.getTypeId())) {
           // The field codec omits class metadata; root values must retain the resolver's codec.
           ClassResolver classResolver = (ClassResolver) resolver;
           typeInfo =
