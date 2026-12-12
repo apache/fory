@@ -24,6 +24,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
 import java.util.stream.Collectors;
+import org.apache.fory.platform.GraalvmSupport;
 import org.apache.fory.context.ReadContext;
 import org.apache.fory.context.RefReader;
 import org.apache.fory.context.RefWriter;
@@ -136,6 +137,9 @@ public final class ObjectSerializer<T> extends AbstractObjectSerializer<T> {
     }
     FieldGroups fieldGroups = FieldGroups.buildFieldInfos(typeResolver, grouper);
     allFields = fieldGroups.allFields;
+    if (GraalvmSupport.isGraalBuildTime()) {
+      setFieldInfos(allFields);
+    }
   }
 
   @Override

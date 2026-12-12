@@ -1247,6 +1247,10 @@ public abstract class AbstractObjectSerializer<T> extends Serializer<T> {
     return copyFieldValue(copyContext, fieldAccessor.getObject(targetObject), typeId);
   }
 
+  void setFieldInfos(SerializationFieldInfo[] fieldInfos) {
+    this.fieldInfos = fieldInfos;
+  }
+
   private SerializationFieldInfo[] buildFieldsInfo() {
     List<Descriptor> descriptors = new ArrayList<>();
     if (RecordUtils.isRecord(type)) {
