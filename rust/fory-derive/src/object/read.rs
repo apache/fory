@@ -242,16 +242,11 @@ pub fn gen_read() -> TokenStream {
             // read fields; parent fields, collection/map backing storage, and
             // Box/Rc/Arc/dynamic-box owners account for the storage they own.
             if context.is_compatible() {
-                let type_info = if read_type_info {
-                    // Compatible structural mapping must retain unregistered remote TypeMeta.
-                    // A registered harness must own this concrete target before resolver state is
-                    // published; only an unregistered structural stub may be mapped or skipped.
-                    fory_core::serializer::struct_::read_compatible_type_info::<Self>(context)?
+                if read_type_info {
+                    fory_core::serializer::struct_::read_compatible_struct::<Self>(context)
                 } else {
-                    let provider_type_id = ::std::any::TypeId::of::<Self>();
-                    context.get_provider_type_info(&provider_type_id)?
-                };
-                <Self as fory_core::StructSerializer>::read_compatible(context, &type_info)
+                    <Self as fory_core::Serializer>::read_data(context)
+                }
             } else {
                 if read_type_info {
                     <Self as fory_core::Serializer>::read_type_info(context)?;
@@ -282,7 +277,10 @@ pub fn gen_read_with_type_info() -> TokenStream {
                 context.ref_reader.reserve_ref_id();
             }
             if context.is_compatible() {
-                <Self as fory_core::StructSerializer>::read_compatible(context, type_info)
+                fory_core::serializer::struct_::read_compatible_with_type_info::<Self>(
+                    context,
+                    type_info,
+                )
             } else {
                 <Self as fory_core::Serializer>::read_data(context)
             }
@@ -446,17 +444,10 @@ pub(crate) fn gen_read_compatible_target(
         }
     };
 
-    let variant_field_remap = if let Some(variant) = variant_ident {
-        let variant_name = variant.to_string();
+    let variant_field_remap = if let Some(_variant) = variant_ident {
         let meta_type = variant_meta_type.expect("variant metadata type is required");
-        let variant_name_lit = syn::LitStr::new(&variant_name, proc_macro2::Span::call_site());
         quote! {
-            let local_variant_type_info = context
-                .get_type_resolver()
-                .get_provider_type_info(&::std::any::TypeId::of::<#meta_type>())
-                .map_err(|_| fory_core::Error::type_error(
-                    concat!("Local enum variant metadata not found for ", #variant_name_lit)
-                ))?;
+            let local_variant_type_info = context.get_or_init_variant_type_info::<#meta_type>()?;
             let local_variant_type_meta = local_variant_type_info.get_type_meta();
             let local_fields = local_variant_type_meta.get_field_infos();
         }
@@ -466,22 +457,19 @@ pub(crate) fn gen_read_compatible_target(
 
     let fields_binding = if variant_ident.is_some() {
         quote! {
-            #variant_field_remap
             let mut remapped_fields: ::std::vec::Vec<fory_core::meta::FieldInfo>;
-            let fields = if remote_meta.get_namespace().original.as_str()
-                == local_variant_type_meta.get_namespace().original.as_str()
+            let fields = if !remote_meta.is_unbound()
+                && remote_meta.get_namespace().original.as_str()
+                    == local_variant_type_meta.get_namespace().original.as_str()
                 && remote_meta.get_type_name().original.as_str()
                     == local_variant_type_meta.get_type_name().original.as_str()
             {
-                // Same-name variant TypeMeta is resolved by the synthetic variant TypeInfo during
-                // parsing, so matched_field_id already contains local dispatch while field_id
-                // still preserves wire identity. Reuse that owner result instead of rebuilding the
-                // same matching maps and compatibility decisions here.
+                // Same-name registered variant TypeMeta is resolved by the synthetic variant
+                // TypeInfo during parsing, so matched_field_id already contains local dispatch.
                 remote_meta.get_field_infos()
             } else {
-                // Compatible enums match variants by tag first. If that tag now names a different
-                // local variant, the remote synthetic variant TypeMeta could not be classified by
-                // name during parsing, so the selected local variant owns the field remap here.
+                // UNBOUND or renamed/unmatched variant TypeMeta must be remapped against the
+                // selected local variant's fields.
                 remapped_fields = remote_meta.get_field_infos().clone();
                 fory_core::meta::match_remote_fields(local_fields, &mut remapped_fields)?;
                 &remapped_fields
@@ -498,7 +486,7 @@ pub(crate) fn gen_read_compatible_target(
         quote! {
             let remote_meta = type_info.get_type_meta_ref();
             let remote_type_hash = remote_meta.get_hash();
-            #fields_binding
+            #variant_field_remap
             if remote_type_hash == local_variant_type_meta.get_hash() {
                 // The payload is still only the variant fields. Reading the whole enum data here
                 // would consume field bytes as a fresh enum tag, so exact variant schemas use the
@@ -506,6 +494,7 @@ pub(crate) fn gen_read_compatible_target(
                 #(#same_schema_read_ts)*
                 return #same_schema_construction;
             }
+            #fields_binding
         }
     } else {
         quote! {

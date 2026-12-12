@@ -18,7 +18,7 @@
  */
 
 import { CodecBuilder } from "./builder";
-import { RefFlags, TypeId } from "../type";
+import { RefFlags, TypeId, TypeIdentityKind } from "../type";
 import { Scope } from "./scope";
 import { TypeInfo } from "../typeInfo";
 import { refTrackingUnableTypeId, TypeMeta } from "../meta/TypeMeta";
@@ -194,6 +194,7 @@ export abstract class BaseSerializerGenerator implements SerializerGenerator {
       typeId !== TypeId.NONE &&
       !TypeId.structType(typeId!) &&
       typeId !== TypeId.EXT &&
+      typeId !== TypeId.TYPED_EXT &&
       typeId !== TypeId.NAMED_EXT
     );
   }
@@ -321,11 +322,15 @@ export abstract class BaseSerializerGenerator implements SerializerGenerator {
         : ", localTypeMeta, localTypeMetaSymbol, checkedTypeMetaSerializerSymbol, checkedTypeMetaWireTypeIdSymbol";
     const serializerDeclaration = localTypeMeta === undefined ? "" : "let serializer;";
     const serializerAssignment = localTypeMeta === undefined ? "return" : "serializer =";
+    const bindCheckedTypeMetaSerializer =
+      localTypeMeta !== undefined && localTypeMeta.getIdentityKind() !== TypeIdentityKind.UNBOUND;
     const serializerReturn =
       localTypeMeta === undefined
         ? ""
-        : `localTypeMeta[checkedTypeMetaSerializerSymbol] = serializer;
-           return serializer;`;
+        : bindCheckedTypeMetaSerializer
+          ? `localTypeMeta[checkedTypeMetaSerializerSymbol] = serializer;
+             return serializer;`
+          : `return serializer;`;
     const localTypeMetaProperty =
       localTypeMeta === undefined
         ? ""

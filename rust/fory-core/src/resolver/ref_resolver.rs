@@ -126,7 +126,7 @@ pub struct RefWriter {
     next_ref_id: u32,
 }
 
-type UpdateCallback = Box<dyn FnOnce(&RefReader)>;
+type UpdateCallback = Box<dyn FnOnce(&RefReader) -> Result<(), Error>>;
 
 impl RefWriter {
     /// Creates a new RefWriter instance.
@@ -417,11 +417,21 @@ impl RefReader {
     /// This should be called after deserialization completes to update any weak pointers
     /// that referenced objects which were not yet available during deserialization.
     #[inline(always)]
-    pub fn resolve_callbacks(&mut self) {
+    pub fn resolve_callbacks(&mut self) -> Result<(), Error> {
+        if self.callbacks.is_empty() {
+            return Ok(());
+        }
+        self.resolve_callbacks_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_callbacks_slow(&mut self) -> Result<(), Error> {
         let callbacks = std::mem::take(&mut self.callbacks);
         for callback in callbacks {
-            callback(self);
+            callback(self)?;
         }
+        Ok(())
     }
 
     /// Clear all stored references and callbacks.
@@ -429,7 +439,6 @@ impl RefReader {
     /// This is useful for reusing the RefReader for multiple deserialization operations.
     #[inline(always)]
     pub fn reset(&mut self) {
-        self.resolve_callbacks();
         self.refs.clear();
         self.callbacks.clear();
     }

@@ -323,7 +323,9 @@ func fieldHasNonPrimitiveSerializer(field *FieldInfo) bool {
 	// temporal/decimal/binary values have their own layout, and named user types
 	// carry type metadata.
 	switch TypeId(field.Meta.TypeId) {
-	case ENUM, DURATION, DATE, TIMESTAMP, DECIMAL, BINARY, NAMED_STRUCT, NAMED_COMPATIBLE_STRUCT, NAMED_EXT:
+	case ENUM, TYPED_ENUM, NAMED_ENUM, DURATION, DATE, TIMESTAMP, DECIMAL, BINARY,
+		STRUCT, TYPED_STRUCT, NAMED_STRUCT, COMPATIBLE_STRUCT,
+		EXT, TYPED_EXT, NAMED_EXT, UNION, TYPED_UNION, NAMED_UNION:
 		return true
 	default:
 		return false
@@ -335,8 +337,7 @@ func isEnumField(field *FieldInfo) bool {
 	if field.Serializer == nil {
 		return false
 	}
-	internalTypeId := field.Meta.TypeId
-	return internalTypeId == ENUM
+	return isEnumTypeId(field.Meta.TypeId)
 }
 
 // getFieldCategory returns the category for sorting remainingFields:
@@ -486,9 +487,11 @@ func isInternalTypeWithoutTypeMeta(t reflect.Type) bool {
 }
 
 var (
-	unionMarkerType = reflect.TypeOf((*UnionMarker)(nil)).Elem()
-	unionGetterType = reflect.TypeOf((*UnionGetter)(nil)).Elem()
-	unionSetterType = reflect.TypeOf((*UnionSetter)(nil)).Elem()
+	enumMarkerType      = reflect.TypeOf((*EnumMarker)(nil)).Elem()
+	unionMarkerType     = reflect.TypeOf((*UnionMarker)(nil)).Elem()
+	unionGetterType     = reflect.TypeOf((*UnionGetter)(nil)).Elem()
+	unionSetterType     = reflect.TypeOf((*UnionSetter)(nil)).Elem()
+	unionDescriptorType = reflect.TypeOf((*UnionDescriptor)(nil)).Elem()
 )
 
 // isUnionType checks if a type implements the union accessors.
@@ -560,8 +563,8 @@ func isStructFieldType(spec *TypeSpec) bool {
 	typeId := spec.TypeId()
 	// Check base type IDs that need type info (struct and ext, NOT enum)
 	switch TypeId(typeId) {
-	case STRUCT, NAMED_STRUCT, COMPATIBLE_STRUCT, NAMED_COMPATIBLE_STRUCT,
-		EXT, NAMED_EXT:
+	case STRUCT, TYPED_STRUCT, NAMED_STRUCT, COMPATIBLE_STRUCT,
+		EXT, TYPED_EXT, NAMED_EXT:
 		return true
 	}
 	return false
@@ -711,15 +714,10 @@ func appendTypeSpecFingerprint(sb *strings.Builder, spec *TypeSpec, includeRef b
 }
 
 func fingerprintTypeID(typeID TypeId) TypeId {
-	switch typeID {
-	case ENUM, NAMED_ENUM,
-		STRUCT, COMPATIBLE_STRUCT, NAMED_STRUCT, NAMED_COMPATIBLE_STRUCT,
-		EXT, NAMED_EXT,
-		UNION, TYPED_UNION, NAMED_UNION:
+	if isUserDefinedType(typeID) {
 		return UNKNOWN
-	default:
-		return typeID
 	}
+	return typeID
 }
 
 // Field sorting helpers
@@ -997,6 +995,23 @@ func elementTypesCompatible(actual, expected reflect.Type) bool {
 	return false
 }
 
+func isBuiltinPrimitiveElem(t reflect.Type) bool {
+	return t.PkgPath() == "" || t == float16Type || t == bfloat16Type
+}
+
+// isUnregisteredEnumType reports whether t is a user-defined numeric type explicitly marked
+// as a Fory enum via EnumMarker. Ordinary named integer types such as `type Balance int64`
+// are not enums and preserve their underlying scalar integer encoding and full value range.
+func isUnregisteredEnumType(t reflect.Type) bool {
+	if t == nil || t.PkgPath() == "" || t == durationType || t == float16Type || t == bfloat16Type {
+		return false
+	}
+	if !isNumericKind(t.Kind()) {
+		return false
+	}
+	return t.Implements(enumMarkerType) || reflect.PtrTo(t).Implements(enumMarkerType)
+}
+
 // typeIdFromKind derives a TypeId from a reflect.Type's kind
 // This is used when the type is not registered in typesInfo
 // Note: Uses VARINT32/VARINT64/VAR_UINT32/VAR_UINT64 to match Java xlang mode and Rust
@@ -1012,6 +1027,9 @@ func typeIdFromKind(type_ reflect.Type) TypeId {
 	}
 	if type_ == decimalType {
 		return DECIMAL
+	}
+	if isUnregisteredEnumType(type_) {
+		return ENUM
 	}
 	switch type_.Kind() {
 	case reflect.Bool:
@@ -1039,8 +1057,12 @@ func typeIdFromKind(type_ reflect.Type) TypeId {
 	case reflect.String:
 		return STRING
 	case reflect.Slice:
+		elem := type_.Elem()
+		if !isBuiltinPrimitiveElem(elem) {
+			return LIST
+		}
 		// For slices, return the appropriate primitive array type ID based on element type
-		elemKind := type_.Elem().Kind()
+		elemKind := elem.Kind()
 		switch elemKind {
 		case reflect.Bool:
 			return BOOL_ARRAY
@@ -1051,10 +1073,10 @@ func typeIdFromKind(type_ reflect.Type) TypeId {
 		case reflect.Int16:
 			return INT16_ARRAY
 		case reflect.Uint16:
-			if type_.Elem() == float16Type {
+			if elem == float16Type {
 				return FLOAT16_ARRAY
 			}
-			if type_.Elem() == bfloat16Type {
+			if elem == bfloat16Type {
 				return BFLOAT16_ARRAY
 			}
 			return UINT16_ARRAY
@@ -1075,8 +1097,12 @@ func typeIdFromKind(type_ reflect.Type) TypeId {
 			return LIST
 		}
 	case reflect.Array:
+		elem := type_.Elem()
+		if !isBuiltinPrimitiveElem(elem) {
+			return LIST
+		}
 		// For arrays, return the appropriate primitive array type ID based on element type
-		elemKind := type_.Elem().Kind()
+		elemKind := elem.Kind()
 		switch elemKind {
 		case reflect.Bool:
 			return BOOL_ARRAY
@@ -1087,10 +1113,10 @@ func typeIdFromKind(type_ reflect.Type) TypeId {
 		case reflect.Int16:
 			return INT16_ARRAY
 		case reflect.Uint16:
-			if type_.Elem() == float16Type {
+			if elem == float16Type {
 				return FLOAT16_ARRAY
 			}
-			if type_.Elem() == bfloat16Type {
+			if elem == bfloat16Type {
 				return BFLOAT16_ARRAY
 			}
 			return UINT16_ARRAY
@@ -1117,7 +1143,7 @@ func typeIdFromKind(type_ reflect.Type) TypeId {
 		}
 		return MAP
 	case reflect.Struct:
-		return NAMED_STRUCT
+		return STRUCT
 	case reflect.Ptr:
 		// For pointer types, get the type ID of the element type
 		return typeIdFromKind(type_.Elem())

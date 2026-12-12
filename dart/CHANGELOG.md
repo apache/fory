@@ -17,7 +17,7 @@ specific language governing permissions and limitations
 under the License.
 -->
 
-## 1.8.0-dev
+## 2.0.0-dev
 
 - Continue Dart workspace development after the 1.7.8 release.
 

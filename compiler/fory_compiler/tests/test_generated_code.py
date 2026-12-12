@@ -1673,7 +1673,7 @@ def test_go_bfloat16_generation():
     content = next(iter(files.values()))
 
     # Check imports
-    assert 'bfloat16 "github.com/apache/fory/go/fory/bfloat16"' in content
+    assert 'bfloat16 "github.com/apache/fory/go/fory/v2/bfloat16"' in content
 
     # Check fields
     assert '\tVal bfloat16.BFloat16 `fory:"id=1"`' in content

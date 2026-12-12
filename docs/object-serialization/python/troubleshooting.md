@@ -46,25 +46,51 @@ print(pyfory.ENABLE_FORY_CYTHON_SERIALIZATION)  # Should be True
 
 ### Cross-Language Compatibility Issues
 
+Pass the expected `target_type` on readers when both sides know the schema:
+
 ```python
-# Use explicit type registration with consistent naming
+f = pyfory.Fory(xlang=True)
+data = f.serialize(MyClass(...))
+result = f.deserialize(data, MyClass)
+```
+
+For untyped reads or polymorphic fields, register the same `name` or `type_id`
+on every language before the first root operation:
+
+```python
 f = pyfory.Fory(xlang=True)
 f.register(MyClass, name="com.package.MyClass")  # Use same name in all languages
 ```
 
 ### Circular Reference Errors or Duplicate Data
 
-Registered xlang schema objects and Python native objects both require reference tracking when
-object identity or cycles matter:
+Enable `ref=True` whenever object identity or cycles matter (in either xlang or Python native mode):
 
 ```python
-# Enable reference tracking for registered schema objects.
-f = pyfory.Fory(ref=True)
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Optional
+import pyfory
+
+@dataclass
+class Node:
+    name: str
+    next: Optional["Node"] = pyfory.field(default=None, ref=True, nullable=True)
+
+f = pyfory.Fory(xlang=True, ref=True)
+node = Node(name="root")
+node.next = node
+
+data = f.dumps(node)
+result = f.loads(data, Node)
+assert result.next is result
 ```
 
-For arbitrary Python object graphs with circular references, use Python native mode:
+For arbitrary non-dataclass Python object graphs with circular references, use Python native mode:
 
 ```python
+import pyfory
+
 f = pyfory.Fory(xlang=False, ref=True, strict=False)
 
 # Example with circular reference
@@ -85,44 +111,62 @@ assert result.next.next is result  # Circular reference preserved
 
 ### Schema Evolution Not Working
 
-```python
-# Keep compatible mode enabled. This is the default.
-f = pyfory.Fory()
+Keep compatible mode enabled (the default) and pass the evolved target class to `loads` / `deserialize`:
 
-# Version 1: Original class
+```python
+from dataclasses import dataclass
+import pyfory
+
+# Version 1: Writer schema
 @dataclass
-class User:
+class UserV1:
     name: str
     age: pyfory.Int32
 
-f.register(User, name="User")
-data = f.dumps(User("Alice", 30))
-
-# Version 2: Add new field (backward compatible)
+# Version 2: Reader schema with new field
 @dataclass
-class User:
+class UserV2:
     name: str
     age: pyfory.Int32
     email: str = "unknown@example.com"  # New field with default
 
-# Can still deserialize old data
-user = f.loads(data)
+writer = pyfory.Fory(xlang=True)
+data = writer.dumps(UserV1("Alice", 30))
+
+# Deserialize V1 payload directly into V2 without registration
+reader = pyfory.Fory(xlang=True)
+user = reader.loads(data, UserV2)
 print(user.email)  # "unknown@example.com"
 ```
 
 ### Type Registration Errors in Strict Mode
 
-```python
-# Register all custom types before serialization
-f = pyfory.Fory(strict=True)
+Plain `@dataclass` classes, `enum.Enum` subclasses, and typed containers do not
+require registration when you pass `target_type` to `deserialize` / `loads`:
 
-# Must register before use
+```python
+f = pyfory.Fory(strict=True)
+data = f.serialize(MyDataclass(...))
+obj = f.deserialize(data, MyDataclass)
+```
+
+For untyped reads (`deserialize(data)` without `target_type`), polymorphic
+fields, `typing.Union` dataclass fields, `pyfory.union.Union` subclasses,
+custom serializers, or non-dataclass classes, register every required type
+**before** the first `serialize` or `deserialize` call:
+
+```python
+f = pyfory.Fory(strict=True)
 f.register(MyClass, type_id=100)
 f.register(AnotherClass, type_id=101)
-
-# Or disable strict mode (NOT recommended for production)
-f = pyfory.Fory(strict=False)  # Use only in trusted environments
 ```
+
+### RuntimeError When Registering After First Use
+
+Calling `register`, `register_type`, `register_union`, or `register_serializer`
+after the first root `serialize` or `deserialize` call raises `RuntimeError`,
+even if that first operation failed. Complete all registrations right after
+constructing the `Fory` or `ThreadSafeFory` instance.
 
 ## Debug Mode
 
@@ -141,29 +185,29 @@ import pyfory  # Now uses pure Python implementation
 
 ## Error Handling
 
-Handle common serialization errors gracefully:
+Handle common serialization errors without mutating a frozen `Fory` instance
+(registration is permanently frozen once the first root operation starts):
 
 ```python
 import pyfory
-from pyfory.error import TypeUnregisteredError, TypeNotCompatibleError
+from pyfory.error import TypeNotCompatibleError, TypeUnregisteredError
 
 fory = pyfory.Fory(strict=True)
+# Register any polymorphic, custom-serializer, or non-dataclass types here before first use.
 
 try:
     data = fory.dumps(my_object)
 except TypeUnregisteredError as e:
-    print(f"Type not registered: {e}")
-    # Register the type and retry
-    fory.register(type(my_object), type_id=100)
-    data = fory.dumps(my_object)
-except Exception as e:
-    print(f"Serialization failed: {e}")
+    print(f"Type not registered before first use: {e}")
+    raise
 
 try:
-    obj = fory.loads(data)
+    # Pass target_type for declared-type deserialization without registration.
+    obj = fory.loads(data, User)
+except TypeUnregisteredError as e:
+    print(f"Target type required or type not registered: {e}")
 except TypeNotCompatibleError as e:
     print(f"Schema mismatch: {e}")
-    # Handle version mismatch
 except Exception as e:
     print(f"Deserialization failed: {e}")
 ```

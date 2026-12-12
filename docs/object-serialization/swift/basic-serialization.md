@@ -23,7 +23,7 @@ This page covers object graph serialization and core API usage in the default xl
 
 ## Object Graph Serialization
 
-Use `@ForyStruct`, `@ForyEnum`, or `@ForyUnion`, register types, then serialize and deserialize.
+Use `@ForyStruct`, `@ForyEnum`, or `@ForyUnion` and serialize directly with declared types—wire-identity registration is not required for typed reads.
 
 ```swift
 import Foundation
@@ -47,8 +47,6 @@ struct Person: Equatable {
 }
 
 let fory = Fory()
-try fory.register(Address.self, id: 100)
-try fory.register(Person.self, id: 101)
 
 let person = Person(
     id: 42,
@@ -62,6 +60,8 @@ let person = Person(
 
 let data = try fory.serialize(person)
 let decoded: Person = try fory.deserialize(data)
+// Or explicitly pass the target type:
+// let decoded = try fory.deserialize(data, as: Person.self)
 assert(decoded == person)
 ```
 
@@ -91,11 +91,9 @@ This implicit selection composes through generated fields and ordinary
 optionals, arrays, sets, and dictionaries. It also applies when an application
 intentionally gives an external type one retroactive self-target conformance.
 
-When a separate serializer targets the value, select it with `with`:
+When a separate serializer targets the value, select it with `with` (no registration is required for declared-type reads):
 
 ```swift
-try fory.register(UserSerializer.self, id: 200)
-
 let data = try fory.serialize(
     externalUser,
     with: UserSerializer.self
@@ -191,9 +189,9 @@ Fory Swift can exchange payloads with other Fory implementations using the xlang
 let fory = Fory()
 ```
 
-### Register Types with Shared Identity
+### Declared-Type Cross-Language Serialization
 
-#### ID-based registration
+When each peer serializes and deserializes with a concrete declared target type, no wire-identity registration is required:
 
 ```swift
 @ForyStruct
@@ -202,6 +200,18 @@ struct Order {
     var amount: Double = 0
 }
 
+let fory = Fory()
+let bytes = try fory.serialize(Order(id: 1, amount: 42.5))
+let decoded = try fory.deserialize(bytes, as: Order.self)
+```
+
+### Register Types for Dynamic or Untyped Cross-Peer Reads
+
+When any peer deserializes dynamically (`Any`, `AnyObject`, application protocols, `DynamicSerializer`, `@ForyUnknownCase` with dynamic user payloads, or untyped cross-peer reads), register the same ID or name across peers before the first root operation:
+
+#### ID-based registration
+
+```swift
 let fory = Fory()
 try fory.register(Order.self, id: 100)
 ```
@@ -214,10 +224,9 @@ try fory.register(Order.self, name: "com.example.Order")
 
 ### Xlang Rules
 
-- Keep type registration mapping consistent across languages
+- Prefer concrete declared target types on both peers; register consistent ID or name mappings across peers when dynamic or untyped reads are used
 - Keep compatible mode enabled when independently evolving schemas. Swift enables it by default.
-- Register all user-defined concrete targets used by dynamic fields and
-  application protocol values
+- Register all user-defined concrete targets used by dynamic fields (`Any`, `AnyObject`, `AnyHashable`), application protocol values, `DynamicSerializer`, and `@ForyUnknownCase` dynamic user payloads
 - Use an external structural serializer, a separate custom serializer, or one
   intentional retroactive self-target conformance for a type owned by another
   module
@@ -260,8 +269,11 @@ struct OrderSerializer {
     var amount: Double
 }
 
-try fory.register(OrderSerializer.self, id: 100)
+let bytes = try fory.serialize(order, with: OrderSerializer.self)
+let decoded = try fory.deserialize(bytes, with: OrderSerializer.self)
 ```
+
+Register `OrderSerializer.self` with a shared ID or name only when the target appears dynamically or in untyped cross-peer reads.
 
 Use `.with(...)` in field metadata and `with:` at a root. See
 [External-Type Serialization](external-types.md).
@@ -328,7 +340,6 @@ struct Person: Equatable {
 }
 
 let fory = Fory()
-fory.register(Person.self, id: 1)
 
 let person = Person(name: "chaokunyang", age: 28)
 let data = try fory.serialize(person)

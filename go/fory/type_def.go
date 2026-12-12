@@ -24,7 +24,7 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/apache/fory/go/fory/meta"
+	"github.com/apache/fory/go/fory/v2/meta"
 )
 
 const (
@@ -36,37 +36,45 @@ const (
 
 /*
 TypeDef represents a transportable value object containing type information and field definitions.
-typeDef are layout as following:
+Fory 2.0 TypeDef layout:
   - first 8 bytes: global header (52 bits metadata hash + 3 bits reserved + 1 bit compress flag + 8 bits meta size)
   - next 1 byte: kind header
-  - next variable bytes: type id (varint) or ns name + type name
-  - next variable bytes: field definitions (see below)
+  - bit7=1 (COMPATIBLE_STRUCT): [1][identity_kind:2 (00=UNBOUND, 01=BY_ID, 10=BY_NAME, 11=reserved)][num_fields:5]
+  - bit7=0 (identity-only NAMED_*): [0][000][kind_code:4 (0=NAMED_ENUM, 1=NAMED_STRUCT, 2=NAMED_EXT, 3=NAMED_UNION)]
+  - next variable bytes: omitted (UNBOUND), user_type_id varuint32 (BY_ID), or ns + type name (BY_NAME)
+  - next variable bytes: field definitions (only when bit7=1)
 */
 type TypeDef struct {
-	typeId uint32
+	typeId       uint32
+	identityKind IdentityKind
 	// User type ID is stored as unsigned uint32; 0xffffffff means unset.
 	userTypeId     uint32
 	nsName         *MetaStringBytes
 	typeName       *MetaStringBytes
 	compressed     bool
-	registerByName bool
 	fieldDefs      []FieldDef
 	encoded        []byte
+	headerHash     uint64
 	type_          reflect.Type
 	cachedTypeInfo *TypeInfo
+	skipTypeInfo   *TypeInfo
 }
 
-func NewTypeDef(typeId uint32, userTypeId uint32, nsName, typeName *MetaStringBytes, registerByName, compressed bool, fieldDefs []FieldDef) *TypeDef {
+func NewTypeDef(typeId uint32, identityKind IdentityKind, userTypeId uint32, nsName, typeName *MetaStringBytes, compressed bool, fieldDefs []FieldDef) *TypeDef {
 	return &TypeDef{
-		typeId:         typeId,
-		userTypeId:     userTypeId,
-		nsName:         nsName,
-		typeName:       typeName,
-		compressed:     compressed,
-		registerByName: registerByName,
-		fieldDefs:      fieldDefs,
-		encoded:        nil,
+		typeId:       typeId,
+		identityKind: identityKind,
+		userTypeId:   userTypeId,
+		nsName:       nsName,
+		typeName:     typeName,
+		compressed:   compressed,
+		fieldDefs:    fieldDefs,
+		encoded:      nil,
 	}
+}
+
+func (td *TypeDef) registerByName() bool {
+	return td.identityKind == IdentityByName
 }
 
 // String returns a string representation of TypeDef for debugging
@@ -96,8 +104,8 @@ func (td *TypeDef) String() string {
 	for i, fd := range td.fieldDefs {
 		fieldStrs[i] = fd.String()
 	}
-	return fmt.Sprintf("TypeDef{typeId=%d, userTypeId=%d, ns=%s, type=%s, registerByName=%v, compressed=%v, fields=[%s]}",
-		td.typeId, td.userTypeId, nsStr, typeStr, td.registerByName, td.compressed, strings.Join(fieldStrs, ", "))
+	return fmt.Sprintf("TypeDef{typeId=%d, identityKind=%d, userTypeId=%d, ns=%s, type=%s, compressed=%v, fields=[%s]}",
+		td.typeId, td.identityKind, td.userTypeId, nsStr, typeStr, td.compressed, strings.Join(fieldStrs, ", "))
 }
 
 // ComputeDiff computes the diff between this (decoded/remote) TypeDef and a local TypeDef.
@@ -217,7 +225,7 @@ func (td *TypeDef) buildTypeInfoWithResolver(resolver *TypeResolver) (TypeInfo, 
 	type_ := td.type_
 
 	var serializer Serializer
-	if !isStructTypeId(TypeId(td.typeId)) {
+	if TypeId(td.typeId) != COMPATIBLE_STRUCT {
 		if type_ != nil && resolver != nil {
 			var err error
 			serializer, err = resolver.getSerializerByType(type_, false)
@@ -233,13 +241,14 @@ func (td *TypeDef) buildTypeInfoWithResolver(resolver *TypeResolver) (TypeInfo, 
 		}
 	} else {
 		if type_ == nil {
-			// Unknown struct type - use skipStructSerializer to skip data
+			// Unknown or UNBOUND struct type - use skipStructSerializer for untargeted skip
 			serializer = &skipStructSerializer{
 				fieldDefs: td.fieldDefs,
 			}
 		} else {
-			// Known struct type - use structSerializer with fieldDefs
+			// Known registered struct type - use structSerializer with fieldDefs
 			structSer := newStructSerializerFromTypeDef(type_, "", td.fieldDefs)
+			structSer.typeID = td.typeId
 			structSer.userTypeID = td.userTypeId
 			// Eagerly initialize the struct serializer with pre-computed field metadata
 			if resolver != nil {
@@ -255,6 +264,8 @@ func (td *TypeDef) buildTypeInfoWithResolver(resolver *TypeResolver) (TypeInfo, 
 		Type:         type_,
 		TypeID:       td.typeId,
 		UserTypeID:   td.userTypeId,
+		IdentityKind: td.identityKind,
+		IsRegistered: type_ != nil && td.identityKind != IdentityUnbound,
 		Serializer:   serializer,
 		ValueBytes:   0,
 		PkgPathBytes: td.nsName,
@@ -278,6 +289,148 @@ func (td *TypeDef) getOrBuildTypeInfo(resolver *TypeResolver) (*TypeInfo, error)
 	}
 	td.cachedTypeInfo = &info
 	return td.cachedTypeInfo, nil
+}
+
+func (td *TypeDef) getSkipTypeInfo() *TypeInfo {
+	if td.skipTypeInfo != nil {
+		return td.skipTypeInfo
+	}
+	var ser Serializer
+	if TypeId(td.typeId) == COMPATIBLE_STRUCT {
+		ser = &skipStructSerializer{fieldDefs: td.fieldDefs}
+	}
+	td.skipTypeInfo = &TypeInfo{
+		Type:         nil,
+		TypeID:       td.typeId,
+		UserTypeID:   td.userTypeId,
+		IdentityKind: td.identityKind,
+		Serializer:   ser,
+		PkgPathBytes: td.nsName,
+		NameBytes:    td.typeName,
+		IsDynamic:    true,
+		TypeDef:      td,
+	}
+	return td.skipTypeInfo
+}
+
+func isIsomorphicStructLayout(adapted, local *structSerializer) bool {
+	if adapted.typeDefDiffers || len(adapted.fields) != len(local.fields) {
+		return false
+	}
+	for i := range adapted.fields {
+		if adapted.fields[i].Meta.FieldIndex != local.fields[i].Meta.FieldIndex {
+			return false
+		}
+	}
+	return true
+}
+
+// buildTypeInfoForTarget adapts this target-independent wire TypeDef to a concrete local target type.
+// It validates wire identity against any registered concrete owner and promotes isomorphic layouts
+// directly to the local canonical serializer.
+func (td *TypeDef) buildTypeInfoForTarget(resolver *TypeResolver, targetType reflect.Type) (*TypeInfo, error) {
+	if targetType == nil {
+		return td.getOrBuildTypeInfo(resolver)
+	}
+	for targetType.Kind() == reflect.Ptr {
+		targetType = targetType.Elem()
+	}
+	if td.identityKind != IdentityUnbound && td.type_ != nil && td.type_ != targetType {
+		return nil, DeserializationErrorf(
+			"wire concrete type %v does not match declared type %v", td.type_, targetType)
+	}
+	switch TypeId(td.typeId) {
+	case COMPATIBLE_STRUCT:
+		if targetType.Kind() != reflect.Struct || isUnionType(targetType) ||
+			targetType == dateType || targetType == timestampType || targetType == decimalType {
+			return nil, DeserializationErrorf("wire type COMPATIBLE_STRUCT cannot be materialized as %v", targetType)
+		}
+	case NAMED_STRUCT:
+		if targetType.Kind() != reflect.Struct || isUnionType(targetType) ||
+			targetType == dateType || targetType == timestampType || targetType == decimalType {
+			return nil, DeserializationErrorf("wire type NAMED_STRUCT cannot be materialized as %v", targetType)
+		}
+		if resolver != nil {
+			return resolver.getOrCreateLocalStructTypeInfo(targetType)
+		}
+		return nil, DeserializationErrorf("wire type NAMED_STRUCT cannot be materialized as %v", targetType)
+	case NAMED_ENUM:
+		if !isNumericKind(targetType.Kind()) {
+			return nil, DeserializationErrorf("wire type NAMED_ENUM cannot be materialized as %v", targetType)
+		}
+		if resolver != nil {
+			if localInfo := resolver.getTypeInfoByType(targetType); localInfo != nil &&
+				localInfo.Serializer != nil && isEnumTypeId(TypeId(localInfo.TypeID)) {
+				return localInfo, nil
+			}
+		}
+		return &TypeInfo{
+			Type:         targetType,
+			TypeID:       uint32(ENUM),
+			UserTypeID:   invalidUserTypeID,
+			IdentityKind: td.identityKind,
+			Serializer:   &enumSerializer{type_: targetType, typeID: uint32(ENUM)},
+			ValueBytes:   int(targetType.Size()),
+			TypeDef:      td,
+		}, nil
+	case NAMED_EXT:
+		if resolver != nil {
+			if localInfo := resolver.getTypeInfoByType(targetType); localInfo != nil &&
+				localInfo.Serializer != nil && isExtTypeId(TypeId(localInfo.TypeID)) {
+				return localInfo, nil
+			}
+		}
+		return nil, DeserializationErrorf("wire type NAMED_EXT cannot be materialized as %v", targetType)
+	case NAMED_UNION:
+		if resolver != nil {
+			if localInfo := resolver.getTypeInfoByType(targetType); localInfo != nil &&
+				localInfo.Serializer != nil && isUnionTypeId(TypeId(localInfo.TypeID)) {
+				return localInfo, nil
+			}
+			if localInfo, unionErr := resolver.getOrCreateLocalUnionTypeInfo(targetType); unionErr == nil && localInfo != nil {
+				return localInfo, nil
+			}
+		}
+		return nil, DeserializationErrorf("wire type NAMED_UNION cannot be materialized as %v", targetType)
+	default:
+		return nil, DeserializationErrorf("wire type %d cannot be materialized as %v", td.typeId, targetType)
+	}
+
+	structSer := newStructSerializerFromTypeDef(targetType, "", td.fieldDefs)
+	structSer.typeID = td.typeId
+	structSer.userTypeID = td.userTypeId
+	if resolver != nil {
+		if err := structSer.initialize(resolver); err != nil {
+			return nil, err
+		}
+	}
+
+	var finalSer Serializer = structSer
+	if resolver != nil && !structSer.typeDefDiffers {
+		if localInfo, err := resolver.getOrCreateLocalStructTypeInfo(targetType); err == nil && localInfo != nil {
+			if localSer, ok := localInfo.Serializer.(*structSerializer); ok {
+				if !localSer.initialized {
+					_ = localSer.initialize(resolver)
+				}
+				if localSer.initialized && isIsomorphicStructLayout(structSer, localSer) {
+					finalSer = localSer
+				}
+			}
+		}
+	}
+
+	return &TypeInfo{
+		Type:         targetType,
+		TypeID:       td.typeId,
+		UserTypeID:   td.userTypeId,
+		IdentityKind: td.identityKind,
+		IsRegistered: td.type_ != nil && td.identityKind != IdentityUnbound,
+		Serializer:   finalSer,
+		ValueBytes:   int(targetType.Size()),
+		PkgPathBytes: td.nsName,
+		NameBytes:    td.typeName,
+		TypeDef:      td,
+	}, nil
 }
 
 func readTypeDef(fory *Fory, buffer *ByteBuffer, header int64, err *Error) *TypeDef {
@@ -409,17 +562,19 @@ func buildTypeDef(fory *Fory, value reflect.Value) (*TypeDef, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to get type info for value %v: %w", value, err)
 	}
-	typeId := uint32(infoPtr.TypeID)
+	typeId := infoPtr.TypeID
 	var fieldDefs []FieldDef
-	if isStructTypeId(TypeId(typeId)) {
+	// Only COMPATIBLE_STRUCT carries field metadata on the wire; NAMED_STRUCT is identity-only (0 fields).
+	if TypeId(typeId) == COMPATIBLE_STRUCT {
 		fieldDefs, err = buildFieldDefs(fory, value)
 		if err != nil {
 			return nil, fmt.Errorf("failed to extract field infos: %w", err)
 		}
 	}
-	registerByName := IsNamespacedType(TypeId(typeId))
-	typeDef := NewTypeDef(typeId, infoPtr.UserTypeID, infoPtr.PkgPathBytes, infoPtr.NameBytes, registerByName, false, fieldDefs)
-	typeDef.type_ = value.Type()
+	typeDef := NewTypeDef(typeId, infoPtr.IdentityKind, infoPtr.UserTypeID, infoPtr.PkgPathBytes, infoPtr.NameBytes, false, fieldDefs)
+	if infoPtr.IdentityKind != IdentityUnbound {
+		typeDef.type_ = value.Type()
+	}
 
 	// encoding the typeDef, and save the encoded bytes
 	encoded, err := encodingTypeDef(fory.typeResolver, typeDef)
@@ -428,9 +583,16 @@ func buildTypeDef(fory *Fory, value reflect.Value) (*TypeDef, error) {
 	}
 
 	typeDef.encoded = encoded
-	// Keep locally built metadata linked to the registered type owner so warmed
-	// writes and exact-local reads reuse the canonical TypeDef and serializer.
-	typeDef.cachedTypeInfo = infoPtr
+	if h, ok := encodedTypeDefIdentity(encoded); ok {
+		typeDef.headerHash = h
+		infoPtr.localHeaderHash = h
+	}
+	// Keep registered locally built metadata linked to its concrete owner; UNBOUND wire TypeDefs
+	// must stay target-independent so dynamic any reads cannot materialize them and distinct
+	// structurally identical targets (e.g. Point2D/Vector2D) can share meta back-references.
+	if infoPtr.IdentityKind != IdentityUnbound {
+		typeDef.cachedTypeInfo = infoPtr
+	}
 	infoPtr.TypeDef = typeDef
 	if DebugOutputEnabled {
 		fmt.Printf("[Go TypeDef BUILT] %s\n", typeDef.String())
@@ -657,11 +819,11 @@ func newTypeSpecForTypeID(typeID TypeId) (*TypeSpec, error) {
 }
 
 const (
-	SmallNumFieldsThreshold = 31
-	RegisterByNameFlag      = 0b0010_0000
-	CompatibleTypeDefFlag   = 0b0100_0000
-	StructTypeDefFlag       = 0b1000_0000
-	FieldNameSizeThreshold  = 15
+	SmallNumFieldsThreshold  = 31
+	TypeDefFieldBearingFlag  = 0b1000_0000
+	TypeDefIdentityKindShift = 5
+	TypeDefIdentityKindMask  = 0b0110_0000
+	FieldNameSizeThreshold   = 15
 )
 
 // Field name encoding flags (2 bits in header)
@@ -792,8 +954,9 @@ func encodingTypeDef(typeResolver *TypeResolver, typeDef *TypeDef) ([]byte, erro
 		return nil, fmt.Errorf("failed to write meta header: %w", err)
 	}
 
-	if typeDef.registerByName {
-		// WriteData namespace and typename using simple format (NOT meta string format)
+	switch typeDef.identityKind {
+	case IdentityByName:
+		// Write namespace and typename using simple format (NOT meta string format)
 		// Simple format: 1 byte header (6 bits size | 2 bits encoding) + data bytes
 		if err := writeSimpleName(buffer, typeDef.nsName, typeResolver.namespaceEncoder); err != nil {
 			return nil, fmt.Errorf("failed to write namespace: %w", err)
@@ -801,19 +964,26 @@ func encodingTypeDef(typeResolver *TypeResolver, typeDef *TypeDef) ([]byte, erro
 		if err := writeSimpleTypeName(buffer, typeDef.typeName, typeResolver.typeNameEncoder); err != nil {
 			return nil, fmt.Errorf("failed to write typename: %w", err)
 		}
-	} else {
+	case IdentityByID:
 		if typeDef.userTypeId == invalidUserTypeID {
 			return nil, fmt.Errorf("missing user type ID for typeID %d", typeDef.typeId)
 		}
 		buffer.WriteVarUint32(typeDef.userTypeId)
+	case IdentityUnbound:
+		// No registration identity bytes on wire for UNBOUND COMPATIBLE_STRUCT.
+		if TypeId(typeDef.typeId) != COMPATIBLE_STRUCT {
+			return nil, fmt.Errorf("UNBOUND identity is only valid for COMPATIBLE_STRUCT TypeDef, got %d", typeDef.typeId)
+		}
+	default:
+		return nil, fmt.Errorf("invalid TypeDef identity kind %d", typeDef.identityKind)
 	}
 
-	if isStructTypeId(TypeId(typeDef.typeId)) {
+	if TypeId(typeDef.typeId) == COMPATIBLE_STRUCT {
 		if err := writeFieldDefs(typeResolver, buffer, typeDef.fieldDefs); err != nil {
 			return nil, fmt.Errorf("failed to write fields def: %w", err)
 		}
 	} else if len(typeDef.fieldDefs) != 0 {
-		return nil, fmt.Errorf("non-struct TypeDef %d cannot carry field metadata", typeDef.typeId)
+		return nil, fmt.Errorf("identity-only TypeDef %d cannot carry field metadata", typeDef.typeId)
 	}
 
 	result, err := prependGlobalHeader(buffer, false)
@@ -847,7 +1017,7 @@ func prependGlobalHeader(buffer *ByteBuffer, isCompressed bool) (*ByteBuffer, er
 	return result, nil
 }
 
-// writeMetaHeader writes the 1-byte meta header
+// writeMetaHeader writes the Fory 2.0 1-byte meta header
 func writeMetaHeader(buffer *ByteBuffer, typeDef *TypeDef) error {
 	offset := buffer.writerIndex
 	if err := buffer.WriteByte(0xFF); err != nil {
@@ -856,27 +1026,24 @@ func writeMetaHeader(buffer *ByteBuffer, typeDef *TypeDef) error {
 	fieldInfos := typeDef.fieldDefs
 	typeID := TypeId(typeDef.typeId)
 	var header int
-	if isStructTypeId(typeID) {
+	if typeID == COMPATIBLE_STRUCT {
+		if typeDef.identityKind > IdentityByName {
+			return fmt.Errorf("invalid TypeDef identity kind %d", typeDef.identityKind)
+		}
 		fieldCount := len(fieldInfos)
 		inlineFieldCount := fieldCount
 		if inlineFieldCount > SmallNumFieldsThreshold {
 			inlineFieldCount = SmallNumFieldsThreshold
 		}
-		header = StructTypeDefFlag | inlineFieldCount
-		if typeID == COMPATIBLE_STRUCT || typeID == NAMED_COMPATIBLE_STRUCT {
-			header |= CompatibleTypeDefFlag
-		}
+		header = TypeDefFieldBearingFlag | (int(typeDef.identityKind) << TypeDefIdentityKindShift) | inlineFieldCount
 		if fieldCount >= SmallNumFieldsThreshold {
 			buffer.WriteVarUint32(uint32(fieldCount - SmallNumFieldsThreshold))
 		}
-		if typeDef.registerByName {
-			header |= RegisterByNameFlag
-		}
 	} else {
 		if len(fieldInfos) != 0 {
-			return fmt.Errorf("non-struct TypeDef %d cannot carry field metadata", typeDef.typeId)
+			return fmt.Errorf("identity-only TypeDef %d cannot carry field metadata", typeDef.typeId)
 		}
-		kindCode, err := xlangNonStructKindCode(typeID)
+		kindCode, err := xlangIdentityOnlyKindCode(typeID)
 		if err != nil {
 			return err
 		}
@@ -887,41 +1054,33 @@ func writeMetaHeader(buffer *ByteBuffer, typeDef *TypeDef) error {
 	return nil
 }
 
-func xlangNonStructKindCode(typeID TypeId) (int, error) {
+func xlangIdentityOnlyKindCode(typeID TypeId) (int, error) {
 	switch typeID {
-	case ENUM:
-		return 0, nil
 	case NAMED_ENUM:
+		return 0, nil
+	case NAMED_STRUCT:
 		return 1, nil
-	case EXT:
-		return 2, nil
 	case NAMED_EXT:
-		return 3, nil
-	case TYPED_UNION:
-		return 4, nil
+		return 2, nil
 	case NAMED_UNION:
-		return 5, nil
+		return 3, nil
 	default:
-		return 0, fmt.Errorf("unsupported TypeDef kind %d", typeID)
+		return 0, fmt.Errorf("unsupported identity-only TypeDef kind %d", typeID)
 	}
 }
 
-func xlangNonStructTypeID(kindCode int) (TypeId, error) {
+func xlangIdentityOnlyTypeID(kindCode int) (TypeId, error) {
 	switch kindCode {
 	case 0:
-		return ENUM, nil
-	case 1:
 		return NAMED_ENUM, nil
+	case 1:
+		return NAMED_STRUCT, nil
 	case 2:
-		return EXT, nil
-	case 3:
 		return NAMED_EXT, nil
-	case 4:
-		return TYPED_UNION, nil
-	case 5:
+	case 3:
 		return NAMED_UNION, nil
 	default:
-		return UNKNOWN, fmt.Errorf("unsupported TypeDef kind code %d", kindCode)
+		return UNKNOWN, fmt.Errorf("unsupported identity-only TypeDef kind code %d", kindCode)
 	}
 }
 
@@ -1053,19 +1212,23 @@ func decodeTypeDef(fory *Fory, buffer *ByteBuffer, header int64) (*TypeDef, erro
 	metaBuffer := NewByteBuffer(encodedMeta)
 	var metaErr Error
 
-	// ReadData 1-byte meta header
+	// Read 1-byte Fory 2.0 meta header
 	metaHeaderByte := metaBuffer.ReadByte(&metaErr)
-	isStruct := (metaHeaderByte & StructTypeDefFlag) != 0
+	isFieldBearing := (metaHeaderByte & TypeDefFieldBearingFlag) != 0
 	fieldCount := 0
-	registeredByName := false
+	identityKind := IdentityUnbound
 
-	// ReadData name or type ID according to the registerByName flag
+	// Read name or type ID according to identity kind
 	var typeId uint32
 	userTypeId := invalidUserTypeID
 	var nsBytes, nameBytes *MetaStringBytes
 	var type_ reflect.Type
-	if isStruct {
-		registeredByName = (metaHeaderByte & RegisterByNameFlag) != 0
+	if isFieldBearing {
+		rawIK := (metaHeaderByte & TypeDefIdentityKindMask) >> TypeDefIdentityKindShift
+		if rawIK == 3 {
+			return nil, fmt.Errorf("reserved TypeDef identity kind 3")
+		}
+		identityKind = IdentityKind(rawIK)
 		fieldCount = int(metaHeaderByte & SmallNumFieldsThreshold)
 		if fieldCount == SmallNumFieldsThreshold {
 			extra := metaBuffer.ReadVarUint32(&metaErr)
@@ -1087,33 +1250,23 @@ func decodeTypeDef(fory *Fory, buffer *ByteBuffer, header int64) (*TypeDef, erro
 		if fieldCount > metaBuffer.remaining() {
 			return nil, fmt.Errorf("type metadata field count exceeds available buffer size")
 		}
-		if registeredByName {
-			if (metaHeaderByte & CompatibleTypeDefFlag) != 0 {
-				typeId = uint32(NAMED_COMPATIBLE_STRUCT)
-			} else {
-				typeId = uint32(NAMED_STRUCT)
-			}
-		} else if (metaHeaderByte & CompatibleTypeDefFlag) != 0 {
-			typeId = uint32(COMPATIBLE_STRUCT)
-		} else {
-			typeId = uint32(STRUCT)
-		}
+		typeId = uint32(COMPATIBLE_STRUCT)
 	} else {
 		if (metaHeaderByte & 0b0111_0000) != 0 {
 			return nil, fmt.Errorf("invalid TypeDef kind header")
 		}
-		kindType, err := xlangNonStructTypeID(int(metaHeaderByte & 0b1111))
+		kindType, err := xlangIdentityOnlyTypeID(int(metaHeaderByte & 0b1111))
 		if err != nil {
 			return nil, err
 		}
 		typeId = uint32(kindType)
-		registeredByName = IsNamespacedType(kindType)
+		identityKind = IdentityByName
 	}
-	if registeredByName {
-		// ReadData namespace and type name for namespaced types
+	switch identityKind {
+	case IdentityByName:
+		// Read namespace and type name for namespaced types
 		// NOTE: TypeDefs use simple name format, not meta string format with dynamic IDs
 		// Format: 1 byte header (6 bits size | 2 bits encoding flags) + data bytes
-		// ReadData namespace
 		nsHeader := int(metaBuffer.ReadInt8(&metaErr)) & 0xff
 		nsEncodingFlags := nsHeader & 0b11 // 2 bits for encoding
 		nsSize := nsHeader >> 2            // 6 bits for size
@@ -1148,8 +1301,7 @@ func decodeTypeDef(fory *Fory, buffer *ByteBuffer, header int64) (*TypeDef, erro
 			return nil, fmt.Errorf("failed to read namespace data: %w", err)
 		}
 
-		// ReadData typename
-		// Format: 1 byte header (6 bits size | 2 bits encoding flags) + data bytes
+		// Read typename
 		typeHeader := int(metaBuffer.ReadInt8(&metaErr)) & 0xff
 		typeEncodingFlags := typeHeader & 0b11 // 2 bits for encoding
 		typeSize := typeHeader >> 2            // 6 bits for size
@@ -1186,8 +1338,6 @@ func decodeTypeDef(fory *Fory, buffer *ByteBuffer, header int64) (*TypeDef, erro
 			return nil, fmt.Errorf("failed to read typename data: %w", err)
 		}
 
-		// Create MetaStringBytes directly from the read data
-		// Compute hash for namespace
 		nsHash := ComputeMetaStringHash(nsData, nsEncoding)
 		nsBytes = &MetaStringBytes{
 			Data:     nsData,
@@ -1195,7 +1345,6 @@ func decodeTypeDef(fory *Fory, buffer *ByteBuffer, header int64) (*TypeDef, erro
 			Hashcode: nsHash,
 		}
 
-		// Compute hash for typename
 		typeHash := ComputeMetaStringHash(typeData, typeEncoding)
 		nameBytes = &MetaStringBytes{
 			Data:     typeData,
@@ -1230,8 +1379,6 @@ func decodeTypeDef(fory *Fory, buffer *ByteBuffer, header int64) (*TypeDef, erro
 			}
 		}
 		if exists {
-			// TypeDef is always for value types, but nsTypeToTypeInfo may have pointer type
-			// if pointer type was registered after value type. Normalize to value type.
 			type_ = info.Type
 			if type_.Kind() == reflect.Ptr {
 				type_ = type_.Elem()
@@ -1243,23 +1390,25 @@ func decodeTypeDef(fory *Fory, buffer *ByteBuffer, header int64) (*TypeDef, erro
 		} else {
 			type_ = nil
 		}
-	} else {
+	case IdentityByID:
 		userTypeId = metaBuffer.ReadVarUint32(&metaErr)
 		if info, exists := fory.typeResolver.userTypeIdToTypeInfo[userTypeId]; exists {
 			if uint32(info.TypeID) != typeId {
 				return nil, fmt.Errorf("TypeDef kind does not match registered type metadata")
 			}
 			type_ = info.Type
-		} else if info, exists := fory.typeResolver.typeIDToTypeInfo[typeId]; exists {
-			type_ = info.Type
-		}
-		if type_ == nil {
-			// Type not registered - will be built from field definitions
+			if type_.Kind() == reflect.Ptr {
+				type_ = type_.Elem()
+			}
+		} else {
 			type_ = nil
 		}
+	case IdentityUnbound:
+		// L1 target-independence: UNBOUND TypeDefs carry no wire identity and bind no concrete local type.
+		type_ = nil
 	}
 
-	// ReadData fields information
+	// Read fields information
 	fieldInfos := make([]FieldDef, fieldCount)
 	var fieldTagIDs map[int32]struct{}
 	for i := 0; i < fieldCount; i++ {
@@ -1281,8 +1430,8 @@ func decodeTypeDef(fory *Fory, buffer *ByteBuffer, header int64) (*TypeDef, erro
 	if metaErr.HasError() {
 		return nil, metaErr.TakeError()
 	}
-	if !isStruct && len(fieldInfos) != 0 {
-		return nil, fmt.Errorf("non-struct TypeDef cannot carry field metadata")
+	if !isFieldBearing && len(fieldInfos) != 0 {
+		return nil, fmt.Errorf("identity-only TypeDef cannot carry field metadata")
 	}
 	if remaining := metaBuffer.remaining(); remaining != 0 {
 		return nil, fmt.Errorf("TypeDef metadata body has %d trailing bytes", remaining)
@@ -1294,8 +1443,9 @@ func decodeTypeDef(fory *Fory, buffer *ByteBuffer, header int64) (*TypeDef, erro
 	encoded := buildTypeDefEncoded(globalHeader, metaSizeBits, extraMetaSize, encodedMeta)
 
 	// Create TypeDef
-	typeDef := NewTypeDef(typeId, userTypeId, nsBytes, nameBytes, registeredByName, isCompressed, fieldInfos)
+	typeDef := NewTypeDef(typeId, identityKind, userTypeId, nsBytes, nameBytes, isCompressed, fieldInfos)
 	typeDef.encoded = encoded
+	typeDef.headerHash = typeDefIdentity(globalHeader)
 	typeDef.type_ = type_
 
 	if DebugOutputEnabled {

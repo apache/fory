@@ -21,12 +21,14 @@ use std::collections::HashMap;
 use std::mem;
 
 use crate::error::Error;
-use crate::meta::MetaString;
+use crate::meta::{IdentityKind, MetaString};
 use crate::resolver::meta_resolver::{MetaReaderResolver, MetaWriterResolver};
 use crate::resolver::meta_string_resolver::{MetaStringReaderResolver, MetaStringWriterResolver};
+use crate::resolver::type_resolver::NO_USER_TYPE_ID;
 use crate::resolver::{RefReader, RefWriter};
 use crate::resolver::{TypeInfo, TypeResolver};
-use crate::serializer::StructSerializer;
+use crate::serializer::enum_::NamedEnumVariantMetaTrait;
+use crate::serializer::{Serializer, StructSerializer};
 use crate::type_id as types;
 use crate::TypeId;
 use std::rc::Rc;
@@ -244,44 +246,77 @@ impl<'a> WriteContext<'a> {
             .write_type_meta(&mut self.writer, type_id, &self.type_resolver)
     }
 
-    /// Write generated struct type info without Rust TypeId hash lookups.
+    /// Write type meta for a native compatible named enum variant (registered or unregistered).
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn write_variant_type_meta<V: NamedEnumVariantMetaTrait>(&mut self) -> Result<(), Error> {
+        let type_info = self.type_resolver.get_or_init_variant_type_info::<V>()?;
+        self.meta_resolver
+            .write_resolved_type_meta(&mut self.writer, &type_info)
+    }
+
+    /// Write generated struct/enum/union type info without Rust TypeId hash lookups.
+    /// Supports both registered and unregistered (UNBOUND) targets via O(1) local slots.
     #[inline(always)]
     pub fn write_struct_type_info<T: StructSerializer>(&mut self) -> Result<(), Error> {
-        let rust_type_id = std::any::TypeId::of::<T>();
         let type_index = T::type_index();
-        let type_id = self.type_resolver.get_type_id_by_index(type_index)?;
-        match type_id {
-            TypeId::STRUCT | TypeId::ENUM | TypeId::EXT | TypeId::TYPED_UNION => {
-                self.writer.write_u8(type_id as u8);
-                let user_type_id = self
-                    .type_resolver
-                    .get_user_type_id_by_index(&rust_type_id, type_index)?;
-                self.writer.write_var_u32(user_type_id);
-            }
-            TypeId::COMPATIBLE_STRUCT | TypeId::NAMED_COMPATIBLE_STRUCT => {
-                self.writer.write_u8(type_id as u8);
-                self.meta_resolver.write_type_meta_fast(
-                    &mut self.writer,
-                    rust_type_id,
-                    type_index,
-                    &self.type_resolver,
-                )?;
-            }
-            TypeId::NAMED_ENUM | TypeId::NAMED_EXT | TypeId::NAMED_STRUCT | TypeId::NAMED_UNION
-                if self.is_share_meta() =>
-            {
-                self.writer.write_u8(type_id as u8);
-                self.meta_resolver.write_type_meta_fast(
-                    &mut self.writer,
-                    rust_type_id,
-                    type_index,
-                    &self.type_resolver,
-                )?;
-            }
-            _ => {
-                self.write_provider_type_info(type_id as u32, rust_type_id)?;
-            }
+        let slot = self.type_resolver.get_or_init_local_slot::<T>(type_index)?;
+        let type_id = slot.type_info.get_type_id();
+        self.writer.write_u8(type_id as u8);
+        if type_id == TypeId::COMPATIBLE_STRUCT {
+            self.meta_resolver.write_type_meta_by_index(
+                &mut self.writer,
+                type_index,
+                slot.type_info.as_ref(),
+            );
+            return Ok(());
         }
+        match type_id {
+            TypeId::TYPED_STRUCT | TypeId::TYPED_ENUM | TypeId::TYPED_EXT | TypeId::TYPED_UNION => {
+                self.writer.write_var_u32(slot.type_info.get_user_type_id());
+                Ok(())
+            }
+            TypeId::NAMED_STRUCT | TypeId::NAMED_ENUM | TypeId::NAMED_EXT | TypeId::NAMED_UNION => {
+                self.write_named_struct_type_info(type_index)
+            }
+            // UNBOUND non-compatible STRUCT / ENUM / EXT / UNION carry 1-byte type_id only.
+            _ => Ok(()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_named_struct_type_info(&mut self, type_index: u32) -> Result<(), Error> {
+        let share_meta = self.share_meta;
+        let slot = self.type_resolver.local_slot_ref(type_index);
+        if share_meta {
+            self.meta_resolver.write_type_meta_by_index(
+                &mut self.writer,
+                type_index,
+                slot.type_info.as_ref(),
+            );
+        } else {
+            let namespace = slot.type_info.get_namespace();
+            let type_name = slot.type_info.get_type_name();
+            self.write_meta_string_bytes(namespace)?;
+            self.write_meta_string_bytes(type_name)?;
+        }
+        Ok(())
+    }
+
+    /// Write custom EXT serializer type info (registered or UNBOUND).
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn write_ext_type_info<S: Serializer>(&mut self) -> Result<(), Error> {
+        if let Some(type_info) = self
+            .type_resolver
+            .get_registered_provider_type_info(&std::any::TypeId::of::<S>())
+            .cloned()
+        {
+            self.write_resolved_type_info(type_info.get_type_id() as u32, type_info)?;
+            return Ok(());
+        }
+        self.writer.write_u8(TypeId::EXT as u8);
         Ok(())
     }
 
@@ -322,11 +357,11 @@ impl<'a> WriteContext<'a> {
         self.writer.write_u8(wire_type_id as u8);
         // should be compiled to jump table generation
         match wire_type_id {
-            TypeId::ENUM | TypeId::STRUCT | TypeId::EXT | TypeId::TYPED_UNION => {
+            TypeId::TYPED_ENUM | TypeId::TYPED_STRUCT | TypeId::TYPED_EXT | TypeId::TYPED_UNION => {
                 let user_type_id = type_info.get_user_type_id();
                 self.writer.write_var_u32(user_type_id);
             }
-            TypeId::COMPATIBLE_STRUCT | TypeId::NAMED_COMPATIBLE_STRUCT => {
+            TypeId::COMPATIBLE_STRUCT => {
                 self.meta_resolver
                     .write_resolved_type_meta(&mut self.writer, &type_info)?;
             }
@@ -340,7 +375,7 @@ impl<'a> WriteContext<'a> {
                 }
             }
             _ => {
-                // default case: do nothing
+                // UNBOUND ENUM / STRUCT / EXT / UNION or internal types write type_id only.
             }
         }
         Ok(type_info)
@@ -562,6 +597,355 @@ impl<'a> ReadContext<'a> {
         self.read_any_type_info_with_expected(Some(&expected), true)
     }
 
+    /// Read compatible struct type metadata for concrete target `T` using its O(1) local slot.
+    ///
+    /// Returns `Ok(None)` when `T::read_data` can be invoked directly (L0 local hash hit, L2
+    /// isomorphic promotion, or non-evolving `STRUCT` / `TYPED_STRUCT` / `NAMED_STRUCT` wire frame).
+    /// Returns `Ok(Some(adapted))` when evolved field remapping via `T::read_compatible` is needed.
+    #[inline(always)]
+    pub(crate) fn read_compatible_struct_meta_for<T: StructSerializer>(
+        &mut self,
+    ) -> Result<Option<Rc<TypeInfo>>, Error> {
+        let type_index = T::type_index();
+        let _ = self.type_resolver.get_or_init_local_slot::<T>(type_index)?;
+        let wire_type_id = self.reader.read_u8()? as u32;
+        if wire_type_id == types::COMPATIBLE_STRUCT {
+            return self.meta_resolver.read_struct_meta_for_slot(
+                &mut self.reader,
+                &mut self.type_resolver,
+                &self.config,
+                type_index,
+            );
+        }
+        self.read_non_compatible_struct_after_type_id::<T>(type_index, wire_type_id)?;
+        Ok(None)
+    }
+
+    /// Adapt an already-read raw wire `TypeInfo` (for example from a tuple reading a homogeneous
+    /// list) to concrete target `T`, using `T`'s L2 local-slot cache.
+    #[inline(never)]
+    pub(crate) fn adapt_struct_meta_for<T: StructSerializer>(
+        &mut self,
+        wire_info: &Rc<TypeInfo>,
+    ) -> Result<Option<Rc<TypeInfo>>, Error> {
+        let type_index = T::type_index();
+        let _ = self.type_resolver.get_or_init_local_slot::<T>(type_index)?;
+        self.meta_resolver.adapt_struct_meta_for_slot(
+            wire_info,
+            &mut self.type_resolver,
+            &self.config,
+            type_index,
+        )
+    }
+
+    /// Read non-compatible struct type info for concrete target `T` (registered or unregistered).
+    #[inline(always)]
+    pub(crate) fn read_non_compatible_struct_type_info_for<T: StructSerializer>(
+        &mut self,
+    ) -> Result<(), Error> {
+        let type_index = T::type_index();
+        let _ = self.type_resolver.get_or_init_local_slot::<T>(type_index)?;
+        let wire_type_id = self.reader.read_u8()? as u32;
+        self.read_non_compatible_struct_after_type_id::<T>(type_index, wire_type_id)
+    }
+
+    #[inline(always)]
+    fn read_non_compatible_struct_after_type_id<T: StructSerializer>(
+        &mut self,
+        type_index: u32,
+        wire_type_id: u32,
+    ) -> Result<(), Error> {
+        match wire_type_id {
+            types::STRUCT => Ok(()),
+            types::TYPED_STRUCT => {
+                let remote_user_type_id = self.reader.read_var_u32()?;
+                let local_user_type_id = self
+                    .type_resolver
+                    .local_slot_ref(type_index)
+                    .type_info
+                    .get_user_type_id();
+                if local_user_type_id != NO_USER_TYPE_ID
+                    && remote_user_type_id == local_user_type_id
+                {
+                    return Ok(());
+                }
+                let local = self
+                    .type_resolver
+                    .local_slot_ref(type_index)
+                    .type_info
+                    .clone();
+                self.validate_typed_wire_identity(
+                    remote_user_type_id,
+                    T::metadata_target_type_id(),
+                    Some(&local),
+                    types::TYPED_STRUCT,
+                )
+            }
+            types::NAMED_STRUCT => {
+                let local = self
+                    .type_resolver
+                    .local_slot_ref(type_index)
+                    .type_info
+                    .clone();
+                self.read_and_validate_named_wire_identity(
+                    T::metadata_target_type_id(),
+                    Some(&local),
+                    types::NAMED_STRUCT,
+                )
+            }
+            _ => Err(Error::type_mismatch(
+                self.type_resolver
+                    .local_slot_ref(type_index)
+                    .type_info
+                    .get_type_id() as u32,
+                wire_type_id,
+            )),
+        }
+    }
+
+    /// Read enum or xlang-union type info for concrete target `T` (registered or unregistered).
+    #[inline(always)]
+    pub(crate) fn read_enum_type_info_for<T: StructSerializer>(&mut self) -> Result<(), Error> {
+        let type_index = T::type_index();
+        let _ = self.type_resolver.get_or_init_local_slot::<T>(type_index)?;
+        let wire_type_id = self.reader.read_u8()? as u32;
+        let is_xlang_union = self.is_xlang() && T::static_type_id() == TypeId::UNION;
+        let (unbound_id, typed_id, named_id) = if is_xlang_union {
+            (types::UNION, types::TYPED_UNION, types::NAMED_UNION)
+        } else {
+            (types::ENUM, types::TYPED_ENUM, types::NAMED_ENUM)
+        };
+        if wire_type_id == unbound_id {
+            return Ok(());
+        }
+        if wire_type_id == typed_id {
+            let remote_user_type_id = self.reader.read_var_u32()?;
+            let local_user_type_id = self
+                .type_resolver
+                .local_slot_ref(type_index)
+                .type_info
+                .get_user_type_id();
+            if local_user_type_id != NO_USER_TYPE_ID && remote_user_type_id == local_user_type_id {
+                return Ok(());
+            }
+            let local = self
+                .type_resolver
+                .local_slot_ref(type_index)
+                .type_info
+                .clone();
+            return self.validate_typed_wire_identity(
+                remote_user_type_id,
+                T::metadata_target_type_id(),
+                Some(&local),
+                typed_id,
+            );
+        }
+        if wire_type_id == named_id {
+            let local = self
+                .type_resolver
+                .local_slot_ref(type_index)
+                .type_info
+                .clone();
+            return self.read_and_validate_named_wire_identity(
+                T::metadata_target_type_id(),
+                Some(&local),
+                named_id,
+            );
+        }
+        Err(Error::type_mismatch(
+            self.type_resolver
+                .local_slot_ref(type_index)
+                .type_info
+                .get_type_id() as u32,
+            wire_type_id,
+        ))
+    }
+
+    /// Read custom EXT serializer type info for `S` (registered or unregistered).
+    #[inline(always)]
+    pub(crate) fn read_ext_type_info_for<S: Serializer>(&mut self) -> Result<(), Error> {
+        let wire_type_id = self.reader.read_u8()? as u32;
+        match wire_type_id {
+            types::EXT => Ok(()),
+            types::TYPED_EXT => {
+                let remote_user_type_id = self.reader.read_var_u32()?;
+                let local = self
+                    .type_resolver
+                    .get_registered_provider_type_info(&std::any::TypeId::of::<S>())
+                    .cloned();
+                if let Some(ref local_info) = local {
+                    let local_uid = local_info.get_user_type_id();
+                    if local_uid != NO_USER_TYPE_ID && local_uid == remote_user_type_id {
+                        return Ok(());
+                    }
+                }
+                self.validate_typed_wire_identity(
+                    remote_user_type_id,
+                    S::metadata_target_type_id(),
+                    local.as_ref(),
+                    types::TYPED_EXT,
+                )
+            }
+            types::NAMED_EXT => {
+                let local = self
+                    .type_resolver
+                    .get_registered_provider_type_info(&std::any::TypeId::of::<S>())
+                    .cloned();
+                self.read_and_validate_named_wire_identity(
+                    S::metadata_target_type_id(),
+                    local.as_ref(),
+                    types::NAMED_EXT,
+                )
+            }
+            _ => Err(Error::type_mismatch(types::EXT, wire_type_id)),
+        }
+    }
+
+    #[inline(never)]
+    fn validate_typed_wire_identity(
+        &self,
+        remote_user_type_id: u32,
+        expected_target: std::any::TypeId,
+        local: Option<&Rc<TypeInfo>>,
+        expected_wire_id: u32,
+    ) -> Result<(), Error> {
+        if let Some(local_info) = local {
+            let local_user_type_id = local_info.get_user_type_id();
+            if local_user_type_id != NO_USER_TYPE_ID && remote_user_type_id != local_user_type_id {
+                return Err(Error::type_error(format!(
+                    "User type id mismatch: local {} vs remote {}",
+                    local_user_type_id, remote_user_type_id
+                )));
+            }
+        }
+        if let Some(resolved) = self
+            .type_resolver
+            .get_user_type_info_by_id(remote_user_type_id)
+        {
+            let resolved_target = resolved.get_harness().target_type_id();
+            if resolved_target != Some(expected_target) {
+                return Err(Error::type_error(
+                    "resolved TypeInfo target does not match declared target",
+                ));
+            }
+            let resolved_tid = resolved.get_type_id() as u32;
+            let same_category = match expected_wire_id {
+                types::TYPED_STRUCT => types::is_struct_type_id(resolved_tid),
+                types::TYPED_ENUM => {
+                    matches!(
+                        resolved_tid,
+                        types::ENUM | types::TYPED_ENUM | types::NAMED_ENUM
+                    )
+                }
+                types::TYPED_UNION => matches!(
+                    resolved_tid,
+                    types::UNION | types::TYPED_UNION | types::NAMED_UNION
+                ),
+                types::TYPED_EXT => types::is_ext_type_id(resolved_tid),
+                _ => resolved_tid == expected_wire_id,
+            };
+            if !same_category {
+                return Err(Error::type_mismatch(expected_wire_id, resolved_tid));
+            }
+            return Ok(());
+        }
+        let local_registered =
+            local.is_some_and(|info| info.identity_kind() != IdentityKind::Unbound);
+        if !local_registered {
+            // Mixed mode: writer registered by ID, local reader is unregistered.
+            return Ok(());
+        }
+        Err(Error::type_error(format!(
+            "User type id mismatch: remote {} does not match local registration",
+            remote_user_type_id
+        )))
+    }
+
+    #[inline(never)]
+    fn read_and_validate_named_wire_identity(
+        &mut self,
+        expected_target: std::any::TypeId,
+        local: Option<&Rc<TypeInfo>>,
+        expected_named_id: u32,
+    ) -> Result<(), Error> {
+        let local_registered =
+            local.is_some_and(|info| info.identity_kind() != IdentityKind::Unbound);
+        if self.is_share_meta() {
+            let wire_info = match local {
+                Some(local_info) if local_info.identity_kind() == IdentityKind::ByName => {
+                    self.read_type_meta_for(local_info)?
+                }
+                _ => self.read_type_meta()?,
+            };
+            let wire_meta_id = wire_info.get_type_meta_ref().get_type_id();
+            let category_ok = if expected_named_id == types::NAMED_STRUCT {
+                types::is_struct_type_id(wire_meta_id)
+            } else {
+                wire_meta_id == expected_named_id
+            };
+            if !category_ok {
+                return Err(Error::type_mismatch(expected_named_id, wire_meta_id));
+            }
+            match wire_info.get_harness().target_type_id() {
+                Some(resolved) if resolved == expected_target => Ok(()),
+                Some(_) => Err(Error::type_error(
+                    "resolved TypeInfo target does not match declared target",
+                )),
+                None if !local_registered => Ok(()),
+                None => Err(Error::type_error(
+                    "resolved TypeInfo target does not match declared target",
+                )),
+            }
+        } else {
+            let namespace = self.read_meta_string()?.to_owned();
+            let type_name = self.read_meta_string()?.to_owned();
+            let rc_namespace = Rc::from(namespace.clone());
+            let rc_type_name = Rc::from(type_name.clone());
+            let resolved = self
+                .type_resolver
+                .get_type_info_by_meta_string_name(rc_namespace, rc_type_name)
+                .or_else(|| {
+                    self.type_resolver.get_type_info_by_name(
+                        namespace.original.as_str(),
+                        type_name.original.as_str(),
+                    )
+                });
+            match resolved {
+                Some(resolved_info) => {
+                    if resolved_info.get_harness().target_type_id() != Some(expected_target) {
+                        return Err(Error::type_error(
+                            "resolved TypeInfo target does not match declared target",
+                        ));
+                    }
+                    let resolved_tid = resolved_info.get_type_id() as u32;
+                    let category_ok = if expected_named_id == types::NAMED_STRUCT {
+                        types::is_struct_type_id(resolved_tid)
+                    } else {
+                        resolved_tid == expected_named_id
+                    };
+                    if !category_ok {
+                        return Err(Error::type_mismatch(expected_named_id, resolved_tid));
+                    }
+                    Ok(())
+                }
+                None if !local_registered => Ok(()),
+                None => Err(Error::type_error(format!(
+                    "Name harness not found: namespace='{}', type='{}'",
+                    namespace.original, type_name.original
+                ))),
+            }
+        }
+    }
+
+    /// Look up registered or lazy UNBOUND metadata for a native compatible named enum variant.
+    #[doc(hidden)]
+    #[inline(always)]
+    pub fn get_or_init_variant_type_info<V: NamedEnumVariantMetaTrait>(
+        &mut self,
+    ) -> Result<Rc<TypeInfo>, Error> {
+        self.type_resolver.get_or_init_variant_type_info::<V>()
+    }
+
     fn read_any_type_info_with_expected(
         &mut self,
         expected: Option<&Rc<TypeInfo>>,
@@ -570,13 +954,13 @@ impl<'a> ReadContext<'a> {
         let fory_type_id = self.reader.read_u8()? as u32;
         // should be compiled to jump table generation
         let type_info = match fory_type_id {
-            types::ENUM | types::STRUCT | types::EXT | types::TYPED_UNION => {
+            types::TYPED_ENUM | types::TYPED_STRUCT | types::TYPED_EXT | types::TYPED_UNION => {
                 let user_type_id = self.reader.read_var_u32()?;
                 self.type_resolver
                     .get_user_type_info_by_id(user_type_id)
                     .ok_or_else(|| Error::type_error("ID harness not found"))?
             }
-            types::COMPATIBLE_STRUCT | types::NAMED_COMPATIBLE_STRUCT => {
+            types::COMPATIBLE_STRUCT => {
                 // Read type meta inline using streaming protocol
                 return match expected {
                     Some(expected) if allow_structural_stub => {
@@ -599,6 +983,11 @@ impl<'a> ReadContext<'a> {
                 } else {
                     self.read_named_type_info()?
                 }
+            }
+            types::ENUM | types::STRUCT | types::EXT | types::UNION => {
+                return Err(Error::type_error(
+                    "unregistered UNBOUND type cannot be deserialized dynamically without a declared target",
+                ));
             }
             _ => self
                 .type_resolver

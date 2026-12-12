@@ -97,6 +97,13 @@ void skip_fields(ReadContext &ctx, const std::vector<FieldInfo> &field_infos) {
 }
 
 void skip_struct_data(ReadContext &ctx, const TypeInfo &type_info) {
+  const TypeId tid = static_cast<TypeId>(type_info.type_id);
+  if (tid == TypeId::STRUCT ||
+      (tid == TypeId::NAMED_STRUCT && !type_info.harness.valid())) {
+    ctx.set_error(Error::type_error(
+        "Cannot skip unregistered non-evolving struct without field metadata"));
+    return;
+  }
   if (!type_info.type_meta) {
     ctx.set_error(Error::type_error("TypeMeta not found for struct skip"));
     return;
@@ -467,10 +474,13 @@ void skip_struct(ReadContext &ctx, const FieldType &) {
   // optionally meta_index, followed by field values. We use the loaded
   // TypeMeta to skip all fields for the remote struct.
   //
-  // Type categories:
-  // - COMPATIBLE_STRUCT/NAMED_COMPATIBLE_STRUCT: type_id + meta_index + fields
-  // - NAMED_STRUCT in compatible mode: type_id + meta_index + fields
-  // - STRUCT: type_id + struct_version + fields (no meta_index)
+  // Fory 2.0 struct wire categories:
+  // - COMPATIBLE_STRUCT: type_id + meta_index + fields (UNBOUND, BY_ID,
+  // BY_NAME)
+  // - NAMED_STRUCT (meta_share=true): type_id + identity-only meta_index +
+  // fields
+  // - TYPED_STRUCT: type_id + user_type_id + fields
+  // - STRUCT: UNBOUND non-evolving (unskippable without schema)
 
   if (!ctx.is_compatible()) {
     ctx.set_error(Error::unsupported(
@@ -478,122 +488,30 @@ void skip_struct(ReadContext &ctx, const FieldType &) {
     return;
   }
 
-  // Read remote type_id
   uint32_t remote_type_id = ctx.read_uint8(ctx.error());
   if (FORY_PREDICT_FALSE(ctx.has_error())) {
     return;
   }
 
-  uint32_t user_type_id = 0;
-  switch (static_cast<TypeId>(remote_type_id)) {
-  case TypeId::ENUM:
-  case TypeId::STRUCT:
-  case TypeId::EXT:
-  case TypeId::TYPED_UNION:
-    user_type_id = ctx.read_var_uint32(ctx.error());
-    if (FORY_PREDICT_FALSE(ctx.has_error())) {
-      return;
-    }
-    break;
-  default:
-    break;
-  }
-  TypeId remote_tid = static_cast<TypeId>(remote_type_id);
-  bool has_user_type_id =
-      remote_tid == TypeId::ENUM || remote_tid == TypeId::STRUCT ||
-      remote_tid == TypeId::EXT || remote_tid == TypeId::TYPED_UNION;
-
+  const TypeId remote_tid = static_cast<TypeId>(remote_type_id);
   const TypeInfo *type_info = nullptr;
 
-  if (remote_tid == TypeId::COMPATIBLE_STRUCT ||
-      remote_tid == TypeId::NAMED_COMPATIBLE_STRUCT ||
-      remote_tid == TypeId::NAMED_STRUCT) {
-    // These types write TypeMeta inline using streaming protocol
-    auto type_info_res = ctx.read_type_meta();
-    if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
-      ctx.set_error(std::move(type_info_res).error());
-      return;
-    }
-    type_info = type_info_res.value();
-  } else {
-    // Plain STRUCT: look up by type_id, read struct_version if enabled
-    auto type_info_res =
-        has_user_type_id
-            ? ctx.type_resolver().get_user_type_info_by_id(remote_type_id,
-                                                           user_type_id)
-            : ctx.type_resolver().get_type_info_by_id(remote_type_id);
-    if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
-      ctx.set_error(std::move(type_info_res).error());
-      return;
-    }
-    type_info = type_info_res.value();
-
-    // STRUCT writes struct_version if class version checking is enabled
-    // For now we skip 4 bytes for the version hash
-    // TODO: make this conditional based on config
-    (void)ctx.read_int32(ctx.error());
-    if (FORY_PREDICT_FALSE(ctx.has_error())) {
-      return;
-    }
-  }
-
-  if (!type_info || !type_info->type_meta) {
-    ctx.set_error(
-        Error::type_error("TypeInfo or TypeMeta not found for struct skip"));
-    return;
-  }
-
-  skip_fields(ctx, type_info->type_meta->get_field_infos());
-}
-
-void skip_ext(ReadContext &ctx, const FieldType &) {
-  // EXT fields in compatible mode are serialized with type_id followed by
-  // ext data. For named ext, meta_index is also written after type_id.
-  // We read the type_id, look up the registered ext harness, and call its
-  // read_data function to consume the data bytes.
-
-  if (!ctx.is_compatible()) {
-    ctx.set_error(Error::unsupported(
-        "Ext skipping is only supported in compatible mode"));
-    return;
-  }
-
-  // Read remote type_id from buffer - Java always writes type_id for ext
-  uint32_t remote_type_id = ctx.read_uint8(ctx.error());
-  if (FORY_PREDICT_FALSE(ctx.has_error())) {
-    return;
-  }
-
-  uint32_t user_type_id = 0;
-  switch (static_cast<TypeId>(remote_type_id)) {
-  case TypeId::ENUM:
-  case TypeId::STRUCT:
+  switch (remote_tid) {
   case TypeId::COMPATIBLE_STRUCT:
-  case TypeId::EXT:
-  case TypeId::TYPED_UNION:
-    user_type_id = ctx.read_var_uint32(ctx.error());
-    if (FORY_PREDICT_FALSE(ctx.has_error())) {
-      return;
-    }
-    break;
-  default:
-    break;
-  }
-  TypeId remote_tid = static_cast<TypeId>(remote_type_id);
-
-  const TypeInfo *type_info = nullptr;
-
-  if (remote_tid == TypeId::NAMED_EXT) {
-    // Named ext in compatible mode: read TypeMeta inline using streaming
-    // protocol
+  case TypeId::NAMED_STRUCT: {
     auto type_info_res = ctx.read_type_meta();
     if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
       ctx.set_error(std::move(type_info_res).error());
       return;
     }
     type_info = type_info_res.value();
-  } else {
-    // ID-based ext: look up by remote type_id we just read
+    break;
+  }
+  case TypeId::TYPED_STRUCT: {
+    uint32_t user_type_id = ctx.read_var_uint32(ctx.error());
+    if (FORY_PREDICT_FALSE(ctx.has_error())) {
+      return;
+    }
     auto type_info_res = ctx.type_resolver().get_user_type_info_by_id(
         remote_type_id, user_type_id);
     if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
@@ -601,6 +519,77 @@ void skip_ext(ReadContext &ctx, const FieldType &) {
       return;
     }
     type_info = type_info_res.value();
+    break;
+  }
+  case TypeId::STRUCT:
+    ctx.set_error(Error::type_error(
+        "Cannot skip UNBOUND non-evolving STRUCT without field metadata"));
+    return;
+  default:
+    ctx.set_error(Error::type_mismatch(
+        remote_type_id, static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT)));
+    return;
+  }
+
+  if (!type_info) {
+    ctx.set_error(Error::type_error("TypeInfo not found for struct skip"));
+    return;
+  }
+
+  skip_struct_data(ctx, *type_info);
+}
+
+void skip_ext(ReadContext &ctx, const FieldType &) {
+  // EXT fields in compatible mode are serialized with type_id followed by
+  // ext data. For NAMED_EXT, identity-only meta_index is written after type_id;
+  // for TYPED_EXT, user_type_id is written after type_id.
+
+  if (!ctx.is_compatible()) {
+    ctx.set_error(Error::unsupported(
+        "Ext skipping is only supported in compatible mode"));
+    return;
+  }
+
+  uint32_t remote_type_id = ctx.read_uint8(ctx.error());
+  if (FORY_PREDICT_FALSE(ctx.has_error())) {
+    return;
+  }
+
+  const TypeId remote_tid = static_cast<TypeId>(remote_type_id);
+  const TypeInfo *type_info = nullptr;
+
+  switch (remote_tid) {
+  case TypeId::NAMED_EXT: {
+    auto type_info_res = ctx.read_type_meta();
+    if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
+      ctx.set_error(std::move(type_info_res).error());
+      return;
+    }
+    type_info = type_info_res.value();
+    break;
+  }
+  case TypeId::TYPED_EXT: {
+    uint32_t user_type_id = ctx.read_var_uint32(ctx.error());
+    if (FORY_PREDICT_FALSE(ctx.has_error())) {
+      return;
+    }
+    auto type_info_res = ctx.type_resolver().get_user_type_info_by_id(
+        remote_type_id, user_type_id);
+    if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
+      ctx.set_error(std::move(type_info_res).error());
+      return;
+    }
+    type_info = type_info_res.value();
+    break;
+  }
+  case TypeId::EXT:
+    ctx.set_error(Error::type_error(
+        "Cannot skip UNBOUND EXT without registered serializer"));
+    return;
+  default:
+    ctx.set_error(Error::type_mismatch(remote_type_id,
+                                       static_cast<uint32_t>(TypeId::EXT)));
+    return;
   }
 
   if (!type_info) {
@@ -609,29 +598,7 @@ void skip_ext(ReadContext &ctx, const FieldType &) {
     return;
   }
 
-  if (!type_info->harness.valid() || !type_info->harness.read_data_fn) {
-    ctx.set_error(
-        Error::type_error("Ext harness not found or incomplete for type: " +
-                          std::to_string(remote_type_id)));
-    return;
-  }
-
-  // Check and increase dynamic depth for polymorphic deserialization
-  auto depth_res = ctx.increase_dyn_depth();
-  if (FORY_PREDICT_FALSE(!depth_res.ok())) {
-    ctx.set_error(std::move(depth_res).error());
-    return;
-  }
-
-  // The harness allocates with the registered concrete type, so skipped values
-  // must be destroyed through the paired harness hook.
-  void *ptr = type_info->harness.read_data_fn(ctx);
-  if (FORY_PREDICT_FALSE(ctx.has_error())) {
-    destroy_harness_value(*type_info, ptr);
-    return;
-  }
-  destroy_harness_value(*type_info, ptr);
-  ctx.decrease_dyn_depth();
+  skip_ext_data(ctx, *type_info);
 }
 
 void skip_unknown(ReadContext &ctx) {
@@ -647,11 +614,8 @@ void skip_unknown(ReadContext &ctx) {
     return;
   }
 
-  // Check the actual type and skip accordingly
   TypeId actual_tid = static_cast<TypeId>(type_info->type_id);
-
-  switch (actual_tid) {
-  case TypeId::UNKNOWN: {
+  if (actual_tid == TypeId::UNKNOWN) {
     auto depth_res = ctx.increase_dyn_depth();
     if (FORY_PREDICT_FALSE(!depth_res.ok())) {
       ctx.set_error(std::move(depth_res).error());
@@ -667,29 +631,8 @@ void skip_unknown(ReadContext &ctx) {
     ctx.decrease_dyn_depth();
     return;
   }
-  case TypeId::STRUCT:
-  case TypeId::COMPATIBLE_STRUCT:
-  case TypeId::NAMED_STRUCT:
-  case TypeId::NAMED_COMPATIBLE_STRUCT: {
-    // For struct types, we already have the type_info with field_infos
-    if (!type_info->type_meta) {
-      ctx.set_error(
-          Error::type_error("TypeMeta not found for UNKNOWN struct skip"));
-      return;
-    }
-    skip_fields(ctx, type_info->type_meta->get_field_infos());
-    return;
-  }
-  default: {
-    // For non-struct types (primitives, arrays, maps, etc.),
-    // recursively call skip_field_value with the actual type
-    FieldType actual_field_type;
-    actual_field_type.set_type_id(type_info->type_id);
-    actual_field_type.nullable = false;
-    skip_field_value(ctx, actual_field_type, RefMode::None);
-    return;
-  }
-  }
+
+  skip_data_with_type_info(ctx, type_info);
 }
 
 void skip_union(ReadContext &ctx) {
@@ -725,11 +668,7 @@ void skip_union(ReadContext &ctx) {
     return;
   }
 
-  // skip the alternative's value
-  FieldType alt_field_type;
-  alt_field_type.set_type_id(type_info->type_id);
-  alt_field_type.nullable = false;
-  skip_field_value(ctx, alt_field_type, RefMode::None);
+  skip_data_with_type_info(ctx, type_info);
   if (FORY_PREDICT_FALSE(ctx.has_error())) {
     return;
   }
@@ -882,9 +821,9 @@ void skip_field_value(ReadContext &ctx, const FieldType &field_type,
   }
 
   case TypeId::STRUCT:
+  case TypeId::TYPED_STRUCT:
   case TypeId::COMPATIBLE_STRUCT:
   case TypeId::NAMED_STRUCT:
-  case TypeId::NAMED_COMPATIBLE_STRUCT:
     skip_struct(ctx, field_type);
     return;
 
@@ -930,6 +869,7 @@ void skip_field_value(ReadContext &ctx, const FieldType &field_type,
   }
 
   case TypeId::ENUM:
+  case TypeId::TYPED_ENUM:
   case TypeId::NAMED_ENUM: {
     // Enums are serialized as ordinal varuint32 values.
     ctx.read_var_uint32(ctx.error());
@@ -937,6 +877,7 @@ void skip_field_value(ReadContext &ctx, const FieldType &field_type,
   }
 
   case TypeId::EXT:
+  case TypeId::TYPED_EXT:
   case TypeId::NAMED_EXT:
     skip_ext(ctx, field_type);
     return;

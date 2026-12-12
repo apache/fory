@@ -59,6 +59,7 @@ public class Config implements Serializable {
   private final MetaCompressor metaCompressor;
   private final boolean asyncCompilationEnabled;
   private final boolean deserializeUnknownClass;
+  private final boolean deserializeUnknownClassExplicitlyEnabled;
   private transient int configHash;
   private final UnknownEnumValueStrategy unknownEnumValueStrategy;
   private final boolean serializeEnumByName;
@@ -100,6 +101,7 @@ public class Config implements Serializable {
     scopedMetaShareEnabled = builder.scopedMetaShareEnabled;
     metaCompressor = builder.metaCompressor;
     deserializeUnknownClass = builder.deserializeUnknownClass;
+    deserializeUnknownClassExplicitlyEnabled = builder.deserializeUnknownClassExplicitlyEnabled;
     if (deserializeUnknownClass) {
       Preconditions.checkArgument(
           metaShareEnabled || compatible,
@@ -282,6 +284,15 @@ public class Config implements Serializable {
   }
 
   /**
+   * Returns true only when {@link ForyBuilder#withDeserializeUnknownClass(boolean)} was explicitly
+   * enabled by the caller. Dynamic {@code Any} / untyped root reads reject {@code UNBOUND} structs
+   * unless this explicit opt-in is enabled.
+   */
+  public boolean isDeserializeUnknownClassExplicitlyEnabled() {
+    return deserializeUnknownClassExplicitlyEnabled;
+  }
+
+  /**
    * Whether JIT is enabled.
    *
    * @see #isAsyncCompilationEnabled
@@ -376,6 +387,8 @@ public class Config implements Serializable {
         && Objects.equals(metaCompressor, config.metaCompressor)
         && asyncCompilationEnabled == config.asyncCompilationEnabled
         && deserializeUnknownClass == config.deserializeUnknownClass
+        && deserializeUnknownClassExplicitlyEnabled
+            == config.deserializeUnknownClassExplicitlyEnabled
         && xlang == config.xlang
         && compatible == config.compatible
         && maxTypeFields == config.maxTypeFields
@@ -426,6 +439,7 @@ public class Config implements Serializable {
         metaCompressor,
         asyncCompilationEnabled,
         deserializeUnknownClass,
+        deserializeUnknownClassExplicitlyEnabled,
         forVirtualThread);
   }
 

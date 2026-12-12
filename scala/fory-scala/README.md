@@ -51,8 +51,12 @@ Apache Fory™ Scala is tested and works with the following types:
 
 ## Quick Start
 
+Plain Scala case classes work without registration when deserializing with a target type, even with
+`requireClassRegistration(true)` (the default) enabled:
+
 ```scala
 import org.apache.fory.Fory
+import org.apache.fory.reflect.TypeRef
 import org.apache.fory.scala.ForyScala
 
 case class Person(name: String, id: Long, github: String)
@@ -62,17 +66,22 @@ object ScalaExample {
   val fory: Fory = ForyScala.builder()
     .withXlang(true)
     .build()
-
-  fory.register(classOf[Person])
-  fory.register(classOf[Point])
+  private val PersonListType: TypeRef[List[Person]] = new TypeRef[List[Person]]() {}
 
   def main(args: Array[String]): Unit = {
     val p = Person("Shawn Yang", 1, "https://github.com/chaokunyang")
-    println(fory.deserialize(fory.serialize(p)))
-    println(fory.deserialize(fory.serialize(Point(1, 2, 3))))
+    val decodedPerson = fory.deserialize(fory.serialize(p), classOf[Person])
+    val decodedPoint = fory.deserialize(fory.serialize(Point(1, 2, 3)), classOf[Point])
+    val decodedList = fory.deserialize(fory.serialize(List(p)), PersonListType)
+    println(decodedPerson)
+    println(decodedPoint)
+    println(decodedList)
   }
 }
 ```
+
+In Scala 3, `import org.apache.fory.scala.deserialize` also provides `fory.deserialize[Person](bytes)`
+for non-generic classes (it uses `ClassTag`, so generic roots such as `List[Person]` still use `TypeRef`).
 
 ## Default Value Support
 
@@ -104,7 +113,7 @@ object DefaultValueExample {
     val serialized = fory.serialize(oldUser)
 
     // Deserialize with new schema - missing fields get default values
-    val newUser = fory.deserialize(serialized).asInstanceOf[UserV2]
+    val newUser = fory.deserialize(serialized, classOf[UserV2])
     println(newUser) // UserV2(John, 30, unknown, true)
   }
 }
@@ -123,20 +132,18 @@ object DefaultValueExample {
 For multi-threaded applications, use `ThreadSafeFory`:
 
 ```scala
-import org.apache.fory.{Fory, ThreadSafeFory}
+import org.apache.fory.ThreadSafeFory
 import org.apache.fory.scala.ForyScala
 
 object ForyHolder {
   val fory: ThreadSafeFory = ForyScala.builder()
     .withXlang(true)
     .buildThreadSafeFory()
-
-  fory.register(classOf[Person])
 }
 
 // Use in multiple threads
 val bytes = ForyHolder.fory.serialize(person)
-val result = ForyHolder.fory.deserialize(bytes)
+val result = ForyHolder.fory.deserialize(bytes, classOf[Person])
 ```
 
 ## Configuration
@@ -188,7 +195,12 @@ libraryDependencies += "org.apache.fory" %% "fory-scala" % "1.7.8"
 ## Additional Notes
 
 - **Fory Reuse**: Always reuse Fory instances; creation is expensive
-- **Scala Internal Types**: You may need to register some Scala internal types like `scala.Enumeration.Val`
+- **When Registration Is Required**: Plain case classes work without registration on declared-type
+  reads (`classOf[T]`, `TypeRef`, or Scala 3 `deserialize[T]`). Register types before the first
+  `serialize`, `deserialize`, or `copy` call when using polymorphism (`Any`/`AnyRef`/traits/abstract
+  types), untyped `fory.deserialize(bytes)`, custom serializers, native-mode non-plain-data classes,
+  GraalVM Native Image AOT, Scala 3 macro-derived `ForySerializer[T]` (`@ForyUnion` ADTs or explicit
+  macro-derived codecs), or Scala `object` singletons and `scala.Enumeration$Val` in native mode.
 
 ## Contributing
 

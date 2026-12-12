@@ -18,20 +18,99 @@
 use crate::context::{ReadContext, WriteContext};
 use crate::error::Error;
 use crate::meta::{
-    MetaString, TypeMeta, NAMESPACE_ENCODER, NAMESPACE_ENCODINGS, TYPE_NAME_ENCODER,
+    IdentityKind, MetaString, TypeMeta, NAMESPACE_ENCODER, NAMESPACE_ENCODINGS, TYPE_NAME_ENCODER,
     TYPE_NAME_ENCODINGS,
 };
+use crate::serializer::enum_::NamedEnumVariantMetaTrait;
 use crate::serializer::{Serializer, StructSerializer};
-use crate::type_id::{get_ext_actual_type_id, is_enum_type_id};
+use crate::type_id::{get_ext_actual_type_id, is_enum_type_id, is_named_type_id};
 use crate::types::{Date, Duration, Timestamp};
 use crate::TypeId;
 #[cfg(feature = "chrono")]
 use chrono::{Duration as ChronoDuration, NaiveDate, NaiveDateTime};
+use std::cell::UnsafeCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::vec;
 
 use std::hash::{BuildHasherDefault, Hasher};
 use std::{any::Any, collections::HashMap};
+
+pub(crate) const NO_TYPE_INDEX: u32 = u32::MAX;
+
+static NEXT_LOCAL_TYPE_SLOT: AtomicU32 = AtomicU32::new(0);
+static GENERIC_TYPE_SLOTS: OnceLock<Mutex<HashMap<std::any::TypeId, u32>>> = OnceLock::new();
+
+#[doc(hidden)]
+#[cold]
+#[inline(never)]
+pub fn init_local_type_slot(slot: &AtomicU32) -> u32 {
+    let current = slot.load(Ordering::Acquire);
+    if current != NO_TYPE_INDEX {
+        return current;
+    }
+    let allocated = NEXT_LOCAL_TYPE_SLOT.fetch_add(1, Ordering::Relaxed);
+    match slot.compare_exchange(
+        NO_TYPE_INDEX,
+        allocated,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => allocated,
+        Err(existing) => existing,
+    }
+}
+
+struct GenericSlotCache {
+    last_id: Option<std::any::TypeId>,
+    last_slot: u32,
+    map: HashMap<std::any::TypeId, u32, BuildHasherDefault<TypeIdHasher>>,
+}
+
+thread_local! {
+    static LOCAL_GENERIC_SLOTS: UnsafeCell<GenericSlotCache> = UnsafeCell::new(GenericSlotCache {
+        last_id: None,
+        last_slot: NO_TYPE_INDEX,
+        map: HashMap::default(),
+    });
+}
+
+#[cold]
+#[inline(never)]
+fn generic_type_slot_slow(type_id: std::any::TypeId, cache: &mut GenericSlotCache) -> u32 {
+    if let Some(&slot) = cache.map.get(&type_id) {
+        cache.last_id = Some(type_id);
+        cache.last_slot = slot;
+        return slot;
+    }
+    let global = GENERIC_TYPE_SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = global.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = *guard
+        .entry(type_id)
+        .or_insert_with(|| NEXT_LOCAL_TYPE_SLOT.fetch_add(1, Ordering::Relaxed));
+    drop(guard);
+    cache.map.insert(type_id, slot);
+    cache.last_id = Some(type_id);
+    cache.last_slot = slot;
+    slot
+}
+
+/// Process-unique slot allocator for generic `StructSerializer` types where Rust
+/// cannot monomorphize a per-instantiation `static`.
+#[doc(hidden)]
+#[inline(always)]
+pub fn generic_type_slot<T: 'static>() -> u32 {
+    let type_id = std::any::TypeId::of::<T>();
+    LOCAL_GENERIC_SLOTS.with(|cell| {
+        // SAFETY: Thread-local cache is accessed only on the current thread and never re-entered.
+        let cache = unsafe { &mut *cell.get() };
+        if cache.last_id == Some(type_id) {
+            return cache.last_slot;
+        }
+        generic_type_slot_slow(type_id, cache)
+    })
+}
 
 // Only compiler-produced TypeIds from local registrations use this hasher.
 // TypeId already supplies a hash through write_u64; repeating SipHash on every
@@ -59,19 +138,7 @@ impl Hasher for TypeIdHasher {
 
 #[inline(always)]
 fn supports_type_def(type_id: u32) -> bool {
-    matches!(
-        type_id,
-        x if x == TypeId::ENUM as u32
-            || x == TypeId::NAMED_ENUM as u32
-            || x == TypeId::STRUCT as u32
-            || x == TypeId::COMPATIBLE_STRUCT as u32
-            || x == TypeId::NAMED_STRUCT as u32
-            || x == TypeId::NAMED_COMPATIBLE_STRUCT as u32
-            || x == TypeId::EXT as u32
-            || x == TypeId::NAMED_EXT as u32
-            || x == TypeId::TYPED_UNION as u32
-            || x == TypeId::NAMED_UNION as u32
-    )
+    type_id == TypeId::COMPATIBLE_STRUCT as u32 || is_named_type_id(type_id)
 }
 
 type WriteDataFn = fn(&dyn Any, &mut WriteContext) -> Result<(), Error>;
@@ -212,12 +279,14 @@ pub struct TypeInfo {
     type_def: Rc<Vec<u8>>,
     type_meta: Rc<TypeMeta>,
     type_id: TypeId,
+    identity_kind: IdentityKind,
     user_type_id: u32,
+    type_index: u32,
     namespace: Rc<MetaString>,
     type_name: Rc<MetaString>,
     register_by_name: bool,
-    // False only for a remote TypeMeta paired with the local harness. Those
-    // values must read through compatible schema mapping, not direct local data.
+    // True when the wire schema is guaranteed identical to the local target's exact schema
+    // (either L0 local match or L2 isomorphic promotion), so reads can take `read_data` directly.
     exact_local_schema: bool,
     harness: Harness,
 }
@@ -233,6 +302,13 @@ impl TypeInfo {
     ) -> Result<TypeInfo, Error> {
         let type_id = TypeId::try_from(type_id as u8)
             .map_err(|_| Error::type_error(format!("Unknown type id {}", type_id)))?;
+        let identity_kind = if register_by_name {
+            IdentityKind::ByName
+        } else if user_type_id != NO_USER_TYPE_ID {
+            IdentityKind::ById
+        } else {
+            IdentityKind::Unbound
+        };
         let namespace_meta_string =
             NAMESPACE_ENCODER.encode_with_encodings(namespace, NAMESPACE_ENCODINGS)?;
         let type_name_meta_string =
@@ -241,7 +317,9 @@ impl TypeInfo {
             type_def: Rc::from(vec![]),
             type_meta: Rc::new(TypeMeta::empty()?),
             type_id,
+            identity_kind,
             user_type_id,
+            type_index: NO_TYPE_INDEX,
             namespace: Rc::from(namespace_meta_string),
             type_name: Rc::from(type_name_meta_string),
             register_by_name,
@@ -254,16 +332,19 @@ impl TypeInfo {
         let type_id_raw = type_meta.get_type_id();
         let type_id = TypeId::try_from(type_id_raw as u8)
             .map_err(|_| Error::type_error(format!("Unknown type id {}", type_id_raw)))?;
+        let identity_kind = type_meta.identity_kind();
         let user_type_id = type_meta.get_user_type_id();
         let namespace = type_meta.get_namespace();
         let type_name = type_meta.get_type_name();
-        let register_by_name = !namespace.original.is_empty() || !type_name.original.is_empty();
+        let register_by_name = identity_kind == IdentityKind::ByName;
         let type_def_bytes = type_meta.get_bytes().to_owned();
         Ok(TypeInfo {
             type_def: Rc::from(type_def_bytes),
             type_meta,
             type_id,
+            identity_kind,
             user_type_id,
+            type_index: NO_TYPE_INDEX,
             namespace,
             type_name,
             register_by_name,
@@ -275,6 +356,16 @@ impl TypeInfo {
     #[inline(always)]
     pub fn get_type_id(&self) -> TypeId {
         self.type_id
+    }
+
+    #[inline(always)]
+    pub(crate) fn identity_kind(&self) -> IdentityKind {
+        self.identity_kind
+    }
+
+    #[inline(always)]
+    pub(crate) fn type_index(&self) -> u32 {
+        self.type_index
     }
 
     #[inline(always)]
@@ -295,6 +386,11 @@ impl TypeInfo {
     #[inline(always)]
     pub fn get_type_def(&self) -> Rc<Vec<u8>> {
         self.type_def.clone()
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_type_def_slice(&self) -> &[u8] {
+        self.type_def.as_slice()
     }
 
     #[inline(always)]
@@ -331,7 +427,9 @@ impl TypeInfo {
             type_def: Rc::new((*self.type_def).clone()),
             type_meta: Rc::new(self.type_meta.deep_clone()),
             type_id: self.type_id,
+            identity_kind: self.identity_kind,
             user_type_id: self.user_type_id,
+            type_index: self.type_index,
             namespace: Rc::new((*self.namespace).clone()),
             type_name: Rc::new((*self.type_name).clone()),
             register_by_name: self.register_by_name,
@@ -340,21 +438,38 @@ impl TypeInfo {
         }
     }
 
-    /// Create a TypeInfo from remote TypeMeta with a stub harness
-    /// Used when the type doesn't exist locally during deserialization
+    /// Create a TypeInfo from remote TypeMeta with a stub or local harness.
+    /// Used when adapting remote schemas or skipping unregistered remote types.
     pub fn from_remote_meta(
         remote_meta: Rc<TypeMeta>,
         local_harness: Option<&Harness>,
         type_id_override: Option<u32>,
         user_type_id_override: Option<u32>,
     ) -> TypeInfo {
+        Self::from_remote_meta_with_exact(
+            remote_meta,
+            local_harness,
+            type_id_override,
+            user_type_id_override,
+            false,
+        )
+    }
+
+    pub(crate) fn from_remote_meta_with_exact(
+        remote_meta: Rc<TypeMeta>,
+        local_harness: Option<&Harness>,
+        type_id_override: Option<u32>,
+        user_type_id_override: Option<u32>,
+        exact_local_schema: bool,
+    ) -> TypeInfo {
         let type_id_raw = type_id_override.unwrap_or_else(|| remote_meta.get_type_id());
         let type_id = TypeId::try_from(type_id_raw as u8).unwrap_or(TypeId::UNKNOWN);
+        let identity_kind = remote_meta.identity_kind();
         let user_type_id = user_type_id_override.unwrap_or_else(|| remote_meta.get_user_type_id());
         let namespace = remote_meta.get_namespace();
         let type_name = remote_meta.get_type_name();
         let type_def_bytes = remote_meta.get_bytes().to_owned();
-        let register_by_name = !namespace.original.is_empty() || !type_name.original.is_empty();
+        let register_by_name = identity_kind == IdentityKind::ByName;
 
         let harness = if let Some(h) = local_harness {
             h.clone()
@@ -366,13 +481,78 @@ impl TypeInfo {
             type_def: Rc::from(type_def_bytes),
             type_meta: remote_meta,
             type_id,
+            identity_kind,
             user_type_id,
+            type_index: NO_TYPE_INDEX,
             namespace,
             type_name,
             register_by_name,
-            exact_local_schema: false,
+            exact_local_schema,
             harness,
         }
+    }
+}
+
+/// Per-target O(1) local metadata entry stored in the thread-local `TypeResolver`.
+///
+/// Unregistered targets keep their `UNBOUND` `TypeInfo` exclusively here so they never leak into
+/// the frozen dynamic registries (`user_type_info_by_id` / `type_info_map_by_name` / `target_type_info_map`).
+pub(crate) struct LocalTypeSlot {
+    pub(crate) type_info: Rc<TypeInfo>,
+    /// Wire-side entry pushed into `MetaReaderResolver.reading_type_infos` on L0 hit.
+    /// For registered targets this is `type_info` itself; for `UNBOUND` targets this is a
+    /// target-independent stub sharing the same `Rc<TypeMeta>` so stream back-refs never leak a
+    /// concrete local target to `Box<dyn Any>` or structurally identical sibling types.
+    pub(crate) wire_type_info: Rc<TypeInfo>,
+    pub(crate) local_header_hash: i64,
+    /// L2 target-owned adaptation cache: 52-bit remote meta hash -> adapted `Rc<TypeInfo>`.
+    pub(crate) adapted: Vec<(i64, Rc<TypeInfo>)>,
+}
+
+impl LocalTypeSlot {
+    pub(crate) fn new_registered(type_info: Rc<TypeInfo>) -> Self {
+        // Non-evolving structs (STRUCT / TYPED_STRUCT / NAMED_STRUCT) do not carry a field-bearing
+        // COMPATIBLE_STRUCT TypeMeta hash. Use i64::MIN (unreachable by signed 52-bit header_hash)
+        // so L0 comparison cannot spuriously hit on a COMPATIBLE_STRUCT wire frame.
+        let local_header_hash = if type_info.get_type_id() == TypeId::COMPATIBLE_STRUCT {
+            type_info.get_type_meta_ref().get_hash()
+        } else {
+            i64::MIN
+        };
+        Self {
+            wire_type_info: type_info.clone(),
+            type_info,
+            local_header_hash,
+            adapted: Vec::new(),
+        }
+    }
+
+    pub(crate) fn new_unbound(type_info: Rc<TypeInfo>) -> Self {
+        let type_meta = type_info.get_type_meta();
+        let local_header_hash = if type_info.get_type_id() == TypeId::COMPATIBLE_STRUCT {
+            type_meta.get_hash()
+        } else {
+            i64::MIN
+        };
+        let wire_type_info = Rc::new(TypeInfo::from_remote_meta_with_exact(
+            type_meta, None, None, None, false,
+        ));
+        Self {
+            type_info,
+            wire_type_info,
+            local_header_hash,
+            adapted: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn find_adapted(&self, meta_hash: i64) -> Option<&Rc<TypeInfo>> {
+        for (hash, info) in &self.adapted {
+            if *hash == meta_hash {
+                return Some(info);
+            }
+        }
+        None
     }
 }
 
@@ -521,7 +701,9 @@ fn build_struct_type_infos<T: StructSerializer>(
         type_def: Rc::from(type_def_bytes),
         type_meta: Rc::new(type_meta),
         type_id: partial_info.type_id,
+        identity_kind: partial_info.identity_kind,
         user_type_id: partial_info.user_type_id,
+        type_index: T::type_index(),
         namespace: partial_info.namespace.clone(),
         type_name: partial_info.type_name.clone(),
         register_by_name: partial_info.register_by_name,
@@ -550,7 +732,7 @@ fn build_struct_type_infos<T: StructSerializer>(
                 let type_name_ms = TYPE_NAME_ENCODER
                     .encode_with_encodings(&variant_type_name, TYPE_NAME_ENCODINGS)?;
                 TypeMeta::from_fields(
-                    TypeId::NAMED_COMPATIBLE_STRUCT as u32,
+                    TypeId::COMPATIBLE_STRUCT as u32,
                     NO_USER_TYPE_ID,
                     namespace_ms,
                     type_name_ms,
@@ -581,7 +763,7 @@ fn build_struct_type_infos<T: StructSerializer>(
                     )));
                 }
                 TypeMeta::from_fields(
-                    TypeId::NAMED_COMPATIBLE_STRUCT as u32,
+                    TypeId::COMPATIBLE_STRUCT as u32,
                     NO_USER_TYPE_ID,
                     namespace_ms,
                     type_name_ms,
@@ -623,7 +805,9 @@ fn build_serializer_type_infos(
         type_def: Rc::from(type_def_bytes),
         type_meta: Rc::new(type_meta),
         type_id: partial_info.type_id,
+        identity_kind: partial_info.identity_kind,
         user_type_id: partial_info.user_type_id,
+        type_index: NO_TYPE_INDEX,
         namespace: partial_info.namespace.clone(),
         type_name: partial_info.type_name.clone(),
         register_by_name: partial_info.register_by_name,
@@ -659,10 +843,7 @@ fn build_ext_provider_type_infos<S: Serializer>(
 fn struct_harness<S: StructSerializer>() -> Harness {
     let supports_compatible_read = matches!(
         S::static_type_id(),
-        TypeId::STRUCT
-            | TypeId::COMPATIBLE_STRUCT
-            | TypeId::NAMED_STRUCT
-            | TypeId::NAMED_COMPATIBLE_STRUCT
+        TypeId::STRUCT | TypeId::TYPED_STRUCT | TypeId::NAMED_STRUCT | TypeId::COMPATIBLE_STRUCT
     );
     Harness {
         target_type_id: Some(std::any::TypeId::of::<S::Target>()),
@@ -718,7 +899,9 @@ fn ensure_struct_category<S: StructSerializer>(union: bool, api: &str) -> Result
 #[inline(never)]
 fn ensure_ext_category<S: Serializer>() -> Result<(), Error> {
     let type_id = S::static_type_id();
-    if (type_id == TypeId::EXT || type_id == TypeId::NAMED_EXT) && !S::IS_WRAPPER {
+    if (type_id == TypeId::EXT || type_id == TypeId::TYPED_EXT || type_id == TypeId::NAMED_EXT)
+        && !S::IS_WRAPPER
+    {
         return Ok(());
     }
     if S::IS_WRAPPER {
@@ -744,19 +927,18 @@ pub struct TypeResolver {
     type_info_map_by_name: HashMap<(String, String), Rc<TypeInfo>>,
     type_info_map_by_meta_string_name: HashMap<(Rc<MetaString>, Rc<MetaString>), Rc<TypeInfo>>,
     partial_type_infos: HashMap<std::any::TypeId, TypeInfo>,
-    // Fast lookup by numeric ID for common types
-    type_id_index: Vec<TypeId>,
-    // Fast lookup by type index for user type IDs
-    user_type_id_index: Vec<u32>,
-    // Mapping from type index to Rust TypeId for fast meta lookup
+    // Mapping from process-unique type index to registered provider Rust TypeId (registration phase)
     rust_type_id_by_index: Vec<Option<std::any::TypeId>>,
-    // Fast lookup by type index for TypeMeta
-    type_meta_by_index: Vec<Option<Rc<crate::meta::TypeMeta>>>,
+    // O(1) per-target local slots indexed by StructSerializer::type_index().
+    // Registered types are populated at build_final_type_resolver; unregistered types are lazily
+    // initialized as UNBOUND here without mutating any frozen dynamic lookup map.
+    local_slots: Vec<Option<LocalTypeSlot>>,
+    // Lazy UNBOUND metadata for unregistered native Rust compatible named enum variants.
+    local_variant_type_infos:
+        HashMap<std::any::TypeId, Rc<TypeInfo>, BuildHasherDefault<TypeIdHasher>>,
     compatible: bool,
     xlang: bool,
 }
-
-const NO_TYPE_ID: TypeId = TypeId::UNKNOWN;
 
 impl Default for TypeResolver {
     fn default() -> Self {
@@ -767,10 +949,9 @@ impl Default for TypeResolver {
             target_type_info_map: HashMap::default(),
             type_info_map_by_name: HashMap::new(),
             type_info_map_by_meta_string_name: HashMap::new(),
-            type_id_index: Vec::new(),
-            user_type_id_index: Vec::new(),
             rust_type_id_by_index: Vec::new(),
-            type_meta_by_index: Vec::new(),
+            local_slots: Vec::new(),
+            local_variant_type_infos: HashMap::default(),
             partial_type_infos: HashMap::new(),
             compatible: false,
             xlang: false,
@@ -841,73 +1022,202 @@ impl TypeResolver {
             .cloned()
     }
 
-    /// Fast path for getting type info by numeric ID (avoids HashMap lookup by TypeId)
+    #[inline(always)]
+    pub(crate) fn get_registered_provider_type_info(
+        &self,
+        provider_type_id: &std::any::TypeId,
+    ) -> Option<&Rc<TypeInfo>> {
+        self.provider_type_info_map.get(provider_type_id)
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_registered_target_type_info(
+        &self,
+        target_type_id: &std::any::TypeId,
+    ) -> Option<&Rc<TypeInfo>> {
+        self.target_type_info_map.get(target_type_id)
+    }
+
+    /// O(1) lookup (and lazy UNBOUND initialization on first miss) of the local target slot
+    /// for any `StructSerializer` (registered or unregistered).
+    #[inline(always)]
+    pub(crate) fn local_slot_ref(&self, index: u32) -> &LocalTypeSlot {
+        self.local_slots[index as usize]
+            .as_ref()
+            .expect("local slot initialized")
+    }
+
+    #[inline(always)]
+    pub(crate) fn local_slot_mut(&mut self, index: u32) -> &mut LocalTypeSlot {
+        self.local_slots[index as usize]
+            .as_mut()
+            .expect("local slot initialized")
+    }
+
+    #[inline(always)]
+    pub(crate) fn get_or_init_local_slot<S: StructSerializer>(
+        &mut self,
+        index: u32,
+    ) -> Result<&LocalTypeSlot, Error> {
+        let idx = index as usize;
+        if idx >= self.local_slots.len() || self.local_slots[idx].is_none() {
+            self.init_unbound_local_slot::<S>(idx)?;
+        }
+        Ok(self.local_slots[idx].as_ref().unwrap())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_unbound_local_slot<S: StructSerializer>(&mut self, idx: usize) -> Result<(), Error> {
+        let static_type_id = S::static_type_id();
+        let actual_type_id = match static_type_id {
+            TypeId::STRUCT => {
+                if self.compatible && S::IS_EVOLVING {
+                    TypeId::COMPATIBLE_STRUCT
+                } else {
+                    TypeId::STRUCT
+                }
+            }
+            TypeId::UNION => {
+                if self.xlang {
+                    TypeId::UNION
+                } else {
+                    TypeId::ENUM
+                }
+            }
+            TypeId::ENUM => {
+                // Validate mode eligibility (e.g. reject multi-field native enums in xlang mode).
+                let _ = S::actual_type_id(0, false, self.compatible, self.xlang)?;
+                TypeId::ENUM
+            }
+            _ => static_type_id,
+        };
+        let sorted_field_infos = S::fields_info(self)?;
+        let empty = MetaString::get_empty().clone();
+        let type_meta = TypeMeta::new_with_identity(
+            actual_type_id as u32,
+            IdentityKind::Unbound,
+            NO_USER_TYPE_ID,
+            empty.clone(),
+            empty,
+            sorted_field_infos,
+        )?;
+        let type_def_bytes = type_meta.get_bytes().to_owned();
+        let type_info = Rc::new(TypeInfo {
+            type_def: Rc::from(type_def_bytes),
+            type_meta: Rc::new(type_meta),
+            type_id: actual_type_id,
+            identity_kind: IdentityKind::Unbound,
+            user_type_id: NO_USER_TYPE_ID,
+            type_index: idx as u32,
+            namespace: Rc::from(MetaString::get_empty().clone()),
+            type_name: Rc::from(MetaString::get_empty().clone()),
+            register_by_name: false,
+            exact_local_schema: true,
+            harness: struct_harness::<S>(),
+        });
+        if idx >= self.local_slots.len() {
+            self.local_slots.resize_with(idx + 1, || None);
+        }
+        self.local_slots[idx] = Some(LocalTypeSlot::new_unbound(type_info));
+        Ok(())
+    }
+
+    /// Look up registered or lazy UNBOUND metadata for a native compatible named enum variant.
+    #[inline]
+    pub(crate) fn get_or_init_variant_type_info<V: NamedEnumVariantMetaTrait>(
+        &mut self,
+    ) -> Result<Rc<TypeInfo>, Error> {
+        let variant_id = std::any::TypeId::of::<V>();
+        if let Some(info) = self.provider_type_info_map.get(&variant_id) {
+            return Ok(info.clone());
+        }
+        if let Some(info) = self.local_variant_type_infos.get(&variant_id) {
+            return Ok(info.clone());
+        }
+        self.init_unbound_variant_type_info::<V>(variant_id)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_unbound_variant_type_info<V: NamedEnumVariantMetaTrait>(
+        &mut self,
+        variant_id: std::any::TypeId,
+    ) -> Result<Rc<TypeInfo>, Error> {
+        let fields_info = V::fields_info(self)?;
+        let empty = MetaString::get_empty().clone();
+        let type_meta = TypeMeta::new_with_identity(
+            TypeId::COMPATIBLE_STRUCT as u32,
+            IdentityKind::Unbound,
+            NO_USER_TYPE_ID,
+            empty.clone(),
+            empty,
+            fields_info,
+        )?;
+        let info = Rc::new(TypeInfo::new_with_type_meta(
+            Rc::new(type_meta),
+            Harness::stub(),
+        )?);
+        self.local_variant_type_infos
+            .insert(variant_id, info.clone());
+        Ok(info)
+    }
+
+    /// Fast path for getting TypeId by type index (O(1) slot access).
     #[inline(always)]
     pub fn get_type_id(&self, type_id: &std::any::TypeId, id: u32) -> Result<TypeId, Error> {
-        let id_usize = id as usize;
-        if id_usize < self.type_id_index.len() {
-            let type_id_value = self.type_id_index[id_usize];
-            if type_id_value != NO_TYPE_ID {
-                return Ok(type_id_value);
-            }
+        if let Some(Some(slot)) = self.local_slots.get(id as usize) {
+            return Ok(slot.type_info.get_type_id());
         }
         Err(Error::type_error(format!(
-            "TypeId {:?} not found in type_id_index, maybe you forgot to register some types",
+            "TypeId {:?} not found in local_slots",
             type_id
         )))
     }
 
-    /// Fast path for getting type info by type index (avoids HashMap lookup and TypeId::of)
+    /// Fast path for getting TypeId by type index.
     #[inline(always)]
     pub fn get_type_id_by_index(&self, index: u32) -> Result<TypeId, Error> {
-        let id_usize = index as usize;
-        if id_usize < self.type_id_index.len() {
-            let type_id_value = self.type_id_index[id_usize];
-            if type_id_value != NO_TYPE_ID {
-                return Ok(type_id_value);
-            }
+        if let Some(Some(slot)) = self.local_slots.get(index as usize) {
+            return Ok(slot.type_info.get_type_id());
         }
         Err(Error::type_error(format!(
-            "Type index {:?} not found in type_id_index, maybe you forgot to register some types",
+            "Type index {} not found in local_slots",
             index
         )))
     }
 
-    /// Fast path for getting user type ID by type index (avoids HashMap lookup by TypeId)
+    /// Fast path for getting user type ID by type index.
     #[inline(always)]
     pub fn get_user_type_id_by_index(
         &self,
         type_id: &std::any::TypeId,
         id: u32,
     ) -> Result<u32, Error> {
-        let id_usize = id as usize;
-        if id_usize < self.user_type_id_index.len() {
-            let user_type_id = self.user_type_id_index[id_usize];
+        if let Some(Some(slot)) = self.local_slots.get(id as usize) {
+            let user_type_id = slot.type_info.get_user_type_id();
             if user_type_id != NO_USER_TYPE_ID {
                 return Ok(user_type_id);
             }
         }
         Err(Error::type_error(format!(
-            "TypeId {:?} not found in user_type_id_index, maybe you forgot to register some types",
+            "TypeId {:?} not found in local_slots with user type id",
             type_id
         )))
     }
 
-    /// Fast path for getting TypeMeta by type index (avoids HashMap lookup by TypeId)
+    /// Fast path for getting TypeMeta by type index.
     #[inline(always)]
     pub fn get_type_meta_by_index(
         &self,
         type_id: &std::any::TypeId,
         index: u32,
     ) -> Result<Rc<crate::meta::TypeMeta>, Error> {
-        let id_usize = index as usize;
-        if id_usize < self.type_meta_by_index.len() {
-            if let Some(meta) = &self.type_meta_by_index[id_usize] {
-                return Ok(meta.clone());
-            }
+        if let Some(Some(slot)) = self.local_slots.get(index as usize) {
+            return Ok(slot.type_info.get_type_meta());
         }
         Err(Error::type_error(format!(
-            "TypeId {:?} not found in type_meta_by_index, maybe you forgot to register some types",
+            "TypeId {:?} not found in local_slots",
             type_id
         )))
     }
@@ -919,14 +1229,11 @@ impl TypeResolver {
         type_id: &std::any::TypeId,
         index: u32,
     ) -> Result<&crate::meta::TypeMeta, Error> {
-        let id_usize = index as usize;
-        if id_usize < self.type_meta_by_index.len() {
-            if let Some(meta) = &self.type_meta_by_index[id_usize] {
-                return Ok(meta.as_ref());
-            }
+        if let Some(Some(slot)) = self.local_slots.get(index as usize) {
+            return Ok(slot.type_info.get_type_meta_ref());
         }
         Err(Error::type_error(format!(
-            "TypeId {:?} not found in type_meta_by_index, maybe you forgot to register some types",
+            "TypeId {:?} not found in local_slots",
             type_id
         )))
     }
@@ -1034,7 +1341,9 @@ impl TypeResolver {
         self.validate_registration::<S>(&type_info, id)?;
 
         let type_index = S::type_index() as usize;
-        if type_index < self.type_id_index.len() && self.type_id_index[type_index] != NO_TYPE_ID {
+        if type_index < self.rust_type_id_by_index.len()
+            && self.rust_type_id_by_index[type_index].is_some()
+        {
             return Err(Error::type_error(format!(
                 "type index {} is already registered",
                 type_index
@@ -1042,19 +1351,10 @@ impl TypeResolver {
         }
 
         self.publish_registration::<S>(type_info);
-        if type_index >= self.type_id_index.len() {
-            self.type_id_index.resize(type_index + 1, NO_TYPE_ID);
-            self.user_type_id_index
-                .resize(type_index + 1, NO_USER_TYPE_ID);
+        if type_index >= self.rust_type_id_by_index.len() {
             self.rust_type_id_by_index.resize(type_index + 1, None);
         }
         let provider_type_id = std::any::TypeId::of::<S>();
-        let partial = self
-            .partial_type_infos
-            .get(&provider_type_id)
-            .expect("published structural serializer");
-        self.type_id_index[type_index] = partial.type_id;
-        self.user_type_id_index[type_index] = partial.user_type_id;
         self.rust_type_id_by_index[type_index] = Some(provider_type_id);
         Ok(())
     }
@@ -1220,33 +1520,21 @@ impl TypeResolver {
         self.compatible = compatible;
     }
 
+    #[inline(always)]
+    pub fn is_compatible(&self) -> bool {
+        self.compatible
+    }
+
     pub(crate) fn set_xlang(&mut self, xlang: bool) {
         self.xlang = xlang;
     }
 
+    #[inline(always)]
     pub fn is_xlang(&self) -> bool {
         self.xlang
     }
 
     /// Builds the final TypeResolver by completing all partial type infos created during registration.
-    ///
-    /// This method processes all types that were registered with lazy initialization enabled.
-    /// During registration, types are stored in `partial_type_infos` without their complete
-    /// type metadata to avoid circular dependencies. This method:
-    ///
-    /// 1. Iterates through all partial type infos
-    /// 2. Calls their `sorted_field_infos` function to get complete field information
-    /// 3. Builds complete TypeMeta and serializes it to bytes
-    /// 4. Inserts completed type infos into all lookup maps
-    ///
-    /// # Returns
-    ///
-    /// A new TypeResolver with all type infos fully initialized and ready for use.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if any type info fails to complete, such as when field info
-    /// cannot be retrieved or type metadata cannot be serialized.
     #[cold]
     #[inline(never)]
     pub(crate) fn build_final_type_resolver(&self) -> Result<TypeResolver, Error> {
@@ -1254,9 +1542,7 @@ impl TypeResolver {
         let mut target_type_info_map = HashMap::default();
         let mut type_info_map_by_name = HashMap::new();
         let mut type_info_map_by_meta_string_name = HashMap::new();
-        let type_id_index = self.type_id_index.clone();
         let rust_type_id_by_index = self.rust_type_id_by_index.clone();
-        let user_type_id_index = self.user_type_id_index.clone();
 
         for partial_type_info in self.partial_type_infos.values() {
             let harness = &partial_type_info.harness;
@@ -1325,13 +1611,13 @@ impl TypeResolver {
                 user_type_info_by_id.insert(type_info.user_type_id, type_info.clone());
             }
         }
-        let type_meta_by_index: Vec<Option<Rc<crate::meta::TypeMeta>>> = rust_type_id_by_index
+        let local_slots: Vec<Option<LocalTypeSlot>> = rust_type_id_by_index
             .iter()
             .map(|id| {
                 id.and_then(|provider_type_id| {
                     provider_type_info_map
                         .get(&provider_type_id)
-                        .map(|info| info.get_type_meta())
+                        .map(|info| LocalTypeSlot::new_registered(info.clone()))
                 })
             })
             .collect();
@@ -1344,36 +1630,14 @@ impl TypeResolver {
             type_info_map_by_name,
             type_info_map_by_meta_string_name,
             partial_type_infos: HashMap::new(),
-            type_id_index,
-            user_type_id_index,
             rust_type_id_by_index,
-            type_meta_by_index,
+            local_slots,
+            local_variant_type_infos: HashMap::default(),
             compatible: self.compatible,
             xlang: self.xlang,
         })
     }
 
-    /// Clones the TypeResolver including any partial type infos.
-    ///
-    /// **WARNING**: This method is restricted to `pub(crate)` visibility because it clones
-    /// the TypeResolver in its current state, which may include incomplete `partial_type_infos`.
-    ///
-    /// # Important
-    ///
-    /// External code should **not** use this method directly. Instead, use
-    /// [`build_final_type_resolver`](Self::build_final_type_resolver) to obtain a complete
-    /// TypeResolver with all type infos fully initialized.
-    ///
-    /// This method is only used internally for a type resolver without partial type infos:
-    ///
-    /// # Returns
-    ///
-    /// A deep clone of the TypeResolver with all internal Rc instances recreated.
-    /// This ensures thread safety when cloning from multiple threads simultaneously.
-    ///
-    /// # See Also
-    ///
-    /// - [`build_final_type_resolver`](Self::build_final_type_resolver) - Builds a complete resolver
     pub(crate) fn clone(&self) -> TypeResolver {
         // Build a mapping from old Rc<TypeInfo> pointers to new Rc<TypeInfo>
         // to ensure we reuse the same new Rc for the same original TypeInfo
@@ -1435,11 +1699,19 @@ impl TypeResolver {
             })
             .collect();
 
-        // Deep clone the TypeMeta as well
-        let type_meta_by_index: Vec<Option<Rc<TypeMeta>>> = self
-            .type_meta_by_index
+        let local_slots: Vec<Option<LocalTypeSlot>> = self
+            .local_slots
             .iter()
-            .map(|opt| opt.as_ref().map(|meta| Rc::new(meta.deep_clone())))
+            .map(|opt| {
+                opt.as_ref().map(|slot| {
+                    let cloned = get_or_clone_type_info(&slot.type_info);
+                    if slot.type_info.identity_kind() == IdentityKind::Unbound {
+                        LocalTypeSlot::new_unbound(cloned)
+                    } else {
+                        LocalTypeSlot::new_registered(cloned)
+                    }
+                })
+            })
             .collect();
 
         TypeResolver {
@@ -1450,10 +1722,9 @@ impl TypeResolver {
             type_info_map_by_name,
             type_info_map_by_meta_string_name,
             partial_type_infos: HashMap::new(),
-            type_id_index: self.type_id_index.clone(),
-            user_type_id_index: self.user_type_id_index.clone(),
             rust_type_id_by_index: self.rust_type_id_by_index.clone(),
-            type_meta_by_index,
+            local_slots,
+            local_variant_type_infos: HashMap::default(),
             compatible: self.compatible,
             xlang: self.xlang,
         }

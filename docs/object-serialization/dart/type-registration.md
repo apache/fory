@@ -19,11 +19,40 @@ license: |
   limitations under the License.
 ---
 
-Fory needs to know which class corresponds to which type in a serialized message. You do this by registering each class before you serialize or deserialize it.
+Because Dart and Flutter AOT prohibit runtime reflection (`dart:mirrors`), generated schemas and custom serializers are bound onto each `Fory` instance before first use. However, **wire-identity registration (`id:` or `name:`) is optional for declared-type serialization**.
 
-## Choosing a Registration Strategy
+## Binding Generated Types Without Wire Identity (Default)
 
-Fory offers two strategies. Pick one and use it consistently across every language that reads or writes the type.
+When you serialize and deserialize with concrete declared target types (`deserialize<Person>(bytes)` and the built-in typed root container shapes `List<T>`, `List<T?>`, `Set<T>`, `Map<String, T>`, and `Map<int, T>`), omit both `id:` and `name:`:
+
+```dart
+final fory = Fory();
+
+// Bind User as unbound and automatically cascade nested same-library generated structs/enums:
+ModelsForyModule.register(fory, User);
+
+// Or bind every generated type in the library as unbound:
+ModelsForyModule.registerAll(fory);
+```
+
+For custom serializers or unions that are only read via declared types, omit `id:` and `name:` on `registerSerializer`:
+
+```dart
+fory.registerSerializer(ExternalType, const ExternalTypeSerializer());
+```
+
+## When Explicit Wire Identity (`id:` or `name:`) Is Required
+
+Pass `id:` or `name:` (never both) when a type is used in any of the following dynamic scenarios:
+
+- Dynamic `Object?` roots, fields, and dynamic collections (`fory.deserialize<Object?>(bytes)`, `List<Object?>`, `Map<Object?, Object?>`)
+- Polymorphic fields (`@ForyField(dynamic: true)`)
+- Root containers outside the five built-in typed root shapes (`List<T>`, `List<T?>`, `Set<T>`, `Map<String, T>`, `Map<int, T>`) when elements are read dynamically
+- Cross-peer dynamic or untyped deserialization where the reader does not specify a concrete target type
+
+## Choosing a Wire-Identity Strategy
+
+When wire-identity registration is needed, pick one strategy and use it consistently across every language that reads or writes the type.
 
 ### Strategy 1: Numeric ID
 
@@ -59,32 +88,37 @@ to add a namespace prefix.
 
 ## Registering Generated Types
 
-Call the generated `register` function from the `.fory.dart` file. It installs all the serializer metadata for you:
+Call the generated `register` or `registerAll` function from the `.fory.dart` file. It installs all the serializer metadata for you:
 
 ```dart
+// Declared-type binding without wire ID or name (default):
+UserModelsForyModule.register(fory, User);
+
+// Or bind all generated types in the library:
+UserModelsForyModule.registerAll(fory);
+
+// Explicit wire identity when used dynamically:
 UserModelsForyModule.register(fory, User, id: 100);
 ```
 
-For an ordinary inherited type, register the concrete annotated child. Its
+Calling `register(fory, User)` automatically cascades nested generated structs and enums declared in the same library. Types declared in other libraries must be bound through their own generated modules.
+
+For an ordinary inherited type, bind or register the concrete annotated child. Its
 generated serializer already owns the complete flattened child schema; Fory
 does not require separate registration of a superclass or mixin merely because
 it contributes fields.
 
-Register an independently annotated concrete parent only when values whose
+Bind or register an independently annotated concrete parent only when values whose
 actual type is exactly that parent are also serialized. A provider-only
 `@ForyStruct(exposePrivateFields: true)` boundary supplies generated field
 access and has no registration entry of its own. See
 [Struct Inheritance](inheritance.md) for boundary and child-schema options.
 
-External structural serializers use the same generated registration API. Pass
-the external target type:
+External structural serializers use the same generated module API. Pass
+the external target type (omitting `id:`/`name:` for declared-type reads, or passing `id:`/`name:` for dynamic reads):
 
 ```dart
-ExternalSerializersForyModule.register(
-  fory,
-  third_party.User,
-  id: 100,
-);
+ExternalSerializersForyModule.register(fory, third_party.User);
 ```
 
 See [External-Type Serialization](external-types.md) for the declaration.
@@ -92,9 +126,13 @@ See [External-Type Serialization](external-types.md) for the declaration.
 ## Registering a Custom Serializer
 
 Pass a serializer instance directly when a type needs custom wire or
-construction logic:
+construction logic. Omit `id:` and `name:` for declared-type serialization, or pass one of them for dynamic/untyped reads:
 
 ```dart
+// Declared-type binding:
+fory.registerSerializer(ExternalType, const ExternalTypeSerializer());
+
+// Or with explicit wire identity for dynamic/untyped reads:
 fory.registerSerializer(
   ExternalType,
   const ExternalTypeSerializer(),
@@ -104,22 +142,34 @@ fory.registerSerializer(
 
 See [Custom Serializers](custom-serializers.md) for how to implement a serializer.
 
+## Asymmetric Registration
+
+Typed `deserialize<T>(bytes)` reads interoperate asymmetrically: a Dart reader using an unbound binding (`ModelsForyModule.register(fory, User)`) can decode payloads produced by a writer that registered the type with `id:` or `name:`, and a registered reader can decode payloads produced by an unbound writer. Dynamic `Object?` reads always require matching wire-identity registration on both sides.
+
 ## Rules to Follow
 
-- Register **before** the first `serialize`, `serializeTo`, `serializeBuiltin`,
-  `serializeBuiltinTo`, `deserialize`, or `deserializeFrom` call. That first
-  root operation permanently closes registration for the `Fory` instance, even
-  if the operation fails; create a new instance when a different registry is
-  required.
-- Register **every** class that can appear in a message, not only the root type.
-- Do not register generated private-field access companions; register only
-  concrete serialized types.
-- Keep IDs (or names) **stable** once payloads are persisted or exchanged across services. Changing them will break deserialization of old messages.
+- Complete all binding and registration **before** the first `serialize`,
+  `serializeTo`, `serializeBuiltin`, `serializeBuiltinTo`, `deserialize`, or
+  `deserializeFrom` call. That first root operation permanently freezes
+  registration for the `Fory` instance, even if the operation fails; create a
+  new instance when a different registry is required.
+- Bind types from other libraries through their own generated modules; within
+  the same library, `register(fory, RootType)` cascades nested generated
+  structs and enums automatically, and `registerAll(fory)` binds every
+  generated type in the library.
+- When using dynamic `Object?` or `@ForyField(dynamic: true)` fields, register
+  every concrete type that can appear dynamically with an explicit `id:` or
+  `name:`.
+- Do not register generated private-field access companions; bind or register
+  only concrete serialized types.
+- Do not pass both `id:` and `name:` for the same registration call.
+- Keep explicit wire IDs (or names) **stable** once dynamic or persisted
+  payloads are exchanged across services.
 - Do not mix a numeric ID on one side with a name on the other for the same type.
 
 ## Xlang Requirements
 
-The same numeric ID or name must be used in every peer that reads or writes the type. See [Cross-Language Interoperability](basic-serialization.md#cross-language-interoperability) for examples.
+Declared-type reads interoperate across languages without wire IDs or names. When any peer reads dynamically or without a target type, use the same numeric ID or name in every peer that reads or writes the type. See [Cross-Language Interoperability](basic-serialization.md#cross-language-interoperability) for examples.
 
 ## Related Topics
 

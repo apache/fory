@@ -17,7 +17,7 @@
  * under the License.
  */
 
-val foryVersion = "1.8.0-SNAPSHOT"
+val foryVersion = "2.0.0-SNAPSHOT"
 val scala213Version = "2.13.18"
 val repositoryRoot = Def.setting((ThisBuild / baseDirectory).value.getParentFile)
 

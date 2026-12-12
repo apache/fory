@@ -27,8 +27,10 @@ Fory can access and construct directly. Use a
 [custom serializer](custom-serializers.md) when the target needs a custom
 encoding or has private construction invariants.
 
-An external structural serializer is a separate declaration. Register it, then
-select it explicitly at roots, fields, and carrier children.
+An external structural serializer is a separate declaration. Select it explicitly
+at roots, fields, and carrier children; register it only when the target appears
+in dynamic values (`Any`, `AnyObject`, application protocols, `DynamicSerializer`)
+or untyped cross-peer reads.
 
 For one application-owned global implementation, Swift also permits an
 external type to conform retroactively to `Serializer` with `Target == Self`.
@@ -51,11 +53,10 @@ struct UserSerializer {
 }
 ```
 
-Register and use the serializer:
+Use the serializer directly at the root (no registration is required for declared-type reads):
 
 ```swift
 let fory = Fory()
-try fory.register(UserSerializer.self, id: 100)
 
 let user = ThirdParty.User(name: "Alice", age: 32)
 let bytes = try fory.serialize(user, with: UserSerializer.self)

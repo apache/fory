@@ -52,7 +52,7 @@ This avoids allocations but requires exclusive access.
 For concurrent use, use the `threadsafe` package:
 
 ```go
-import "github.com/apache/fory/go/fory/threadsafe"
+import "github.com/apache/fory/go/fory/v2/threadsafe"
 
 // Create thread-safe Fory
 f := threadsafe.New()
@@ -86,16 +86,22 @@ err = f.Deserialize(data, &target)
 data, err := threadsafe.Serialize(f, &value)
 err = threadsafe.Deserialize(f, data, &target)
 
-// Global convenience functions
+// Global convenience functions (work directly for structs without registration)
 data, err := threadsafe.Marshal(&value)
 err = threadsafe.Unmarshal(data, &target)
 ```
 
 ## Type Registration
 
-Register all types before the first serialization or deserialization operation. The
-first operation permanently freezes the wrapper's registrations, even if that
-operation fails. A later registration attempt returns an error.
+Concrete Go structs, `fory.EnumMarker` enums, and `fory.UnionDescriptor` unions
+work with `threadsafe.New()`, `threadsafe.Marshal`, and `threadsafe.Unmarshal`
+without registration when deserializing into concrete target pointers (`&target`).
+
+When registration is required (for `any`/interface targets, custom extensions,
+unmarked enums/unions, or explicit wire identities), register all types before
+the first serialization or deserialization operation. The first operation
+permanently freezes the wrapper's registrations, even if that operation fails; a
+later registration attempt returns `fory.ErrRegistrationFrozen`.
 
 ```go
 f := threadsafe.New()
@@ -179,8 +185,7 @@ This is safer but has allocation overhead.
 
 ```go
 func BenchmarkNonThreadSafe(b *testing.B) {
-    f := fory.New(fory.WithXlang(true))
-    f.RegisterStruct(User{}, 1)
+    f := fory.New()
     user := &User{ID: 1, Name: "Alice"}
 
     for i := 0; i < b.N; i++ {
@@ -191,7 +196,6 @@ func BenchmarkNonThreadSafe(b *testing.B) {
 
 func BenchmarkThreadSafe(b *testing.B) {
     f := threadsafe.New()
-    f.RegisterStruct(User{}, 1)
     user := &User{ID: 1, Name: "Alice"}
 
     for i := 0; i < b.N; i++ {
@@ -210,8 +214,7 @@ For maximum performance with known goroutine count:
 ```go
 func worker(id int) {
     // Each worker has its own Fory instance
-    f := fory.New(fory.WithXlang(true))
-    f.RegisterStruct(User{}, 1)
+    f := fory.New()
 
     for task := range tasks {
         data, _ := f.Serialize(task)
@@ -233,10 +236,6 @@ For dynamic goroutine count or simplicity:
 // Single shared instance
 var f = threadsafe.New()
 
-func init() {
-    f.RegisterStruct(User{}, 1)
-}
-
 func handleRequest(user *User) []byte {
     // Safe from any goroutine
     data, _ := f.Serialize(user)
@@ -247,11 +246,7 @@ func handleRequest(user *User) []byte {
 ### HTTP Handler Example
 
 ```go
-var fory = threadsafe.New()
-
-func init() {
-    fory.RegisterStruct(Response{}, 1)
-}
+var sharedFory = threadsafe.New()
 
 func handler(w http.ResponseWriter, r *http.Request) {
     response := &Response{
@@ -260,7 +255,7 @@ func handler(w http.ResponseWriter, r *http.Request) {
     }
 
     // Safe: threadsafe.Fory handles concurrency
-    data, err := fory.Serialize(response)
+    data, err := sharedFory.Serialize(response)
     if err != nil {
         http.Error(w, err.Error(), 500)
         return

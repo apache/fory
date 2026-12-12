@@ -313,8 +313,47 @@ class TypeVisitor(ABC):
         pass
 
 
-def infer_field_types(type_, field_nullable=False):
-    type_hints = get_type_hints(type_)
+def substitute_typevars(hint, typevar_map):
+    if not typevar_map:
+        return hint
+    if isinstance(hint, typing.TypeVar):
+        return typevar_map.get(hint, hint)
+    origin = _get_origin(hint)
+    args = _get_args(hint)
+    if origin is None or not args:
+        return hint
+    new_args = tuple(substitute_typevars(arg, typevar_map) for arg in args)
+    if new_args == args:
+        return hint
+    if origin is Annotated:
+        return Annotated[(new_args[0], *args[1:])]
+    if origin is typing.Union:
+        return typing.Union[new_args]
+    try:
+        return origin[new_args]
+    except TypeError:
+        try:
+            return hint.copy_with(new_args)
+        except Exception:
+            return hint
+
+
+def resolve_generic_type_hints(generic_alias):
+    origin = _get_origin(generic_alias)
+    args = _get_args(generic_alias)
+    if origin is None or not args:
+        return None, None
+    params = getattr(origin, "__parameters__", ())
+    if not params or len(params) != len(args):
+        return origin, None
+    typevar_map = dict(zip(params, args))
+    base_hints = get_type_hints(origin)
+    resolved = {name: substitute_typevars(hint, typevar_map) for name, hint in base_hints.items()}
+    return origin, resolved
+
+
+def infer_field_types(type_, field_nullable=False, type_hints_override=None):
+    type_hints = type_hints_override if type_hints_override is not None else get_type_hints(type_)
     from pyfory.struct import StructTypeVisitor
 
     visitor = StructTypeVisitor(type_)
@@ -402,6 +441,8 @@ def infer_field(field_name, type_, visitor: TypeVisitor, types_path=None):
                 return infer_field(field_name, unwrapped, visitor, types_path)
             # Non-Optional Union types are treated as "other" types and handled by UnionSerializer
             return visitor.visit_other(field_name, type_, types_path=types_path)
+        elif dataclasses.is_dataclass(origin):
+            return visitor.visit_customized(field_name, type_, types_path=types_path)
         else:
             raise TypeError(f"Collection types should be {list, dict} instead of {type_}")
     else:

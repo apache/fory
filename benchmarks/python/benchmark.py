@@ -51,10 +51,15 @@ DATA_TYPE_ORDER = [
     "struct",
     "sample",
     "mediacontent",
+    "mediacontent_unregistered",
     "structlist",
     "samplelist",
     "mediacontentlist",
+    "mediacontentlist_unregistered",
 ]
+UNREGISTERED_DATATYPES = frozenset(
+    {"mediacontent_unregistered", "mediacontentlist_unregistered"}
+)
 SERIALIZER_ORDER = ["fory", "protobuf", "pickle"]
 OPERATION_ORDER = ["serialize", "deserialize"]
 
@@ -62,9 +67,11 @@ DATA_LABELS = {
     "struct": "NumericStruct",
     "sample": "Sample",
     "mediacontent": "MediaContent",
+    "mediacontent_unregistered": "MediaContentUnregistered",
     "structlist": "NumericStructList",
     "samplelist": "SampleList",
     "mediacontentlist": "MediaContentList",
+    "mediacontentlist_unregistered": "MediaContentListUnregistered",
 }
 SERIALIZER_LABELS = {
     "fory": "Fory",
@@ -387,13 +394,17 @@ def create_media_content_list() -> MediaContentList:
 
 
 def create_benchmark_data() -> Dict[str, Any]:
+    mc = create_media_content()
+    mcl = create_media_content_list()
     return {
         "struct": create_numeric_struct(),
         "sample": create_sample(),
-        "mediacontent": create_media_content(),
+        "mediacontent": mc,
+        "mediacontent_unregistered": mc,
         "structlist": create_numeric_struct_list(),
         "samplelist": create_sample_list(),
-        "mediacontentlist": create_media_content_list(),
+        "mediacontentlist": mcl,
+        "mediacontentlist_unregistered": mcl,
     }
 
 
@@ -663,6 +674,20 @@ def build_fory_v2() -> pyfory.Fory:
     return fory
 
 
+def build_fory_unregistered() -> pyfory.Fory:
+    return pyfory.Fory(xlang=True, compatible=True, ref=False)
+
+
+UNREGISTERED_TARGETS_V1 = {
+    "mediacontent_unregistered": MediaContent,
+    "mediacontentlist_unregistered": MediaContentList,
+}
+UNREGISTERED_TARGETS_V2 = {
+    "mediacontent_unregistered": MediaContentV2,
+    "mediacontentlist_unregistered": MediaContentListV2,
+}
+
+
 def schema_mismatch_enabled() -> bool:
     return os.getenv(SCHEMA_MISMATCH_ENV) == "1"
 
@@ -670,8 +695,7 @@ def schema_mismatch_enabled() -> bool:
 def validate_schema_mismatch_selection(selected_serializers: List[str]) -> None:
     if schema_mismatch_enabled() and selected_serializers != ["fory"]:
         raise ValueError(
-            f"{SCHEMA_MISMATCH_ENV}=1 supports only Fory benchmarks; "
-            "rerun with --serializer fory"
+            f"{SCHEMA_MISMATCH_ENV}=1 supports only Fory benchmarks; rerun with --serializer fory"
         )
 
 
@@ -684,7 +708,7 @@ def verify_schema_mismatch(datatype: str, decoded: Any, expected: Any) -> None:
         if not isinstance(decoded, SampleV2) or decoded.int_value != expected.int_value:
             raise AssertionError("SampleV2 schema mismatch read failed")
         return
-    if datatype == "mediacontent":
+    if datatype in ("mediacontent", "mediacontent_unregistered"):
         if (
             not isinstance(decoded, MediaContentV2)
             or not isinstance(decoded.media, MediaV2)
@@ -713,7 +737,7 @@ def verify_schema_mismatch(datatype: str, decoded: Any, expected: Any) -> None:
         ):
             raise AssertionError("SampleListV2 schema mismatch read failed")
         return
-    if datatype == "mediacontentlist":
+    if datatype in ("mediacontentlist", "mediacontentlist_unregistered"):
         if (
             not isinstance(decoded, MediaContentListV2)
             or not decoded.media_content_list
@@ -737,10 +761,18 @@ def verify_fory_schema_mismatch(
     *,
     writer: pyfory.Fory,
     reader: pyfory.Fory,
+    unregistered_writer: pyfory.Fory,
+    unregistered_reader: pyfory.Fory,
 ) -> None:
     for datatype in selected_datatypes:
         value = benchmark_data[datatype]
-        decoded = reader.deserialize(writer.serialize(value))
+        if datatype in UNREGISTERED_DATATYPES:
+            decoded = unregistered_reader.deserialize(
+                unregistered_writer.serialize(value),
+                UNREGISTERED_TARGETS_V2[datatype],
+            )
+        else:
+            decoded = reader.deserialize(writer.serialize(value))
         verify_schema_mismatch(datatype, decoded, value)
 
 
@@ -786,6 +818,10 @@ def fory_deserialize(fory: pyfory.Fory, binary: bytes) -> None:
     fory.deserialize(binary)
 
 
+def fory_deserialize_target(fory: pyfory.Fory, binary: bytes, target_type: Any) -> None:
+    fory.deserialize(binary, target_type)
+
+
 def pickle_serialize(obj: Any) -> None:
     pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
 
@@ -820,9 +856,25 @@ def build_case(
     *,
     fory_writer: pyfory.Fory,
     fory_reader: pyfory.Fory,
+    fory_unreg_writer: pyfory.Fory,
+    fory_unreg_reader: pyfory.Fory,
+    schema_mismatch: bool,
     bench_pb2,
 ) -> Tuple[Callable[..., Any], Tuple[Any, ...]]:
     if serializer == "fory":
+        if datatype in UNREGISTERED_DATATYPES:
+            if operation == "serialize":
+                return fory_serialize, (fory_unreg_writer, obj)
+            target = (
+                UNREGISTERED_TARGETS_V2[datatype]
+                if schema_mismatch
+                else UNREGISTERED_TARGETS_V1[datatype]
+            )
+            return fory_deserialize_target, (
+                fory_unreg_reader,
+                fory_unreg_writer.serialize(obj),
+                target,
+            )
         if operation == "serialize":
             return fory_serialize, (fory_writer, obj)
         return fory_deserialize, (fory_reader, fory_writer.serialize(obj))
@@ -849,26 +901,33 @@ def calculate_serialized_sizes(
     selected_datatypes: Iterable[str],
     *,
     fory: pyfory.Fory,
+    fory_unreg: pyfory.Fory,
     bench_pb2,
     selected_serializers: Iterable[str],
     schema_mismatch: bool,
 ) -> Dict[str, Dict[str, int]]:
     sizes: Dict[str, Dict[str, int]] = {}
     serializer_names = (
-        list(selected_serializers) if schema_mismatch else SERIALIZER_ORDER
+        list(selected_serializers)
+        if schema_mismatch or bench_pb2 is None
+        else SERIALIZER_ORDER
     )
     for datatype in selected_datatypes:
         obj = benchmark_data[datatype]
         datatype_sizes: Dict[str, int] = {}
 
         if "fory" in serializer_names:
-            datatype_sizes["fory"] = len(fory.serialize(obj))
+            active_fory = fory_unreg if datatype in UNREGISTERED_DATATYPES else fory
+            datatype_sizes["fory"] = len(active_fory.serialize(obj))
+        if datatype in UNREGISTERED_DATATYPES:
+            sizes[datatype] = datatype_sizes
+            continue
         if "pickle" in serializer_names:
             datatype_sizes["pickle"] = len(
                 pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
             )
 
-        if "protobuf" in serializer_names:
+        if "protobuf" in serializer_names and bench_pb2 is not None:
             to_pb, _, _ = PROTO_CONVERTERS[datatype]
             datatype_sizes["protobuf"] = len(to_pb(bench_pb2, obj).SerializeToString())
 
@@ -894,9 +953,11 @@ def benchmark_number(base_number: int, datatype: str) -> int:
         "struct": 1.0,
         "sample": 0.5,
         "mediacontent": 0.4,
+        "mediacontent_unregistered": 0.4,
         "structlist": 0.25,
         "samplelist": 0.2,
         "mediacontentlist": 0.15,
+        "mediacontentlist_unregistered": 0.15,
     }
     return max(1, int(base_number * scale.get(datatype, 1.0)))
 
@@ -961,14 +1022,15 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
 
-    proto_dir = Path(args.proto_dir)
-    bench_pb2 = load_bench_pb2(proto_dir)
-
     selected_datatypes = parse_csv_list(args.data, DATA_TYPE_ORDER, DATA_TYPE_ORDER)
     selected_serializers = parse_csv_list(
         args.serializer, SERIALIZER_ORDER, SERIALIZER_ORDER
     )
     validate_schema_mismatch_selection(selected_serializers)
+    proto_dir = Path(args.proto_dir)
+    bench_pb2 = (
+        load_bench_pb2(proto_dir) if "protobuf" in selected_serializers else None
+    )
     selected_operations = (
         OPERATION_ORDER if args.operation == "all" else [args.operation]
     )
@@ -977,12 +1039,16 @@ def main() -> int:
     mismatch = schema_mismatch_enabled()
     fory_writer = build_fory_v1()
     fory_reader = build_fory_v2() if mismatch else build_fory_v1()
+    fory_unreg_writer = build_fory_unregistered()
+    fory_unreg_reader = build_fory_unregistered()
     if mismatch:
         verify_fory_schema_mismatch(
             benchmark_data,
             selected_datatypes,
             writer=fory_writer,
             reader=fory_reader,
+            unregistered_writer=fory_unreg_writer,
+            unregistered_reader=fory_unreg_reader,
         )
 
     print(
@@ -1000,6 +1066,8 @@ def main() -> int:
         call_number = benchmark_number(args.number, datatype)
         for operation in selected_operations:
             for serializer in selected_serializers:
+                if datatype in UNREGISTERED_DATATYPES and serializer != "fory":
+                    continue
                 case_name = benchmark_name(serializer, datatype, operation)
                 print(f"Running {case_name} ...", end=" ", flush=True)
 
@@ -1010,6 +1078,9 @@ def main() -> int:
                     obj,
                     fory_writer=fory_writer,
                     fory_reader=fory_reader,
+                    fory_unreg_writer=fory_unreg_writer,
+                    fory_unreg_reader=fory_unreg_reader,
+                    schema_mismatch=mismatch,
                     bench_pb2=bench_pb2,
                 )
                 mean, stdev = run_benchmark(
@@ -1040,6 +1111,7 @@ def main() -> int:
         benchmark_data,
         selected_datatypes,
         fory=fory_writer,
+        fory_unreg=fory_unreg_writer,
         bench_pb2=bench_pb2,
         selected_serializers=selected_serializers,
         schema_mismatch=mismatch,

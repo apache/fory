@@ -29,19 +29,23 @@ Before deserialization:
 
 - Authenticate the sender and protect message integrity at the transport or storage layer.
 - Enforce request or file size, timeout, and concurrency limits outside Fory.
-- Register only the application types the endpoint accepts and configure the reader before its
-  first root operation.
+- Deserialize into concrete struct target pointers (`f.Deserialize(data, &target)`) where possible;
+  when `any` or interface targets are needed, register only the concrete types the endpoint accepts
+  before the first root operation (which permanently freezes registration).
 - Validate the deserialized value against application authorization and domain rules before use.
 
 ## Built-in safeguards
 
 Security-related configuration:
 
-- Register only the expected structs before deserializing untrusted data.
-- Use `WithMaxDepth(...)` to reject unexpectedly deep payloads.
+- Prefer concrete struct target pointers over broad `any` or interface-typed fields for untrusted
+  input. Unregistered structs are rejected when deserialized into `any` or interface targets.
+- When `any` or Go interface fields are required, register only the expected concrete types before
+  deserializing untrusted data.
+- Use `WithMaxDepth(...)`, `WithMaxGraphMemoryBytes(...)`, and
+  `WithMaxUnbackedContainerItems(...)` to bound nesting depth, graph allocations, and container work.
 - Keep remote metadata size limits at their defaults unless a trusted peer needs larger metadata.
   Schema-version limits bound caching; additional valid schemas are decoded without caching.
-- Prefer concrete struct fields over broad `any` or interface-typed fields for untrusted input.
 
 ## Verification
 

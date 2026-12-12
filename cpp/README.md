@@ -64,16 +64,13 @@ struct Person {
 };
 
 int main() {
-  // Create an xlang Fory instance.
-  auto fory = fory::serialization::Fory::builder().xlang(true).build();
-
-  // Register type
-  fory.register_struct<Person>(1);
+  // Create a Fory instance (defaults: xlang=true, compatible=true, track_ref=true).
+  auto fory = fory::serialization::Fory::builder().build();
 
   // Create object
   Person person{"Alice", 30, "alice@example.com"};
 
-  // Serialize
+  // Serialize without explicit registration for concrete declared types
   auto result = fory.serialize(person);
   if (!result.ok()) {
     std::cerr << "Serialization failed: " << result.error().message() << std::endl;
@@ -81,7 +78,7 @@ int main() {
   }
   std::vector<uint8_t> bytes = std::move(result.value());
 
-  // Deserialize
+  // Deserialize into the concrete declared type
   auto decoded = fory.deserialize<Person>(bytes);
   if (!decoded.ok()) {
     std::cerr << "Deserialization failed: " << decoded.error().message() << std::endl;
@@ -131,9 +128,7 @@ public:
   FORY_STRUCT(Person, name, age, address, hobbies, metadata);
 };
 
-auto fory = fory::serialization::Fory::builder().xlang(true).build();
-fory.register_struct<Address>(100);
-fory.register_struct<Person>(200);
+auto fory = fory::serialization::Fory::builder().build();
 
 Person person{
     "John Doe",
@@ -162,8 +157,10 @@ struct Foo {
 FORY_STRUCT(Foo, id, name);
 } // namespace thirdparty
 
-auto fory = fory::serialization::Fory::builder().xlang(true).build();
-fory.register_struct<thirdparty::Foo>(1);
+auto fory = fory::serialization::Fory::builder().build();
+thirdparty::Foo foo{1, "example"};
+auto bytes = fory.serialize(foo).value();
+auto decoded = fory.deserialize<thirdparty::Foo>(bytes).value();
 ```
 
 ### 1.2 Inherited Fields
@@ -230,17 +227,13 @@ struct PersonV2 {
   FORY_STRUCT(PersonV2, name, age, phone);
 };
 
-auto fory1 = fory::serialization::Fory::builder().xlang(true).build();
-fory1.register_struct<PersonV1>(1);
-
-auto fory2 = fory::serialization::Fory::builder().xlang(true).build();
-fory2.register_struct<PersonV2>(1);
+auto fory = fory::serialization::Fory::builder().build();
 
 PersonV1 v1{"Alice", 30, "123 Main St"};
-auto bytes = fory1.serialize(v1).value();
+auto bytes = fory.serialize(v1).value();
 
 // Deserialize with V2 - missing fields get default values
-auto v2 = fory2.deserialize<PersonV2>(bytes).value();
+auto v2 = fory.deserialize<PersonV2>(bytes).value();
 assert(v2.name == "Alice");
 assert(v2.phone == std::nullopt);
 ```
@@ -316,12 +309,12 @@ assert(row.get_bool(4) == true);              // is_active
 
 ## Cross-Language Serialization
 
-Apache Fory™ supports seamless data exchange across multiple languages:
+Apache Fory™ supports seamless data exchange across multiple languages. Concrete declared types interoperate across languages without registration. Register matching type IDs or names when any peer deserializes dynamically (without a declared target type) or uses polymorphic fields or `std::any`:
 
 ```cpp
 auto fory = fory::serialization::Fory::builder().xlang(true).build();
 
-// Register types with consistent IDs across languages
+// Optional for concrete declared reads; required for dynamic/polymorphic peers
 fory.register_struct<MyStruct>(1);
 ```
 

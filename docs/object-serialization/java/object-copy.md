@@ -179,8 +179,14 @@ the value you are copying.
 
 ## Class Registration
 
-When class registration is enabled, register application classes before copying their object
-graphs.
+Plain data classes work with `fory.copy(obj)` without registration even when
+`requireClassRegistration(true)` (the default) is enabled.
+
+Register classes explicitly before the first `serialize`, `deserialize`, or `copy` call when
+copying native-mode non-plain-data classes (`Throwable`, `Externalizable`, classes with custom JDK
+serialization hooks, custom `Collection`/`Map` subclasses, or non-allowlisted JDK classes) or when
+installing custom serializers (`registerSerializer` / `registerSerializerAndType`). Registration
+freezes permanently on the first root operation, including `copy`.
 
 ```java
 import org.apache.fory.Fory;
@@ -188,11 +194,9 @@ import org.apache.fory.Fory;
 public class Example {
   public static void main(String[] args) {
     Fory fory = Fory.builder().withXlang(false)
-      .requireClassRegistration(true)
       .withRefCopy(true)
       .build();
 
-    fory.register(Order.class);
     Order copied = fory.copy(new Order());
   }
 }

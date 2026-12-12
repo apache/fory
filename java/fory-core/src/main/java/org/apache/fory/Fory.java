@@ -51,6 +51,7 @@ import org.apache.fory.logging.Logger;
 import org.apache.fory.logging.LoggerFactory;
 import org.apache.fory.memory.MemoryBuffer;
 import org.apache.fory.memory.MemoryUtils;
+import org.apache.fory.reflect.TypeRef;
 import org.apache.fory.resolver.ClassResolver;
 import org.apache.fory.resolver.SharedRegistry;
 import org.apache.fory.resolver.TypeChecker;
@@ -61,7 +62,9 @@ import org.apache.fory.serializer.BufferCallback;
 import org.apache.fory.serializer.BufferObject;
 import org.apache.fory.serializer.Serializer;
 import org.apache.fory.serializer.SerializerFactory;
+import org.apache.fory.type.GenericType;
 import org.apache.fory.type.Generics;
+import org.apache.fory.type.TypeUtils;
 import org.apache.fory.util.ExceptionUtils;
 import org.apache.fory.util.Preconditions;
 import org.apache.fory.util.StringUtils;
@@ -69,7 +72,8 @@ import org.apache.fory.util.StringUtils;
 /**
  * Cross-language header layout: 1-byte bitmap.
  *
- * <p>Bit 0: xlang flag, Bit 1: out-of-band flag, Bits 2-7 reserved.
+ * <p>Bit 0: xlang flag, Bit 1: out-of-band flag, Bits 2-5 reserved (0), Bits 6-7 protocol
+ * generation (`01` = Fory 2.0, `00` = legacy 1.x rejected).
  *
  * <p>serialize/deserialize are the root object APIs. Nested serialization and deserialization go
  * through {@link WriteContext} and {@link ReadContext}.
@@ -87,9 +91,11 @@ public final class Fory implements BaseFory {
   // this flag indicates that the object is a referencable and first write.
   public static final byte REF_VALUE_FLAG = 0;
   public static final byte NOT_SUPPORT_XLANG = 0;
+  private static final byte PROTOCOL_GEN_MASK = (byte) 0xC0;
+  private static final byte PROTOCOL_GEN_2 = (byte) 0x40;
   private static final byte isCrossLanguageFlag = 1;
   private static final byte isOutOfBandFlag = 1 << 1;
-  private static final byte reservedBitmapFlags = (byte) ~0b11;
+  private static final byte reservedBitmapFlags = (byte) 0x3C;
 
   private final Config config;
   private final TypeResolver typeResolver;
@@ -101,6 +107,8 @@ public final class Fory implements BaseFory {
   private final CopyContext copyContext;
   private final IdentityHashMap<ForyModule, Boolean> installedModules = new IdentityHashMap<>();
   private final byte headerBitmap;
+  private final boolean trackingRef;
+  private boolean registrationFinished;
   private MemoryBuffer buffer;
 
   private static String[] splitRegistrationName(String name) {
@@ -137,7 +145,8 @@ public final class Fory implements BaseFory {
     }
     this.sharedRegistry = sharedRegistry;
     this.classLoader = classLoader;
-    headerBitmap = config.isXlang() ? isCrossLanguageFlag : 0;
+    headerBitmap = (byte) (PROTOCOL_GEN_2 | (config.isXlang() ? isCrossLanguageFlag : 0));
+    trackingRef = config.trackingRef();
     RefWriter refWriter;
     RefReader refReader;
     if (config.trackingRef()) {
@@ -307,9 +316,14 @@ public final class Fory implements BaseFory {
   }
 
   private void ensureRegistrationFinished() {
-    if (!typeResolver.isRegistrationFinished()) {
-      typeResolver.finishRegistration();
+    if (!registrationFinished) {
+      finishRegistration();
     }
+  }
+
+  private void finishRegistration() {
+    registrationFinished = true;
+    typeResolver.finishRegistration();
   }
 
   @Override
@@ -463,6 +477,51 @@ public final class Fory implements BaseFory {
   }
 
   @Override
+  public <T> T deserialize(byte[] bytes, TypeRef<T> typeRef) {
+    return deserialize(MemoryUtils.wrap(bytes), typeRef);
+  }
+
+  @Override
+  public <T> T deserialize(MemoryBuffer buffer, TypeRef<T> typeRef) {
+    Preconditions.checkNotNull(typeRef, "typeRef must not be null");
+    ensureRegistrationFinished();
+    byte bitmap = buffer.readByte();
+    if (bitmap != headerBitmap) {
+      checkHeaderBitmapWithoutOutOfBand(bitmap);
+    }
+    readContext.prepare(buffer, null, false);
+    try {
+      try {
+        jitContext.lock();
+        if (readContext.getDepth() > 0) {
+          throwDepthDeserializationException();
+        }
+        return deserializeByTypeRef(buffer, typeRef);
+      } finally {
+        jitContext.unlock();
+      }
+    } catch (Throwable t) {
+      throw ExceptionUtils.handleReadFailed(this, t);
+    } finally {
+      readContext.reset();
+    }
+  }
+
+  @Override
+  public <T> T deserialize(ForyInputStream inputStream, TypeRef<T> typeRef) {
+    try {
+      return deserialize(inputStream.getBuffer(), typeRef);
+    } finally {
+      inputStream.shrinkBuffer();
+    }
+  }
+
+  @Override
+  public <T> T deserialize(ForyReadableChannel channel, TypeRef<T> typeRef) {
+    return deserialize(channel.getBuffer(), typeRef);
+  }
+
+  @Override
   public Object deserialize(byte[] bytes, Iterable<MemoryBuffer> outOfBandBuffers) {
     return deserialize(MemoryUtils.wrap(bytes), outOfBandBuffers);
   }
@@ -551,23 +610,109 @@ public final class Fory implements BaseFory {
 
   @SuppressWarnings("unchecked")
   private <T> T deserializeByType(MemoryBuffer buffer, Class<T> type) {
-    // The outer root operation resets generic state after failure; balance this push here only
-    // after a successful read.
-    readContext
-        .getGenerics()
-        .pushGenericType(typeResolver.buildGenericType(type), readContext.getDepth());
-    RefReader refReader = readContext.getRefReader();
-    int nextReadRefId = refReader.tryPreserveRefId(buffer);
-    if (nextReadRefId < NOT_NULL_VALUE_FLAG) {
-      T value = (T) refReader.getReadRef();
-      readContext.getGenerics().popGenericType(readContext.getDepth());
-      return value;
+    if (type == null || type == Object.class) {
+      return (T) readContext.readRootRef();
     }
-    TypeInfo typeInfo = typeResolver.readTypeInfo(readContext, type);
-    T value = (T) readContext.readNonRef(typeInfo);
-    refReader.setReadRef(nextReadRefId, value);
+    TypeResolver.RootTarget rootTarget = typeResolver.resolveRootTarget(type);
+    TypeInfo expected = rootTarget.expectedTypeInfo;
+    if (!trackingRef && !rootTarget.needsGenerics && expected != null) {
+      if (buffer.readByte() == NULL_FLAG) {
+        return null;
+      }
+      TypeInfo typeInfo = typeResolver.readTypeInfo(readContext, expected);
+      Object value = readContext.readNonRef(typeInfo);
+      if (value != null && !type.isInstance(value)) {
+        checkRootTargetTypeMismatch(type, value);
+      }
+      return (T) value;
+    }
+    return deserializeByTypeSlow(buffer, type, rootTarget);
+  }
+
+  @SuppressWarnings("unchecked")
+  private <T> T deserializeByTypeSlow(
+      MemoryBuffer buffer, Class<T> type, TypeResolver.RootTarget rootTarget) {
+    if (rootTarget.needsGenerics) {
+      // The outer root operation resets generic state after failure; balance this push here only
+      // after a successful read.
+      readContext.getGenerics().pushGenericType(rootTarget.genericType, readContext.getDepth());
+    }
+    Object value;
+    if (trackingRef) {
+      RefReader refReader = readContext.getRefReader();
+      int nextReadRefId = refReader.tryPreserveRefId(buffer);
+      if (nextReadRefId < NOT_NULL_VALUE_FLAG) {
+        value = refReader.getReadRef();
+      } else {
+        TypeInfo typeInfo =
+            rootTarget.expectedTypeInfo != null
+                ? typeResolver.readTypeInfo(readContext, rootTarget.expectedTypeInfo)
+                : typeResolver.readTypeInfo(readContext, type);
+        value = readContext.readNonRef(typeInfo);
+        refReader.setReadRef(nextReadRefId, value);
+      }
+    } else {
+      byte headFlag = buffer.readByte();
+      if (headFlag == NULL_FLAG) {
+        value = null;
+      } else {
+        TypeInfo typeInfo =
+            rootTarget.expectedTypeInfo != null
+                ? typeResolver.readTypeInfo(readContext, rootTarget.expectedTypeInfo)
+                : typeResolver.readTypeInfo(readContext, type);
+        value = readContext.readNonRef(typeInfo);
+      }
+    }
+    if (rootTarget.needsGenerics) {
+      readContext.getGenerics().popGenericType(readContext.getDepth());
+    }
+    if (value != null && !type.isInstance(value)) {
+      checkRootTargetTypeMismatch(type, value);
+    }
+    return (T) value;
+  }
+
+  @SuppressWarnings("unchecked")
+  private <T> T deserializeByTypeRef(MemoryBuffer buffer, TypeRef<T> typeRef) {
+    Class<?> rawType = typeRef.getRawType();
+    if (rawType == Object.class) {
+      return (T) readContext.readRootRef();
+    }
+    GenericType genericType = typeResolver.buildGenericType(typeRef);
+    readContext.getGenerics().pushGenericType(genericType, readContext.getDepth());
+    Object value;
+    if (trackingRef) {
+      RefReader refReader = readContext.getRefReader();
+      int nextReadRefId = refReader.tryPreserveRefId(buffer);
+      if (nextReadRefId < NOT_NULL_VALUE_FLAG) {
+        value = refReader.getReadRef();
+      } else {
+        TypeInfo typeInfo = typeResolver.readTypeInfo(readContext, rawType);
+        value = readContext.readNonRef(typeInfo);
+        refReader.setReadRef(nextReadRefId, value);
+      }
+    } else {
+      byte headFlag = buffer.readByte();
+      if (headFlag == NULL_FLAG) {
+        value = null;
+      } else {
+        TypeInfo typeInfo = typeResolver.readTypeInfo(readContext, rawType);
+        value = readContext.readNonRef(typeInfo);
+      }
+    }
     readContext.getGenerics().popGenericType(readContext.getDepth());
-    return value;
+    if (value != null && !rawType.isInstance(value)) {
+      checkRootTargetTypeMismatch(rawType, value);
+    }
+    return (T) value;
+  }
+
+  private static void checkRootTargetTypeMismatch(Class<?> type, Object value) {
+    if (type.isPrimitive() && TypeUtils.wrap(type).isInstance(value)) {
+      return;
+    }
+    throw new ClassCastException(
+        "Cannot cast deserialized " + value.getClass().getName() + " to " + type.getName());
   }
 
   private void checkHeaderBitmapWithoutOutOfBand(byte bitmap) {
@@ -577,6 +722,18 @@ public final class Fory implements BaseFory {
   }
 
   private boolean checkHeaderBitmap(byte bitmap) {
+    int protocolGen = bitmap & PROTOCOL_GEN_MASK;
+    if (protocolGen != PROTOCOL_GEN_2) {
+      if (protocolGen == 0) {
+        throw new IllegalArgumentException(
+            "Unsupported Fory 1.x wire payload (header 0x"
+                + Integer.toHexString(Byte.toUnsignedInt(bitmap))
+                + "); Fory 2.0 requires protocol generation 1 (0x40).");
+      }
+      throw new IllegalArgumentException(
+          "Unsupported Fory wire protocol generation in header 0x"
+              + Integer.toHexString(Byte.toUnsignedInt(bitmap)));
+    }
     Preconditions.checkArgument(
         (bitmap & reservedBitmapFlags) == 0,
         "Serialized payload uses reserved header bitmap flags 0x%s",

@@ -56,7 +56,8 @@ Fory fory = Fory.builder().withXlang(false)
   .build();
 
 byte[] bytes = fory.serialize(object);
-System.out.println(fory.deserialize(bytes));
+MyClass decoded = fory.deserialize(bytes, MyClass.class);
+System.out.println(decoded);
 ```
 
 This compatible mode involves serializing class metadata into the serialized output. Despite Fory's use of sophisticated compression techniques to minimize overhead, there is still some additional space cost associated with class metadata.
@@ -80,18 +81,18 @@ Fory supports sharing type metadata (class name, field name, final field type in
 // Fory.builder()
 //   .withXlang(false)
 //   .withRefTracking(false)
-//   // share meta across serialization.
-//   .withMetaShare(true)
+//   // share meta across serializations on one stream or connection.
+//   .withScopedMetaShare(false)
 
 // Not thread-safe fory.
-MetaWriteContext writeContext = xxx;
+MetaWriteContext writeContext = new MetaWriteContext();
 fory.setMetaWriteContext(writeContext);
 byte[] bytes = fory.serialize(o);
 
 // Not thread-safe fory.
-MetaReadContext readContext = xxx;
+MetaReadContext readContext = new MetaReadContext();
 fory.setMetaReadContext(readContext);
-fory.deserialize(bytes);
+MyClass decoded = fory.deserialize(bytes, MyClass.class);
 ```
 
 ### Thread-Safe Meta Sharing
@@ -106,10 +107,10 @@ byte[] serialized = fory.execute(
 );
 
 // Thread-safe fory
-Object newObj = fory.execute(
+BeanA newObj = fory.execute(
   f -> {
     f.setMetaReadContext(readContext);
-    return f.deserialize(serialized);
+    return f.deserialize(serialized, BeanA.class);
   }
 );
 ```
@@ -124,66 +125,27 @@ For more details, please refer to the [Meta Sharing specification](https://fory.
 
 ## Deserialize Unknown Classes
 
-Fory supports deserializing non-existent or unknown classes. This feature can be enabled by `ForyBuilder#deserializeUnknownClass(true)`.
+Fory supports deserializing non-existent or unknown classes via
+`ForyBuilder#withDeserializeUnknownClass(boolean)`.
 
-When enabled and metadata sharing is enabled, Fory will store the deserialized data of this type in a lazy subclass of Map. By using the lazy map implemented by Fory, the rebalance cost of filling map during deserialization can be avoided, which further improves performance.
+In compatible mode, unknown named or ID-registered classes can be skipped or stored in a lazy map
+representation when metadata sharing is enabled. If that data is later sent to a process where the
+class exists, it can be deserialized into the real type without losing fields. When metadata sharing
+is not enabled, the unknown class data is skipped and Fory returns an `UnknownEmptyStruct` marker
+object.
 
-If this data is sent to another process and the class exists in this process, the data will be deserialized into the object of this type without losing any information.
-
-If metadata sharing is not enabled, the new class data is skipped and Fory returns an `UnknownEmptyStruct` marker object.
-
-## Copy/Map Object from One Type to Another
-
-Fory supports mapping objects from one type to another type.
-
-**Notes:**
-
-1. This mapping will execute a deep copy. All mapped fields are serialized into binary and deserialized from that binary to map into another type.
-2. All struct types must be registered with the same ID, otherwise Fory cannot map to the correct struct type. Be careful when you use `Fory#register(Class)`, because Fory will allocate an auto-grown ID which might be inconsistent if you register classes with different order between Fory instances.
-
-```java
-public class StructMappingExample {
-  static class Struct1 {
-    int f1;
-    String f2;
-
-    public Struct1(int f1, String f2) {
-      this.f1 = f1;
-      this.f2 = f2;
-    }
-  }
-
-  static class Struct2 {
-    int f1;
-    String f2;
-    double f3;
-  }
-
-  static ThreadSafeFory fory1 = Fory.builder().withXlang(false)
-    .buildThreadSafeFory();
-  static ThreadSafeFory fory2 = Fory.builder().withXlang(false)
-    .buildThreadSafeFory();
-
-  static {
-    fory1.register(Struct1.class);
-    fory2.register(Struct2.class);
-  }
-
-  public static void main(String[] args) {
-    Struct1 struct1 = new Struct1(10, "abc");
-    Struct2 struct2 = (Struct2) fory2.deserialize(fory1.serialize(struct1));
-    Assert.assertEquals(struct2.f1, struct1.f1);
-    Assert.assertEquals(struct2.f2, struct1.f2);
-    struct1 = (Struct1) fory1.deserialize(fory2.serialize(struct2));
-    Assert.assertEquals(struct1.f1, struct2.f1);
-    Assert.assertEquals(struct1.f2, struct2.f2);
-  }
-}
-```
+For unregistered (`UNBOUND`) compatible structs, untyped `fory.deserialize(bytes)` rejects them by
+default. Untyped `deserialize(bytes)` materializes `UNBOUND` compatible structs into
+`UnknownClass.UnknownStruct` only when `withDeserializeUnknownClass(true)` is explicitly set on the
+builder.
 
 ## Deserialize POJO into Another Type
 
-Fory allows you to serialize one POJO and deserialize it into a different POJO. The different POJO means schema inconsistency, so use compatible mode.
+Fory allows you to serialize one POJO and deserialize it into a different POJO in compatible mode.
+When the target class is known at the call site, pass it directly to
+`deserialize(data, TargetClass.class)`. This works without registering either type, and also
+interoperates across unregistered (`UNBOUND`), ID-registered (`BY_ID`), and name-registered
+(`BY_NAME`) peers:
 
 ```java
 public class DeserializeIntoType {
@@ -210,6 +172,53 @@ public class DeserializeIntoType {
     Struct1 struct1 = new Struct1(10, "abc");
     byte[] data = fory.serialize(struct1);
     Struct2 struct2 = fory.deserialize(data, Struct2.class);
+  }
+}
+```
+
+## Copy/Map Object from One Type to Another
+
+When deserializing without a target class (`fory.deserialize(bytes)`), both `Fory` instances must
+register the source and target classes under the same ID or name so Fory can resolve the target
+class dynamically. Prefer explicit IDs or names rather than auto-assigned IDs from `register(Class)`
+so registration order cannot drift:
+
+```java
+public class StructMappingExample {
+  static class Struct1 {
+    int f1;
+    String f2;
+
+    public Struct1(int f1, String f2) {
+      this.f1 = f1;
+      this.f2 = f2;
+    }
+  }
+
+  static class Struct2 {
+    int f1;
+    String f2;
+    double f3;
+  }
+
+  static ThreadSafeFory fory1 = Fory.builder().withXlang(false)
+    .buildThreadSafeFory();
+  static ThreadSafeFory fory2 = Fory.builder().withXlang(false)
+    .buildThreadSafeFory();
+
+  static {
+    fory1.register(Struct1.class, 100);
+    fory2.register(Struct2.class, 100);
+  }
+
+  public static void main(String[] args) {
+    Struct1 struct1 = new Struct1(10, "abc");
+    Struct2 struct2 = (Struct2) fory2.deserialize(fory1.serialize(struct1));
+    Assert.assertEquals(struct2.f1, struct1.f1);
+    Assert.assertEquals(struct2.f2, struct1.f2);
+    struct1 = (Struct1) fory1.deserialize(fory2.serialize(struct2));
+    Assert.assertEquals(struct1.f1, struct2.f1);
+    Assert.assertEquals(struct1.f2, struct2.f2);
   }
 }
 ```
@@ -267,7 +276,7 @@ public class SameSchemaMessage {
 
 1. **Use COMPATIBLE mode for evolving schemas**: When classes may change between versions
 2. **Enable meta sharing for network communication**: Reduces bandwidth for repeated serializations
-3. **Use consistent type IDs for struct mapping**: Ensure same registration order or explicit IDs
+3. **Pass the target class for cross-type deserialization**: Use `deserialize(bytes, Target.class)` to evolve or map types without registration, or share explicit type IDs/names when untyped reads are required
 4. **Consider space overhead**: Compatible mode adds metadata, balance with your requirements
 
 ## Related Topics

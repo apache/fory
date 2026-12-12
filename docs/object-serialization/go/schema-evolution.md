@@ -70,19 +70,17 @@ type UserV2 struct {
     Email string  // New field
 }
 
-f := fory.New(fory.WithXlang(true))
-f.RegisterStruct(UserV1{}, 1)
+f := fory.New()
 
 // Serialize with V1
 userV1 := &UserV1{ID: 1, Name: "Alice"}
 data, _ := f.Serialize(userV1)
 
-// Deserialize with V2
-f2 := fory.New(fory.WithXlang(true))
-f2.RegisterStruct(UserV2{}, 1)
+// Deserialize directly into V2 without registration
+f2 := fory.New()
 
 var userV2 UserV2
-f2.Deserialize(data, &userV2)
+_ = f2.Deserialize(data, &userV2)
 // userV2.Email = "" (zero value)
 ```
 
@@ -107,19 +105,17 @@ type ConfigV2 struct {
     // Debug field removed
 }
 
-f := fory.New(fory.WithXlang(true))
-f.RegisterStruct(ConfigV1{}, 1)
+f := fory.New()
 
 // Serialize with V1
 config := &ConfigV1{Host: "localhost", Port: 8080, Timeout: 30, Debug: true}
 data, _ := f.Serialize(config)
 
-// Deserialize with V2
-f2 := fory.New(fory.WithXlang(true))
-f2.RegisterStruct(ConfigV2{}, 1)
+// Deserialize directly into V2 without registration
+f2 := fory.New()
 
 var configV2 ConfigV2
-f2.Deserialize(data, &configV2)
+_ = f2.Deserialize(data, &configV2)
 // Debug field data is skipped
 ```
 
@@ -243,7 +239,7 @@ if config.Retries == 0 {
 
 ## Xlang Schema Evolution
 
-Schema evolution works across languages:
+Schema evolution works across languages without registration when readers deserialize into concrete target types:
 
 ### Go (Producer)
 
@@ -254,7 +250,6 @@ type MessageV1 struct {
 }
 
 f := fory.New(fory.WithXlang(true))
-f.RegisterStruct(MessageV1{}, 1)
 data, _ := f.Serialize(&MessageV1{ID: 1, Content: "Hello"})
 ```
 
@@ -262,13 +257,12 @@ data, _ := f.Serialize(&MessageV1{ID: 1, Content: "Hello"})
 
 ```java
 public class Message {
-    long id;
-    String content;
-    String author;  // New field in Java
+    public long id;
+    public String content;
+    public String author;  // New field in Java
 }
 
 Fory fory = Fory.builder().withXlang(true).build();
-fory.register(Message.class, 1);
 Message msg = fory.deserialize(data, Message.class);
 // msg.author will be null
 ```
@@ -341,7 +335,7 @@ package main
 
 import (
     "fmt"
-    "github.com/apache/fory/go/fory"
+    "github.com/apache/fory/go/fory/v2"
 )
 
 // V1: Initial schema
@@ -362,16 +356,14 @@ type ProductV2 struct {
 
 func main() {
     // Serialize with V1
-    f1 := fory.New(fory.WithXlang(true))
-    f1.RegisterStruct(ProductV1{}, 1)
+    f1 := fory.New()
 
     product := &ProductV1{ID: 1, Name: "Widget", Price: 9.99}
     data, _ := f1.Serialize(product)
     fmt.Printf("V1 serialized: %d bytes\n", len(data))
 
-    // Deserialize with V2
-    f2 := fory.New(fory.WithXlang(true))
-    f2.RegisterStruct(ProductV2{}, 1)
+    // Deserialize directly into V2
+    f2 := fory.New()
 
     var productV2 ProductV2
     if err := f2.Deserialize(data, &productV2); err != nil {

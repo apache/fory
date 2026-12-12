@@ -247,7 +247,7 @@ macro_rules! tuple_type_info_field {
 
 macro_rules! tuple_same_type_info {
     (value, $context:expr; ($T:ident, $C:ident, $S:ident, $index:tt) $(, $rest:tt)*) => {
-        read_group_type_info::<$C, false>($context)
+        read_group_type_info::<$C, true>($context)
     };
     (field, $context:expr; ($T:ident, $C:ident, $S:ident, $index:tt) $(, $rest:tt)*) => {
         read_group_type_info::<$C, true>($context)

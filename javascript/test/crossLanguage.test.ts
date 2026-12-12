@@ -364,6 +364,36 @@ describe("bool", () => {
 
     writeToFile(serializedData as Buffer);
   });
+  const runUnregisteredSimpleStruct = () => {
+    const fory = new Fory({
+      compatible: true,
+    });
+    const Color = {
+      Green: 0,
+      Red: 1,
+      Blue: 2,
+      White: 3,
+    };
+    const itemType = Type.struct({
+      name: Type.string(),
+    });
+    const simpleStructType = Type.struct({
+      f1: Type.map(Type.int32(), Type.float64()),
+      f2: Type.int32().setId(15),
+      f3: itemType,
+      f4: Type.string(),
+      f5: Type.enum(Color),
+      f6: Type.list(Type.string()),
+      f7: Type.int32().setId(65551),
+      f8: Type.int32(),
+      last: Type.int32().setId(536870911),
+    });
+    const deserializedObj = fory.deserialize(content, simpleStructType);
+    const serializedData = fory.serialize(deserializedObj, simpleStructType);
+    writeToFile(serializedData as Buffer);
+  };
+  test("test_unregistered_simple_struct", runUnregisteredSimpleStruct);
+  test("test_asymmetric_simple_struct", runUnregisteredSimpleStruct);
   test("test_exact_field_tags", () => {
     const fory = new Fory({
       compatible: false,

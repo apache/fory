@@ -139,41 +139,43 @@ inline void write_chunk_size(WriteContext &ctx, size_t header_offset,
 /// Check if we need to write type info for a field type
 /// Keep as constexpr for compile time evaluation or constant folding
 template <typename T> inline constexpr bool need_to_write_type_for_field() {
-  // This matches the Rust implementation's need_to_write_type_for_field
-  // Note: Rust includes UNKNOWN, but C++ uses BOUND as a sentinel and doesn't
-  // have an UNKNOWN type, so we only check for STRUCT and EXT variants
   constexpr TypeId tid = Serializer<T>::type_id;
-  return tid == TypeId::STRUCT || tid == TypeId::COMPATIBLE_STRUCT ||
-         tid == TypeId::NAMED_STRUCT ||
-         tid == TypeId::NAMED_COMPATIBLE_STRUCT || tid == TypeId::EXT ||
-         tid == TypeId::NAMED_EXT;
+  return is_struct_type(tid) || is_ext_type(tid);
 }
 
 template <typename T>
 FORY_ALWAYS_INLINE const TypeInfo *read_map_type_info(ReadContext &ctx) {
   using ValueType = nullable_element_t<T>;
-  const TypeInfo *expected_type_info = nullptr;
-  if constexpr (is_user_type(Serializer<ValueType>::type_id)) {
-    auto expected_result =
-        ctx.type_resolver().template get_type_info<ValueType>();
-    if (FORY_PREDICT_FALSE(!expected_result.ok())) {
-      ctx.set_error(std::move(expected_result).error());
+  constexpr TypeId expected_tid = Serializer<ValueType>::type_id;
+  if constexpr (is_struct_type(expected_tid)) {
+    if (ctx.is_compatible()) {
+      return ctx.template read_compatible_struct_meta_for<ValueType>(
+          ctx.error());
+    }
+    ctx.template read_non_compatible_struct_type_info_for<ValueType>(
+        ctx.error());
+    return nullptr;
+  } else if constexpr (std::is_enum_v<ValueType>) {
+    ctx.template read_enum_type_info_for<ValueType>(ctx.error());
+    return nullptr;
+  } else if constexpr (is_union_type(expected_tid)) {
+    ctx.template read_union_type_info_for<ValueType>(ctx.error());
+    return nullptr;
+  } else if constexpr (is_ext_type(expected_tid)) {
+    ctx.template read_ext_type_info_for<ValueType>(ctx.error());
+    return nullptr;
+  } else {
+    const TypeInfo *type_info = ctx.read_any_type_info(ctx.error());
+    if (FORY_PREDICT_FALSE(ctx.has_error())) {
       return nullptr;
     }
-    expected_type_info = expected_result.value();
+    constexpr uint32_t expected = static_cast<uint32_t>(expected_tid);
+    if (FORY_PREDICT_FALSE(!type_id_matches(type_info->type_id, expected))) {
+      ctx.set_error(Error::type_mismatch(type_info->type_id, expected));
+      return nullptr;
+    }
+    return type_info;
   }
-  const TypeInfo *type_info =
-      ctx.read_any_type_info_owner(ctx.error(), expected_type_info);
-  if (FORY_PREDICT_FALSE(ctx.has_error())) {
-    return nullptr;
-  }
-  constexpr uint32_t expected =
-      static_cast<uint32_t>(Serializer<ValueType>::type_id);
-  if (FORY_PREDICT_FALSE(!type_id_matches(type_info->type_id, expected))) {
-    ctx.set_error(Error::type_mismatch(type_info->type_id, expected));
-    return nullptr;
-  }
-  return type_info;
 }
 
 template <bool HasTypeInfo, typename T>

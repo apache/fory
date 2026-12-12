@@ -41,7 +41,7 @@ Decimal _decimal(String unscaled, int scale) {
 
 Buffer _decimalRootBuffer(int scale) {
   return Buffer()
-    ..writeUint8(0x01)
+    ..writeUint8(0x41)
     ..writeByte(-1)
     ..writeVarUint32Small7(TypeIds.decimal)
     ..writeVarInt32(scale);
@@ -218,14 +218,14 @@ void main() {
     test('rejects non-canonical big decimal payloads', () {
       final fory = Fory();
       final zeroBigEncoding = Uint8List.fromList(<int>[
-        0x01,
+        0x41,
         0xff,
         TypeIds.decimal,
         0x00,
         0x01,
       ]);
       final trailingZeroPayload = Uint8List.fromList(<int>[
-        0x01,
+        0x41,
         0xff,
         TypeIds.decimal,
         0x00,

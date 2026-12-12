@@ -16,12 +16,13 @@
 // under the License.
 
 use fory_core::buffer::{Reader, Writer};
-use fory_core::type_id::config_flags::IS_CROSS_LANGUAGE_FLAG;
+use fory_core::type_id::config_flags::{IS_CROSS_LANGUAGE_FLAG, PROTOCOL_VERSION_2};
 use fory_core::{Decimal, Fory, RefFlag, TypeId};
 use num_bigint::{BigInt, Sign};
 
 const MAX_DECIMAL_MAGNITUDE_BYTES: usize = 10_000;
 const MAX_DECIMAL_SCALE: i32 = 10_000;
+const XLANG_V2_HEADER: u8 = PROTOCOL_VERSION_2 | IS_CROSS_LANGUAGE_FLAG;
 
 fn decimal(unscaled: &str, scale: i32) -> Decimal {
     Decimal::new(
@@ -39,7 +40,7 @@ fn magnitude_bytes(len: usize) -> Vec<u8> {
 fn decimal_payload(scale: i32, magnitude: &[u8]) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut writer = Writer::from_buffer(&mut bytes);
-    writer.write_u8(IS_CROSS_LANGUAGE_FLAG);
+    writer.write_u8(XLANG_V2_HEADER);
     writer.write_i8(RefFlag::NotNullValue as i8);
     writer.write_var_u32(TypeId::DECIMAL as u32);
     writer.write_var_i32(scale);
@@ -78,7 +79,7 @@ fn test_decimal_wire_format() {
     let fory = Fory::builder().xlang(true).compatible(false).build();
     let bytes = fory.serialize(&Decimal::new(BigInt::from(0), 2)).unwrap();
     let mut reader = Reader::new(bytes.as_slice());
-    assert_eq!(reader.read_u8().unwrap(), IS_CROSS_LANGUAGE_FLAG);
+    assert_eq!(reader.read_u8().unwrap(), XLANG_V2_HEADER);
     assert_eq!(reader.read_i8().unwrap(), RefFlag::NotNullValue as i8);
     assert_eq!(reader.read_var_u32().unwrap(), TypeId::DECIMAL as u32);
     assert_eq!(reader.read_var_i32().unwrap(), 2);
@@ -86,7 +87,7 @@ fn test_decimal_wire_format() {
 
     let bytes = fory.serialize(&decimal("9223372036854775808", 0)).unwrap();
     let mut reader = Reader::new(bytes.as_slice());
-    assert_eq!(reader.read_u8().unwrap(), IS_CROSS_LANGUAGE_FLAG);
+    assert_eq!(reader.read_u8().unwrap(), XLANG_V2_HEADER);
     assert_eq!(reader.read_i8().unwrap(), RefFlag::NotNullValue as i8);
     assert_eq!(reader.read_var_u32().unwrap(), TypeId::DECIMAL as u32);
     assert_eq!(reader.read_var_i32().unwrap(), 0);
@@ -98,7 +99,7 @@ fn test_decimal_rejects_non_canonical_big_payload() {
     let fory = Fory::builder().xlang(true).compatible(false).build();
 
     let payload = vec![
-        IS_CROSS_LANGUAGE_FLAG,
+        XLANG_V2_HEADER,
         RefFlag::NotNullValue as i8 as u8,
         TypeId::DECIMAL as u8,
         0x00,
@@ -107,7 +108,7 @@ fn test_decimal_rejects_non_canonical_big_payload() {
     assert!(fory.deserialize::<Decimal>(&payload).is_err());
 
     let payload = vec![
-        IS_CROSS_LANGUAGE_FLAG,
+        XLANG_V2_HEADER,
         RefFlag::NotNullValue as i8 as u8,
         TypeId::DECIMAL as u8,
         0x00,

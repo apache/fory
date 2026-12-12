@@ -24,7 +24,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/apache/fory/go/fory"
+	"github.com/apache/fory/go/fory/v2"
 	"github.com/stretchr/testify/require"
 )
 
@@ -223,7 +223,10 @@ func TestRegistrationAtFirstRoot(t *testing.T) {
 		first := f.acquire()
 		second := f.acquire()
 		for _, inner := range []*fory.Fory{first, second} {
-			_, err := inner.Serialize(&Order{7})
+			data, err := inner.Serialize(&Order{7})
+			require.NoError(t, err)
+			var dyn any
+			err = inner.Deserialize(data, &dyn)
 			if registrationErr == nil {
 				require.NoError(t, err)
 			} else {
@@ -237,6 +240,7 @@ func TestRegistrationAtFirstRoot(t *testing.T) {
 
 func TestRegistrationFreeze(t *testing.T) {
 	type Item struct{ Value int32 }
+	badCh := make(chan int)
 	value := int32(42)
 	data, err := fory.New().Serialize(value)
 	require.NoError(t, err)
@@ -246,9 +250,9 @@ func TestRegistrationFreeze(t *testing.T) {
 		call func(*Fory) error
 	}{
 		{"Serialize", false, func(f *Fory) error { _, err := f.Serialize(value); return err }},
-		{"SerializeError", true, func(f *Fory) error { _, err := f.Serialize(Item{}); return err }},
+		{"SerializeError", true, func(f *Fory) error { _, err := f.Serialize(badCh); return err }},
 		{"GenericSerialize", false, func(f *Fory) error { _, err := Serialize(f, &value); return err }},
-		{"GenericSerializeError", true, func(f *Fory) error { _, err := Serialize(f, &Item{}); return err }},
+		{"GenericSerializeError", true, func(f *Fory) error { _, err := Serialize(f, &badCh); return err }},
 		{"Deserialize", false, func(f *Fory) error { return f.Deserialize(data, new(int32)) }},
 		{"DeserializeError", true, func(f *Fory) error { return f.Deserialize(nil, new(int32)) }},
 		{"GenericDeserialize", false, func(f *Fory) error { return Deserialize(f, data, new(int32)) }},

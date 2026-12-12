@@ -123,6 +123,20 @@ is not reached through an explicitly selected static root or a registered
 enclosing owner, is serialization mechanics only and does not by itself
 authorize a dynamically selected class.
 
+Unbound wire identities (`ENUM`, `STRUCT`, `EXT`, `UNION`, and `COMPATIBLE_STRUCT`
+with `IDENTITY_KIND = UNBOUND`) are valid only under an explicitly authorized
+static target closure (explicit root target token, declared field type, declared
+container/array/map element type, or declared union case type) or during
+compatible skip of a removed field. They MUST NEVER populate dynamic ID or name
+registries, and dynamic `Any` / untyped root reads MUST reject unbound wire
+metadata unless compatible skip or an explicit opt-in unknown-struct policy
+applies. In Java and Python native mode under `requireClassRegistration = true` /
+`strict = True`, static target authorization permits unregistered ordinary data
+classes (POJOs, records, dataclasses, enums, unions) using unbound wire metadata
+while still enforcing `DisallowedList` and rejecting unregistered proxies,
+lambdas, custom `readObject`/`writeObject`/`Externalizable`, and arbitrary reduce
+callables.
+
 Java Fory JSON treats an explicitly selected top-level class with an empty
 `JsonSubTypes.value` as one static schema authorization. That declaration authorizes the finite
 concrete closure proven by Java sealed metadata, Kotlin metadata, or a Scala 3 derived codec. The
@@ -733,9 +747,16 @@ state for MetaString caches.
 Only metadata that is actually carried as a TypeDef or TypeMeta body is subject
 to metadata body and schema-version limits. Compatible named enum, ext, and
 union metadata normally has one version, but still counts against remote
-metadata total limits when it is sent as shared metadata. Pure id-based enum,
-ext, and typed-union values use type id plus user type id and must not be moved
-onto this metadata body path.
+metadata total limits when it is sent as shared metadata. Pure id-based `TYPED_*`
+and unbound non-evolving `ENUM`, `STRUCT`, `EXT`, and `UNION` values do not carry
+TypeDef bodies and must stay on the non-TypeDef path. For `UNBOUND` struct
+TypeDefs, non-local evolved versions bound to a static local target `T` count
+against `T`'s `maxSchemaVersionsPerType` quota, while anonymous unbound TypeDefs
+encountered without a static target (such as compatible skip) count against a
+bounded anonymous quota bucket; after saturation, readers continue parsing and
+decoding or skipping without publishing to persistent caches. External unscoped
+`MetaReadContext` instances shared across calls must also enforce a bounded
+session slot cap.
 
 Remote metadata bodies and struct field lists must also be bounded on the cold
 metadata parse path. `maxTypeMetaBytes` limits the encoded metadata body bytes

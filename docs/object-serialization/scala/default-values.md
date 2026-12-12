@@ -54,7 +54,7 @@ This feature is available when:
 - The target class is detected as a Scala class with default values
 - A field is missing from the serialized data but exists in the target class
 
-No additional configuration is required.
+No additional configuration or class registration is required when deserializing with a target class.
 
 ## Examples
 
@@ -78,7 +78,7 @@ val serialized = fory.serialize(original)
 
 // Deserialize into class with default values
 // Missing fields will use defaults
-val deserialized = fory.deserialize(serialized).asInstanceOf[PersonV2]
+val deserialized = fory.deserialize(serialized, classOf[PersonV2])
 // deserialized.name == "John"
 // deserialized.age == 25 (default)
 // deserialized.city == "Unknown" (default)
@@ -105,7 +105,7 @@ val original = new EmployeeV1("Jane")
 val serialized = fory.serialize(original)
 
 // Deserialize into class with default values
-val deserialized = fory.deserialize(serialized).asInstanceOf[EmployeeV2]
+val deserialized = fory.deserialize(serialized, classOf[EmployeeV2])
 // deserialized.name == "Jane"
 // deserialized.age == 30 (default)
 // deserialized.department == "Engineering" (default)
@@ -133,7 +133,7 @@ val fory = ForyScala.builder().withXlang(false)
 val original = ConfigV1("myConfig")
 val serialized = fory.serialize(original)
 
-val deserialized = fory.deserialize(serialized).asInstanceOf[ConfigV2]
+val deserialized = fory.deserialize(serialized, classOf[ConfigV2])
 // deserialized.name == "myConfig"
 // deserialized.settings == Map("default" -> "value")
 // deserialized.tags == List("default")
@@ -158,7 +158,7 @@ val fory = ForyScala.builder().withXlang(false)
 val original = Models.PersonV1("Alice")
 val serialized = fory.serialize(original)
 
-val deserialized = fory.deserialize(serialized).asInstanceOf[Models.PersonV2]
+val deserialized = fory.deserialize(serialized, classOf[Models.PersonV2])
 // deserialized.name == "Alice"
 // deserialized.address == Address("DefaultStreet", "DefaultCity")
 ```

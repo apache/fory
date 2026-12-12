@@ -38,10 +38,13 @@ const fory = new Fory({ ref: true });
 For each field whose value may be shared or circular, call `.setTrackingRef(true)` on the field's schema:
 
 ```ts
-const nodeType = Type.struct("example.node", {
+const nodeType = Type.struct({
   value: Type.string(),
-  next: Type.struct("example.node").setNullable(true).setTrackingRef(true),
 });
+nodeType.options!.props!.next = nodeType
+  .clone()
+  .setNullable(true)
+  .setTrackingRef(true);
 ```
 
 You need **both** the global flag and the field-level flag. Missing either one results in values being copied rather than referenced.
@@ -51,40 +54,46 @@ You need **both** the global flag and the field-level flag. Missing either one r
 ```ts
 import Fory, { Type } from "@apache-fory/core";
 
-const nodeType = Type.struct("example.node", {
+const nodeType = Type.struct({
   name: Type.string(),
-  selfRef: Type.struct("example.node").setNullable(true).setTrackingRef(true),
 });
+nodeType.options!.props!.selfRef = nodeType
+  .clone()
+  .setNullable(true)
+  .setTrackingRef(true);
 
 const fory = new Fory({ ref: true });
-const { serialize, deserialize } = fory.register(nodeType);
 
 const node: any = { name: "root", selfRef: null };
 node.selfRef = node;
 
-const copy = deserialize(serialize(node));
+const copy = fory.deserialize(fory.serialize(node, nodeType), nodeType);
 console.log(copy.selfRef === copy); // true
 ```
 
 ## Shared nested reference example
 
 ```ts
-const innerType = Type.struct(501, {
+const innerType = Type.struct({
   value: Type.string(),
 });
 
-const outerType = Type.struct(502, {
-  left: Type.struct(501).setNullable(true).setTrackingRef(true),
-  right: Type.struct(501).setNullable(true).setTrackingRef(true),
+const outerType = Type.struct({
+  left: innerType.clone().setNullable(true).setTrackingRef(true),
+  right: innerType.clone().setNullable(true).setTrackingRef(true),
 });
 
 const fory = new Fory({ ref: true });
-const { serialize, deserialize } = fory.register(outerType);
 
 const shared = { value: "same-object" };
-const copy = deserialize(serialize({ left: shared, right: shared }));
+const copy = fory.deserialize(
+  fory.serialize({ left: shared, right: shared }, outerType),
+  outerType,
+);
 console.log(copy.left === copy.right); // true
 ```
+
+When using registered schemas (`typeId` or `typeName`) for dynamic or untyped reads, self-referencing or shared fields can also reference the schema by its registered ID or name (for example `Type.struct("example.node").setNullable(true).setTrackingRef(true)`).
 
 ## When to enable it
 

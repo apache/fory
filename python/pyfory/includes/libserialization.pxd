@@ -50,38 +50,45 @@ cdef extern from "fory/type/type.h" namespace "fory" nogil:
         SET = 23
         MAP = 24
         ENUM = 25
-        NAMED_ENUM = 26
-        STRUCT = 27
-        COMPATIBLE_STRUCT = 28
-        NAMED_STRUCT = 29
-        NAMED_COMPATIBLE_STRUCT = 30
-        EXT = 31
-        NAMED_EXT = 32
-        UNION = 33
-        TYPED_UNION = 34
-        NAMED_UNION = 35
-        NONE = 36
-        DURATION = 37
-        TIMESTAMP = 38
-        DATE = 39
-        DECIMAL = 40
-        BINARY = 41
-        ARRAY = 42
-        BOOL_ARRAY = 43
-        INT8_ARRAY = 44
-        INT16_ARRAY = 45
-        INT32_ARRAY = 46
-        INT64_ARRAY = 47
-        UINT8_ARRAY = 48
-        UINT16_ARRAY = 49
-        UINT32_ARRAY = 50
-        UINT64_ARRAY = 51
-        FLOAT8_ARRAY = 52
-        FLOAT16_ARRAY = 53
-        BFLOAT16_ARRAY = 54
-        FLOAT32_ARRAY = 55
-        FLOAT64_ARRAY = 56
+        TYPED_ENUM = 26
+        NAMED_ENUM = 27
+        STRUCT = 28
+        TYPED_STRUCT = 29
+        NAMED_STRUCT = 30
+        COMPATIBLE_STRUCT = 31
+        EXT = 32
+        TYPED_EXT = 33
+        NAMED_EXT = 34
+        UNION = 35
+        TYPED_UNION = 36
+        NAMED_UNION = 37
+        NONE = 38
+        DURATION = 39
+        TIMESTAMP = 40
+        DATE = 41
+        DECIMAL = 42
+        BINARY = 43
+        ARRAY = 44
+        BOOL_ARRAY = 45
+        INT8_ARRAY = 46
+        INT16_ARRAY = 47
+        INT32_ARRAY = 48
+        INT64_ARRAY = 49
+        UINT8_ARRAY = 50
+        UINT16_ARRAY = 51
+        UINT32_ARRAY = 52
+        UINT64_ARRAY = 53
+        FLOAT8_ARRAY = 54
+        FLOAT16_ARRAY = 55
+        BFLOAT16_ARRAY = 56
+        FLOAT32_ARRAY = 57
+        FLOAT64_ARRAY = 58
         BOUND = 64
+
+    cdef enum class IdentityKind(uint8_t):
+        UNBOUND = 0
+        BY_ID = 1
+        BY_NAME = 2
 
     cdef enum class TypeRegistrationKind(int32_t):
         INTERNAL = 0
@@ -89,8 +96,12 @@ cdef extern from "fory/type/type.h" namespace "fory" nogil:
         BY_NAME = 2
 
     cdef TypeRegistrationKind get_type_registration_kind(TypeId type_id)
+    cdef c_bool is_user_type(TypeId type_id)
+    cdef c_bool is_typed_user_type(TypeId type_id)
+    cdef c_bool is_unbound_user_type(TypeId type_id)
     cdef c_bool is_namespaced_type(TypeId type_id)
     cdef c_bool is_type_share_meta(TypeId type_id)
+    cdef c_bool is_struct_type(TypeId type_id)
 
 cdef extern from "fory/python/pyfory.h" namespace "fory":
     cdef c_bool Fory_IsInternalTypeId(uint8_t type_id)

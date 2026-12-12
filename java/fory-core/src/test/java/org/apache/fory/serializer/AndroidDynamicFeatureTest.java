@@ -177,7 +177,8 @@ public class AndroidDynamicFeatureTest {
       Fory fory =
           Fory.builder().withXlang(true).registerGuavaTypes(false).withCompatible(true).build();
       Union2<String, Integer> value = Union2.ofT2(26);
-      checkEquals(fory.deserialize(fory.serialize(value)), value, "Android xlang union");
+      checkEquals(
+          fory.deserialize(fory.serialize(value), Union2.class), value, "Android xlang union");
     }
 
     private static void verifyCustomUnionFactory(Fory fory) {

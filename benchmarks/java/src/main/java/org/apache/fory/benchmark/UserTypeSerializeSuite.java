@@ -75,6 +75,21 @@ public class UserTypeSerializeSuite {
   }
 
   @Benchmark
+  public Object fory_serialize_unregistered(ForyState.ForyUnregisteredState state) {
+    state.buffer.writerIndex(0);
+    state.fory.serialize(state.buffer, state.object);
+    return state.buffer;
+  }
+
+  @Benchmark
+  public Object fory_serialize_unregistered_compatible(
+      ForyState.ForyUnregisteredCompatibleState state) {
+    state.buffer.writerIndex(0);
+    state.fory.serialize(state.buffer, state.object);
+    return state.buffer;
+  }
+
+  @Benchmark
   public Object forymetashared_serialize_compatible(ForyState.ForyMetaSharedState state) {
     state.buffer.writerIndex(0);
     state.fory.setMetaWriteContext(state.writerMetaContext);

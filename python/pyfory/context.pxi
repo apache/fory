@@ -800,6 +800,8 @@ cdef class ReadContext:
     cdef public bint peer_out_of_band_enabled
     cdef dict context_objects
     cdef public int32_t depth
+    cdef object _last_root_target
+    cdef TypeInfo _last_root_target_info
 
     def __init__(self, Config config, TypeResolver type_resolver):
         self.type_resolver = type_resolver
@@ -824,6 +826,8 @@ cdef class ReadContext:
         self.peer_out_of_band_enabled = False
         self.context_objects = {}
         self.depth = 0
+        self._last_root_target = None
+        self._last_root_target_info = None
 
     cpdef inline prepare(
         self,
@@ -1011,6 +1015,42 @@ cdef class ReadContext:
         if head_flag == NULL_FLAG:
             return None
         return self._read_non_ref_internal(serializer)
+
+    cpdef inline read_ref_expected(self, TypeInfo expected_typeinfo):
+        cdef int32_t ref_id
+        cdef object obj
+        if expected_typeinfo is None:
+            return self.read_ref()
+        ref_id = self.ref_reader.try_preserve_ref_id(self.buffer)
+        if ref_id < NOT_NULL_VALUE_FLAG:
+            return self.ref_reader.get_read_ref()
+        obj = self._read_non_ref_expected(expected_typeinfo)
+        self.ref_reader.set_read_ref(ref_id, obj)
+        return obj
+
+    cpdef inline read_no_ref_expected(self, TypeInfo expected_typeinfo):
+        if expected_typeinfo is None:
+            return self.read_no_ref()
+        if self.track_ref:
+            self.ref_reader.read_ref_ids.push_back(NOT_NULL_VALUE_FLAG)
+        return self._read_non_ref_expected(expected_typeinfo)
+
+    cdef inline object _read_non_ref_expected(self, TypeInfo expected_typeinfo):
+        cdef TypeInfo typeinfo = self.type_resolver.read_type_info(self, expected_typeinfo)
+        cdef uint8_t type_id = typeinfo.type_id
+        cdef object obj
+        if type_id == STRING_TYPE_ID:
+            return self.buffer.read_string()
+        if type_id == INT64_TYPE_ID:
+            return self.read_varint64()
+        if type_id == BOOL_TYPE_ID:
+            return self.read_bool()
+        if type_id == FLOAT64_TYPE_ID:
+            return self.read_double()
+        self.increase_depth()
+        obj = typeinfo.serializer.read(self)
+        self.decrease_depth()
+        return obj
 
     cdef inline object _read_non_ref_internal(self, Serializer serializer=None):
         cdef TypeInfo typeinfo

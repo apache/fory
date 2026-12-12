@@ -110,15 +110,15 @@ class UnionSerializer(Serializer):
             if ref_id < NOT_NULL_VALUE_FLAG:
                 value = read_context.get_read_ref()
                 return self._build_union(case_id, value)
-            self.type_resolver.read_type_info(read_context)
-            value = self._read_case_value(read_context, serializer)
+            wire_typeinfo = self.type_resolver.read_type_info(read_context, typeinfo)
+            value = self._read_case_value(read_context, wire_typeinfo.serializer)
             read_context.set_read_ref(ref_id, value)
         else:
             if read_context.read_int8() == NULL_FLAG:
                 value = None
             else:
-                self.type_resolver.read_type_info(read_context)
-                value = self._read_case_value(read_context, serializer)
+                wire_typeinfo = self.type_resolver.read_type_info(read_context, typeinfo)
+                value = self._read_case_value(read_context, wire_typeinfo.serializer)
         return self._build_union(case_id, value)
 
     def _read_case_value(self, read_context, serializer):
@@ -134,9 +134,11 @@ class UnionSerializer(Serializer):
             case_type = self._case_types.get(case_id)
             if case_type is None:
                 raise ValueError(f"unknown union case id: {case_id}")
+            from pyfory.error import TypeUnregisteredError
+
             try:
                 typeinfo = self.type_resolver.get_type_info(case_type)
-            except (AttributeError, TypeError):
+            except (AttributeError, TypeError, TypeUnregisteredError):
                 from pyfory.registry import TypeInfo
                 from pyfory.struct import StructFieldSerializerVisitor
                 from pyfory.type_util import infer_field
@@ -158,6 +160,7 @@ class UnionSerializer(Serializer):
                     declared_typeinfo.typename_bytes,
                     declared_typeinfo.dynamic_type,
                     declared_typeinfo.type_def,
+                    is_registered=False,
                 )
             self._case_type_infos[case_id] = typeinfo
         return typeinfo
@@ -194,5 +197,7 @@ class UnionSerializer(Serializer):
         stored_index = read_context.read_var_uint32()
         if stored_index >= len(self._alternative_serializers):
             raise ValueError(f"Union index out of bounds: {stored_index} (max: {len(self._alternative_serializers) - 1})")
-        typeinfo = self.type_resolver.read_type_info(read_context)
+        alt_type, _ = self._alternative_serializers[stored_index]
+        expected_typeinfo = self.type_resolver.resolve_field_target_type_info(alt_type)
+        typeinfo = self.type_resolver.read_type_info(read_context, expected_typeinfo)
         return typeinfo.serializer.read(read_context)

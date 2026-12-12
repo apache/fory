@@ -167,6 +167,9 @@ public abstract class JsonReader {
   };
 
   private final JsonConfig config;
+  // Strict reads pair every surrogate. Tolerant reads decode each escape or raw char on its own, so
+  // a valid pair still decodes to the same two chars; check it only after a surrogate is seen.
+  protected final boolean allowUnpairedSurrogates;
   private final JsonTypeResolver typeResolver;
   protected int position;
   private final int maxDepth;
@@ -284,6 +287,7 @@ public abstract class JsonReader {
     this.config = config;
     this.typeResolver = Objects.requireNonNull(typeResolver, "typeResolver");
     maxDepth = config.maxDepth();
+    allowUnpairedSurrogates = config.allowUnpairedSurrogates();
   }
 
   /**
@@ -717,6 +721,28 @@ public abstract class JsonReader {
 
   public Number readNumber() {
     return materializeNumber(readNumberAsString());
+  }
+
+  /**
+   * Reads the next complete JSON value and returns its exact source text without decoding it.
+   *
+   * <p>This is the read-side counterpart of {@code JsonRawValue}: a custom codec can capture an
+   * object, array, string, number, boolean, or {@code null} token as it appears in the input, for
+   * example to hand a nested document to another JSON parser. Leading whitespace is skipped and not
+   * included; whitespace inside a container, string quotes, and escape sequences are kept verbatim;
+   * a JSON {@code null} token is returned as the text {@code "null"}, not as Java null. The reader
+   * stops immediately after the value, so the caller still consumes the following comma or closing
+   * delimiter as usual.
+   *
+   * <p>The value is validated with the same rules and the same configured maximum depth as {@link
+   * #skipValue()}, counted from the current nesting depth. The returned String is a leaf value and
+   * is not charged to the graph-memory budget.
+   */
+  public final String readRawValue() {
+    skipWhitespace();
+    int start = position;
+    skipValue();
+    return rawText(start, position);
   }
 
   private String readNumberToken() {
@@ -2821,7 +2847,7 @@ public abstract class JsonReader {
       }
       if (ch == '\\') {
         ch = readEscapedFieldNameChar();
-        if (Character.isHighSurrogate(ch)) {
+        if (Character.isHighSurrogate(ch) && !allowUnpairedSurrogates) {
           if (latin1) {
             hash = JsonFieldNameHash.hashPacked(value, nameLength);
             latin1 = false;
@@ -2838,7 +2864,7 @@ public abstract class JsonReader {
           }
           hash = JsonFieldNameHash.update(hash, low);
           nameLength++;
-        } else if (Character.isLowSurrogate(ch)) {
+        } else if (Character.isLowSurrogate(ch) && !allowUnpairedSurrogates) {
           throw error("Unpaired low surrogate escape");
         } else {
           if (latin1) {
@@ -2858,7 +2884,7 @@ public abstract class JsonReader {
       if (ch < 0x20) {
         throw error("Control character in string");
       }
-      if (Character.isHighSurrogate(ch)) {
+      if (Character.isHighSurrogate(ch) && !allowUnpairedSurrogates) {
         if (position >= length() || !Character.isLowSurrogate(charAt(position))) {
           throw error("Unpaired high surrogate in string");
         }
@@ -2871,7 +2897,7 @@ public abstract class JsonReader {
         nameLength += 2;
         continue;
       }
-      if (Character.isLowSurrogate(ch)) {
+      if (Character.isLowSurrogate(ch) && !allowUnpairedSurrogates) {
         throw error("Unpaired low surrogate in string");
       }
       if (latin1) {
@@ -3281,6 +3307,15 @@ public abstract class JsonReader {
   }
 
   protected abstract String slice(int start, int end);
+
+  /**
+   * Returns the source text of an already validated value span. Unlike {@link #slice(int, int)},
+   * which only receives ASCII token spans, the span may contain decoded string content in the
+   * input's own encoding.
+   */
+  protected String rawText(int start, int end) {
+    return slice(start, end);
+  }
 
   private static final class NumericWorkspace {
     private long[] bigIntegerBuffer = new long[4];

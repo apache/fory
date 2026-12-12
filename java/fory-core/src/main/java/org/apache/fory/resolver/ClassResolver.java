@@ -388,15 +388,44 @@ public class ClassResolver extends TypeResolver {
         reserveInternalTypeIds(GuavaCollectionSerializers.getNumReservedTypeIds());
       }
     }
-    if (config.deserializeUnknownClass()) {
-      if (metaContextShareEnabled) {
-        registerInternal(UnknownStruct.class, NONEXISTENT_META_SHARED_ID);
-        registerInternalSerializer(
-            UnknownStruct.class, new UnknownClassSerializers.UnknownStructSerializer(this, null));
-      } else {
-        registerInternal(UnknownEmptyStruct.class);
-      }
+    if (metaContextShareEnabled) {
+      registerInternal(UnknownStruct.class, NONEXISTENT_META_SHARED_ID);
+      registerInternalSerializer(
+          UnknownStruct.class, new UnknownClassSerializers.UnknownStructSerializer(this, null));
+    } else if (config.deserializeUnknownClass()) {
+      registerInternal(UnknownEmptyStruct.class);
     }
+    registerUnionTypes();
+  }
+
+  private void registerUnionTypes() {
+    Class<?>[] unionClasses =
+        new Class<?>[] {
+          org.apache.fory.type.union.Union.class,
+          org.apache.fory.type.union.Union2.class,
+          org.apache.fory.type.union.Union3.class,
+          org.apache.fory.type.union.Union4.class,
+          org.apache.fory.type.union.Union5.class,
+          org.apache.fory.type.union.Union6.class
+        };
+    for (Class<?> cls : unionClasses) {
+      @SuppressWarnings("unchecked")
+      Class<? extends org.apache.fory.type.union.Union> unionCls =
+          (Class<? extends org.apache.fory.type.union.Union>) cls;
+      org.apache.fory.serializer.UnionSerializer serializer =
+          new org.apache.fory.serializer.UnionSerializer(this, unionCls);
+      TypeInfo typeInfo =
+          new TypeInfo(
+              cls,
+              null,
+              null,
+              serializer,
+              Types.UNION,
+              INVALID_USER_TYPE_ID,
+              Types.IDENTITY_UNBOUND);
+      classInfoMap.put(cls, typeInfo);
+    }
+    putInternalTypeInfo(Types.UNION, classInfoMap.get(org.apache.fory.type.union.Union.class));
   }
 
   private void addDefaultSerializer(Class type, Serializer serializer) {
@@ -552,8 +581,16 @@ public class ClassResolver extends TypeResolver {
     TypeInfo existingInfo = classInfoMap.get(cls);
     // Serializer registration may precede name registration; do not discard that explicit choice.
     Serializer<?> serializer = existingInfo == null ? null : existingInfo.serializer;
-    int typeId = buildUnregisteredTypeId(cls, serializer);
-    TypeInfo typeInfo = new TypeInfo(cls, nsBytes, nameBytes, serializer, typeId, -1);
+    int typeId = buildNamedTypeId(cls, serializer);
+    TypeInfo typeInfo =
+        new TypeInfo(
+            cls,
+            nsBytes,
+            nameBytes,
+            serializer,
+            typeId,
+            INVALID_USER_TYPE_ID,
+            Types.IDENTITY_BY_NAME);
     if (serializer != null) {
       typeInfo.setSerializer(this, serializer);
     }
@@ -621,9 +658,9 @@ public class ClassResolver extends TypeResolver {
     extRegistry.registeredClassIdMap.put(cls, checkedUserId);
     TypeInfo typeInfo = classInfoMap.get(cls);
     if (typeInfo == null) {
-      typeInfo = new TypeInfo(this, cls, serializer, Types.ENUM, checkedUserId);
+      typeInfo = new TypeInfo(this, cls, serializer, Types.TYPED_ENUM, checkedUserId);
     } else {
-      typeInfo = typeInfo.copy(Types.ENUM, checkedUserId);
+      typeInfo = typeInfo.copy(Types.TYPED_ENUM, checkedUserId);
       typeInfo.setSerializer(this, serializer);
     }
     updateTypeInfo(cls, typeInfo);
@@ -752,22 +789,24 @@ public class ClassResolver extends TypeResolver {
 
   private int buildUserTypeId(Class<?> cls, Serializer<?> serializer) {
     if (cls.isEnum()) {
-      return Types.ENUM;
+      return Types.TYPED_ENUM;
+    } else if (Union.class.isAssignableFrom(cls)) {
+      return Types.TYPED_UNION;
     } else if (serializer != null && !isStructSerializer(serializer)) {
-      return Types.EXT;
+      return Types.TYPED_EXT;
     } else if (serializer == null && usesNonStructTypeDef(cls)) {
       // Registered TypeInfo may be created before the natural serializer is materialized. Keep
       // TypeDef classification stable for classes that are known to use non-struct serializers.
-      return Types.EXT;
+      return Types.TYPED_EXT;
     } else {
       return useStructEvolution(cls, metaContextShareEnabled)
           ? Types.COMPATIBLE_STRUCT
-          : Types.STRUCT;
+          : Types.TYPED_STRUCT;
     }
   }
 
   @Override
-  protected int buildUnregisteredTypeId(Class<?> cls, Serializer<?> serializer) {
+  protected int buildNamedTypeId(Class<?> cls, Serializer<?> serializer) {
     if (!cls.isEnum()) {
       if (serializer instanceof ReplaceResolveSerializer) {
         return REPLACE_STUB_ID;
@@ -776,7 +815,23 @@ public class ClassResolver extends TypeResolver {
         return Types.NAMED_EXT;
       }
     }
-    return super.buildUnregisteredTypeId(cls, serializer);
+    return super.buildNamedTypeId(cls, serializer);
+  }
+
+  @Override
+  protected int buildUnregisteredTypeId(Class<?> cls, Serializer<?> serializer) {
+    if (!isUnboundMode(cls)) {
+      return buildNamedTypeId(cls, serializer);
+    }
+    if (!cls.isEnum()) {
+      if (serializer instanceof ReplaceResolveSerializer) {
+        return REPLACE_STUB_ID;
+      }
+      if (serializer == null && useReplaceResolveSerializer(cls)) {
+        return Types.EXT;
+      }
+    }
+    return buildUnboundTypeId(cls, serializer);
   }
 
   private void checkRegistration(Class<?> cls, int classId, String name, boolean internal) {
@@ -899,7 +954,7 @@ public class ClassResolver extends TypeResolver {
   }
 
   public TypeInfo getRegisteredTypeInfoByTypeId(int typeId, int userTypeId) {
-    if (Types.isNamedType(typeId)) {
+    if (Types.isNamedType(typeId) || Types.isUnboundType(typeId)) {
       return null;
     }
     if (isUserTypeRegisteredById(typeId)) {
@@ -956,10 +1011,21 @@ public class ClassResolver extends TypeResolver {
       }
       return typeInfo.typeId;
     }
-    int typeId = usesNonStructTypeDef(cls) ? Types.NAMED_EXT : buildUnregisteredTypeId(cls, null);
-    typeInfo = new TypeInfo(this, cls, null, typeId, INVALID_USER_TYPE_ID);
+    boolean unbound = isUnboundMode(cls);
+    int typeId =
+        usesNonStructTypeDef(cls)
+            ? (unbound ? Types.EXT : Types.NAMED_EXT)
+            : buildUnregisteredTypeId(cls, null);
+    if (unbound) {
+      typeInfo =
+          new TypeInfo(cls, null, null, null, typeId, INVALID_USER_TYPE_ID, Types.IDENTITY_UNBOUND);
+    } else {
+      typeInfo =
+          new TypeInfo(this, cls, null, typeId, INVALID_USER_TYPE_ID, Types.IDENTITY_BY_NAME);
+    }
     classInfoMap.put(cls, typeInfo);
-    if (!config.requireClassRegistration()
+    if (!unbound
+        && !config.requireClassRegistration()
         && checkType(cls.getName())
         && typeInfo.namespace != null
         && typeInfo.typeName != null) {
@@ -994,7 +1060,10 @@ public class ClassResolver extends TypeResolver {
       }
       return normalizeTypeDefRootTypeId(cls, typeInfo.typeId);
     }
-    return usesNonStructTypeDef(cls) ? Types.NAMED_EXT : buildUnregisteredTypeId(cls, null);
+    boolean unbound = isUnboundMode(cls);
+    return usesNonStructTypeDef(cls)
+        ? (unbound ? Types.EXT : Types.NAMED_EXT)
+        : buildUnregisteredTypeId(cls, null);
   }
 
   private int getFieldMetadataTypeIdForTypeDef(Class<?> cls) {
@@ -1002,14 +1071,20 @@ public class ClassResolver extends TypeResolver {
     if (classId != null && !isInternalRegisteredClassId(cls, classId)) {
       return buildUserTypeId(cls, null);
     }
-    return super.buildUnregisteredTypeId(cls, null);
+    if (!isUnboundMode(cls)) {
+      return super.buildNamedTypeId(cls, null);
+    }
+    return super.buildUnboundTypeId(cls, null);
   }
 
   private int normalizeTypeDefRootTypeId(Class<?> cls, int typeId) {
     if (usesNonStructTypeDef(cls)) {
       // Placeholder TypeInfo can be created before the natural serializer is installed.
       // The TypeDef root kind must still select the non-struct serializer family.
-      return Types.isExtType(typeId) ? typeId : Types.NAMED_EXT;
+      if (Types.isExtType(typeId)) {
+        return typeId;
+      }
+      return isUnboundMode(cls) ? Types.EXT : Types.NAMED_EXT;
     }
     if (isSupportedTypeDefTypeId(typeId)) {
       return typeId;
@@ -1018,21 +1093,7 @@ public class ClassResolver extends TypeResolver {
   }
 
   private static boolean isSupportedTypeDefTypeId(int typeId) {
-    switch (typeId) {
-      case Types.ENUM:
-      case Types.NAMED_ENUM:
-      case Types.STRUCT:
-      case Types.COMPATIBLE_STRUCT:
-      case Types.NAMED_STRUCT:
-      case Types.NAMED_COMPATIBLE_STRUCT:
-      case Types.EXT:
-      case Types.NAMED_EXT:
-      case Types.TYPED_UNION:
-      case Types.NAMED_UNION:
-        return true;
-      default:
-        return false;
-    }
+    return Types.isUserDefinedType(typeId);
   }
 
   private boolean usesNonStructTypeDef(Class<?> cls) {
@@ -1362,18 +1423,35 @@ public class ClassResolver extends TypeResolver {
       int typeId = internal ? id : buildUserTypeId(type, serializer);
       typeInfo = classInfoMap.get(type);
       if (typeInfo == null) {
-        typeInfo = new TypeInfo(this, type, null, typeId, internal ? INVALID_USER_TYPE_ID : id);
+        typeInfo =
+            new TypeInfo(
+                this,
+                type,
+                null,
+                typeId,
+                internal ? INVALID_USER_TYPE_ID : id,
+                Types.IDENTITY_BY_ID);
       } else {
-        typeInfo = typeInfo.copy(typeId);
+        typeInfo =
+            typeInfo.copy(typeId, internal ? INVALID_USER_TYPE_ID : id, Types.IDENTITY_BY_ID);
       }
       updateTypeInfo(type, typeInfo);
     } else {
+      boolean unbound = isUnboundMode(type);
       int typeId = buildUnregisteredTypeId(type, serializer);
+      byte identityKind = unbound ? Types.IDENTITY_UNBOUND : Types.IDENTITY_BY_NAME;
       typeInfo = classInfoMap.get(type);
       if (typeInfo == null) {
-        typeInfo = new TypeInfo(this, type, null, typeId, INVALID_USER_TYPE_ID);
+        if (unbound) {
+          typeInfo =
+              new TypeInfo(
+                  type, null, null, null, typeId, INVALID_USER_TYPE_ID, Types.IDENTITY_UNBOUND);
+        } else {
+          typeInfo =
+              new TypeInfo(this, type, null, typeId, INVALID_USER_TYPE_ID, Types.IDENTITY_BY_NAME);
+        }
       } else {
-        typeInfo = typeInfo.copy(typeId);
+        typeInfo = typeInfo.copy(typeId, INVALID_USER_TYPE_ID, identityKind);
       }
       if (typeId == REPLACE_STUB_ID) {
         classInfoMap.put(type, typeInfo);
@@ -1382,7 +1460,8 @@ public class ClassResolver extends TypeResolver {
       }
       // Automatic serializer creation may publish only a name accepted earlier by isSecure.
       // Explicit registerSerializer publishes below in registerSerializerImpl as a trust event.
-      if (!config.requireClassRegistration()
+      if (!unbound
+          && !config.requireClassRegistration()
           && (extRegistry.typeChecker == DEFAULT_TYPE_CHECKER
               || sharedRegistry.isTypeAccepted(type.getName()))
           && typeInfo.namespace != null
@@ -1750,7 +1829,8 @@ public class ClassResolver extends TypeResolver {
 
   private Serializer createSerializer(Class<?> cls) {
     DisallowedList.checkNotInDisallowedList(TypeUtils.getComponentIfArray(cls).getName());
-    if (!isSecure(cls)) {
+    boolean secure = isSecure(cls);
+    if (!secure && !isUnboundDataClass(cls)) {
       if (getSerializerClass(cls, false) == ObjectSerializer.class) {
         Serializer serializer = new CopyOnlyObjectSerializer<>(this, cls);
         if (ForyCopyable.class.isAssignableFrom(cls)) {
@@ -1759,7 +1839,7 @@ public class ClassResolver extends TypeResolver {
         return serializer;
       }
       throw new InsecureException(generateSecurityMsg(cls));
-    } else {
+    } else if (secure) {
       if (!config.suppressClassRegistrationWarnings()
           && !Functions.isLambda(cls)
           && !ReflectionUtils.isJdkProxy(cls)
@@ -1918,6 +1998,49 @@ public class ClassResolver extends TypeResolver {
     return String.format(tpl, cls);
   }
 
+  private boolean isUnboundDataClass(Class<?> cls) {
+    if (cls.isPrimitive()) {
+      return true;
+    }
+    if (cls.isArray()) {
+      Class<?> component = TypeUtils.getArrayComponent(cls);
+      return component.isPrimitive() || isSecure(component) || isUnboundDataClass(component);
+    }
+    if (extRegistry.isTypeCheckerSet() && !checkType(cls.getName())) {
+      return false;
+    }
+    if (cls.isEnum() || (cls.getSuperclass() != null && cls.getSuperclass().isEnum())) {
+      return true;
+    }
+    if (Union.class.isAssignableFrom(cls)) {
+      return true;
+    }
+    if (cls.isInterface()
+        || ReflectionUtils.isAbstract(cls)
+        || cls == Class.class
+        || UnknownClass.class.isAssignableFrom(cls)
+        || Throwable.class.isAssignableFrom(cls)
+        || Functions.isLambda(cls)
+        || ReflectionUtils.isJdkProxy(cls)
+        || Externalizable.class.isAssignableFrom(cls)
+        || requireJavaSerialization(cls)
+        || useReplaceResolveSerializer(cls)
+        || isCollection(cls)
+        || isMap(cls)) {
+      return false;
+    }
+    String name = cls.getName();
+    return !name.startsWith("java.")
+        && !name.startsWith("javax.")
+        && !name.startsWith("sun.")
+        && !name.startsWith("jdk.")
+        && !name.startsWith("com.sun.");
+  }
+
+  public boolean isUnboundMode(Class<?> cls) {
+    return config.requireClassRegistration() && !isSecure(cls);
+  }
+
   private boolean isSecure(Class<?> cls) {
     if (extRegistry.registeredClasses.inverse().get(cls) != null
         || hasGraalvmSerializerClass(cls)
@@ -1994,7 +2117,7 @@ public class ClassResolver extends TypeResolver {
               NativeTypeDefEncoder.buildTypeDefWithFieldInfos(
                   this, typeInfo.type, Collections.emptyList()));
     }
-    typeInfo.typeDef = typeDef;
+    typeInfo.setTypeDef(typeDef);
     return typeDef;
   }
 
@@ -2019,14 +2142,14 @@ public class ClassResolver extends TypeResolver {
   public void writeClassInternal(WriteContext writeContext, TypeInfo typeInfo) {
     MemoryBuffer buffer = writeContext.getBuffer();
     int typeId = typeInfo.typeId;
-    boolean writeById = typeId != REPLACE_STUB_ID && !Types.isNamedType(typeId);
+    boolean writeById = typeId != REPLACE_STUB_ID && typeInfo.isRegisteredById();
     if (writeById) {
       buffer.writeVarUInt32Small7(typeId << 1);
       switch (typeId) {
-        case Types.ENUM:
-        case Types.STRUCT:
+        case Types.TYPED_ENUM:
+        case Types.TYPED_STRUCT:
         case Types.COMPATIBLE_STRUCT:
-        case Types.EXT:
+        case Types.TYPED_EXT:
         case Types.TYPED_UNION:
           buffer.writeVarUInt32(typeInfo.userTypeId);
           break;
@@ -2036,9 +2159,16 @@ public class ClassResolver extends TypeResolver {
     } else {
       // let the lowermost bit of next byte be set, so the deserialization can know
       // whether need to read class by name in advance
+      EncodedMetaString namespace = typeInfo.namespace;
+      EncodedMetaString typeName = typeInfo.typeName;
+      if (namespace == null || typeName == null) {
+        Tuple2<String, String> pkgAndName = Encoders.encodePkgAndClass(typeInfo.type);
+        namespace = sharedRegistry.getPackageEncodedMetaString(pkgAndName.f0);
+        typeName = sharedRegistry.getTypeNameEncodedMetaString(pkgAndName.f1);
+      }
       MetaStringWriter metaStringWriter = writeContext.getMetaStringWriter();
-      metaStringWriter.writeMetaStringWithFlag(buffer, typeInfo.namespace);
-      metaStringWriter.writeMetaString(buffer, typeInfo.typeName);
+      metaStringWriter.writeMetaStringWithFlag(buffer, namespace);
+      metaStringWriter.writeMetaString(buffer, typeName);
     }
   }
 
@@ -2048,13 +2178,19 @@ public class ClassResolver extends TypeResolver {
     // Don't create serializer in case the object for class is non-serializable,
     // Or class is abstract or interface.
     int typeId;
+    int userTypeId = INVALID_USER_TYPE_ID;
+    byte identityKind;
     if (classId == null) {
+      boolean unbound = isUnboundMode(cls);
       typeId = buildUnregisteredTypeId(cls, null);
+      identityKind = unbound ? Types.IDENTITY_UNBOUND : Types.IDENTITY_BY_NAME;
     } else {
       boolean internal = isInternalRegisteredClassId(cls, classId);
       typeId = internal ? classId : buildUserTypeId(cls, null);
+      userTypeId = internal ? INVALID_USER_TYPE_ID : classId;
+      identityKind = Types.IDENTITY_BY_ID;
     }
-    typeInfo = new TypeInfo(this, cls, null, typeId, INVALID_USER_TYPE_ID);
+    typeInfo = new TypeInfo(this, cls, null, typeId, userTypeId, identityKind);
     classInfoMap.put(cls, typeInfo);
     return typeInfo;
   }
@@ -2083,10 +2219,10 @@ public class ClassResolver extends TypeResolver {
     }
     int typeId = header >>> 1;
     switch (typeId) {
-      case Types.ENUM:
-      case Types.STRUCT:
+      case Types.TYPED_ENUM:
+      case Types.TYPED_STRUCT:
       case Types.COMPATIBLE_STRUCT:
-      case Types.EXT:
+      case Types.TYPED_EXT:
       case Types.TYPED_UNION:
         return getTypeInfoByTypeIdForReadClassInternal(typeId, buffer.readVarUInt32()).type;
       default:
@@ -2104,6 +2240,48 @@ public class ClassResolver extends TypeResolver {
       typeInfo = getInternalTypeInfoByTypeId(typeId);
     }
     Preconditions.checkArgument(typeInfo != null, "Type id %s not registered", typeId);
+    return typeInfo;
+  }
+
+  @Override
+  protected TypeInfo loadBytesToTypeInfoIfKnown(
+      int typeId, EncodedMetaString packageBytes, EncodedMetaString simpleClassNameBytes) {
+    TypeNameBytes typeNameBytes = new TypeNameBytes(packageBytes, simpleClassNameBytes);
+    TypeInfo typeInfo = compositeNameBytes2TypeInfo.get(typeNameBytes);
+    if (typeInfo != null) {
+      return typeInfo;
+    }
+    String packageName = packageBytes.decode(PACKAGE_DECODER);
+    String className = simpleClassNameBytes.decode(TYPE_NAME_DECODER);
+    ClassSpec classSpec = Encoders.decodePkgAndClass(packageName, className);
+    Class<?> cls = extRegistry.registeredClasses.get(classSpec.entireClassName);
+    if (cls == null) {
+      cls = loadRegisteredArray(classSpec.entireClassName);
+    }
+    if (cls == null && !config.requireClassRegistration()) {
+      return populateBytesToTypeInfo(typeNameBytes, packageBytes, simpleClassNameBytes, false);
+    }
+    if (cls == null) {
+      return null;
+    }
+    checkClassForDeserialization(cls);
+    TypeInfo existing = classInfoMap.get(cls);
+    if (existing != null) {
+      compositeNameBytes2TypeInfo.put(typeNameBytes, existing);
+      return existing;
+    }
+    int resolvedTypeId = buildNamedTypeId(cls, null);
+    typeInfo =
+        new TypeInfo(
+            cls,
+            packageBytes,
+            simpleClassNameBytes,
+            null,
+            resolvedTypeId,
+            INVALID_USER_TYPE_ID,
+            Types.IDENTITY_BY_NAME);
+    classInfoMap.put(cls, typeInfo);
+    compositeNameBytes2TypeInfo.put(typeNameBytes, typeInfo);
     return typeInfo;
   }
 
@@ -2170,9 +2348,16 @@ public class ClassResolver extends TypeResolver {
     if (!unknownClass) {
       checkClassForDeserialization(cls);
     }
-    int typeId = buildUnregisteredTypeId(cls, null);
+    int typeId = buildNamedTypeId(cls, null);
     TypeInfo typeInfo =
-        new TypeInfo(cls, packageBytes, simpleClassNameBytes, null, typeId, INVALID_USER_TYPE_ID);
+        new TypeInfo(
+            cls,
+            packageBytes,
+            simpleClassNameBytes,
+            null,
+            typeId,
+            INVALID_USER_TYPE_ID,
+            Types.IDENTITY_BY_NAME);
     if (unknownClass) {
       typeInfo.serializer =
           UnknownClassSerializers.getSerializer(this, classSpec.entireClassName, cls);
@@ -2285,9 +2470,11 @@ public class ClassResolver extends TypeResolver {
       return Types.MAP;
     }
     try {
-      return Integer.parseInt(d.getTypeName());
+      int parsed = Integer.parseInt(d.getTypeName());
+      return Types.isUserDefinedType(parsed) ? Types.UNKNOWN : parsed;
     } catch (NumberFormatException ignored) {
-      return Types.getDescriptorTypeId(this, d);
+      int descTypeId = Types.getDescriptorTypeId(this, d);
+      return Types.isUserDefinedType(descTypeId) ? Types.UNKNOWN : descTypeId;
     }
   }
 
@@ -2383,7 +2570,9 @@ public class ClassResolver extends TypeResolver {
     }
     TypeInfo typeInfo = getTypeInfo(rawType, false);
     int typeId = typeInfo == null ? Types.UNKNOWN : typeInfo.getTypeId();
-    return typeId > Types.UNKNOWN && typeId < Types.BOUND ? typeId : Types.UNKNOWN;
+    return typeId > Types.UNKNOWN && typeId < Types.BOUND && !Types.isUserDefinedType(typeId)
+        ? typeId
+        : Types.UNKNOWN;
   }
 
   @Override

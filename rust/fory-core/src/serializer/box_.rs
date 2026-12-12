@@ -131,6 +131,11 @@ where
     }
 
     #[inline(always)]
+    fn read_group_type_info(context: &mut ReadContext) -> Result<Option<Rc<TypeInfo>>, Error> {
+        C::read_group_type_info(context)
+    }
+
+    #[inline(always)]
     fn static_type_id() -> TypeId {
         C::static_type_id()
     }
@@ -149,6 +154,8 @@ where
     const IS_WRAPPER: bool = true;
 
     const REQUIRES_SCOPED_ACCESS: bool = C::REQUIRES_SCOPED_ACCESS;
+
+    const IS_EVOLVING: bool = C::IS_EVOLVING;
 
     #[inline(always)]
     fn is_none(value: &Box<T>) -> bool {

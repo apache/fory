@@ -180,7 +180,9 @@ fn nonexistent_struct() {
     };
     let bin = fory1.serialize(&person).unwrap();
     let obj: Person2 = fory2.deserialize(&bin).unwrap();
-    assert_eq!(obj.f2, Item2 { f1: 0 });
+    // Fory 2.0 strips user type identities from FieldType, so compatible field `f2` adapts
+    // structurally from Item1(i8=42) to Item2(i64=42) across distinct unregistered remote IDs.
+    assert_eq!(obj.f2, Item2 { f1: 42 });
     assert_eq!(obj.f3, 24);
     assert_eq!(obj.last, person.last);
 }

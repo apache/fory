@@ -106,6 +106,13 @@ macro_rules! forward_carrier_serializer {
         }
 
         #[inline(always)]
+        fn read_group_type_info(
+            context: &mut $crate::ReadContext,
+        ) -> Result<Option<std::rc::Rc<$crate::TypeInfo>>, $crate::Error> {
+            <$provider as $crate::serializer::Serializer>::read_group_type_info(context)
+        }
+
+        #[inline(always)]
         fn static_type_id() -> $crate::TypeId {
             <$provider as $crate::serializer::Serializer>::static_type_id()
         }
@@ -130,6 +137,8 @@ macro_rules! forward_carrier_serializer {
 
         const REQUIRES_SCOPED_ACCESS: bool =
             <$provider as $crate::serializer::Serializer>::REQUIRES_SCOPED_ACCESS;
+
+        const IS_EVOLVING: bool = <$provider as $crate::serializer::Serializer>::IS_EVOLVING;
 
         #[inline(always)]
         fn metadata_target_type_id() -> std::any::TypeId {
@@ -332,6 +341,20 @@ macro_rules! impl_single_carrier_serializer {
             }
 
             #[inline(always)]
+            fn read_group_type_info(
+                context: &mut $crate::ReadContext,
+            ) -> Result<Option<std::rc::Rc<$crate::TypeInfo>>, $crate::Error> {
+                <$codec<
+                    S::Target,
+                    S,
+                    false,
+                    false,
+                > as $crate::serializer::Serializer>::read_group_type_info(
+                    context,
+                )
+            }
+
+            #[inline(always)]
             fn static_type_id() -> $crate::TypeId {
                 <$codec<
                     S::Target,
@@ -390,6 +413,13 @@ macro_rules! impl_single_carrier_serializer {
                     false,
                     false,
                 > as $crate::serializer::Serializer>::REQUIRES_SCOPED_ACCESS;
+
+            const IS_EVOLVING: bool = <$codec<
+                    S::Target,
+                    S,
+                    false,
+                    false,
+                > as $crate::serializer::Serializer>::IS_EVOLVING;
 
             #[inline(always)]
             fn metadata_target_type_id() -> std::any::TypeId {

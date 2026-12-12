@@ -55,7 +55,7 @@ Here's a simple custom serializer for a type with an integer field:
 ```go
 import (
     "reflect"
-    "github.com/apache/fory/go/fory"
+    "github.com/apache/fory/go/fory/v2"
 )
 
 type MyExt struct {

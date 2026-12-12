@@ -534,7 +534,13 @@ public class ForyTest extends ForyTestBase {
             .withCompatible(false)
             .build();
     class A {}
-    assertThrows(InsecureException.class, () -> fory.serialize(new A()));
+    // In Fory 2.0, ordinary unregistered POJOs serialize as UNBOUND and require a static target
+    // type on deserialization; dynamic untyped deserialization rejects UNBOUND.
+    byte[] unboundBytes = fory.serialize(new A());
+    assertThrows(InsecureException.class, () -> fory.deserialize(unboundBytes));
+    assertEquals(fory.deserialize(unboundBytes, A.class).getClass(), A.class);
+    class BlockedThrowable extends RuntimeException {}
+    assertThrows(InsecureException.class, () -> fory.serialize(new BlockedThrowable()));
     Fory fory1 =
         Fory.builder()
             .withXlang(false)

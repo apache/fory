@@ -22,9 +22,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/apache/fory/go/fory/bfloat16"
-	"github.com/apache/fory/go/fory/float16"
-	"github.com/apache/fory/go/fory/optional"
+	"github.com/apache/fory/go/fory/v2/bfloat16"
+	"github.com/apache/fory/go/fory/v2/float16"
+	"github.com/apache/fory/go/fory/v2/optional"
 	"github.com/stretchr/testify/require"
 )
 
@@ -145,15 +145,17 @@ func TestStructEvolvingOverride(t *testing.T) {
 
 	fixedInfo, err := resolver.GetTypeInfo(reflect.ValueOf(fixedStruct{}), true)
 	require.NoError(t, err)
-	require.Equal(t, uint32(STRUCT), fixedInfo.TypeID)
+	require.Equal(t, uint32(TYPED_STRUCT), fixedInfo.TypeID)
 
 	evolving := &evolvingStruct{ID: 123}
 	fixed := &fixedStruct{ID: 123}
 
 	evolvingBytes, err := f.Serialize(evolving)
 	require.NoError(t, err)
+	evolvingBytes = append([]byte(nil), evolvingBytes...)
 	fixedBytes, err := f.Serialize(fixed)
 	require.NoError(t, err)
+	fixedBytes = append([]byte(nil), fixedBytes...)
 	require.Greater(t, len(evolvingBytes), len(fixedBytes))
 
 	var evolvingResult evolvingStruct
@@ -622,7 +624,7 @@ func TestSkipAnyValueReadsSharedTypeMeta(t *testing.T) {
 
 func TestReadHeaderRejectsOutOfBandWithoutBuffers(t *testing.T) {
 	f := New(WithXlang(true), WithCompatible(false))
-	f.readCtx.SetData([]byte{XLangFlag | OutOfBandFlag})
+	f.readCtx.SetData([]byte{ProtocolVersion2Flag | XLangFlag | OutOfBandFlag})
 
 	readHeader(f.readCtx)
 

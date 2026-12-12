@@ -600,6 +600,16 @@ void registerBenchmarkTypesV2(Fory fory) {
   ModelsForyModule.register(fory, MediaSize, id: 10);
 }
 
+void registerBenchmarkMediaTypesUnregistered(Fory fory) {
+  ModelsForyModule.register(fory, MediaContent);
+  ModelsForyModule.register(fory, MediaContentList);
+}
+
+void registerBenchmarkMediaTypesV2Unregistered(Fory fory) {
+  ModelsForyModule.register(fory, MediaContentV2);
+  ModelsForyModule.register(fory, MediaContentListV2);
+}
+
 NumericStruct createNumericStruct() {
   return NumericStruct(
     f1: -12345,

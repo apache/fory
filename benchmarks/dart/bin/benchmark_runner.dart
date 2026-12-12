@@ -108,6 +108,10 @@ void main(List<String> arguments) {
   final definitions = buildBenchmarkDefinitions();
   final writerFory = newBenchmarkWriterFory();
   final readerFory = newBenchmarkReaderFory(schemaMismatch: schemaMismatch);
+  final unregisteredWriterFory = newBenchmarkUnregisteredWriterFory();
+  final unregisteredReaderFory = newBenchmarkUnregisteredReaderFory(
+    schemaMismatch: schemaMismatch,
+  );
   final records = <BenchmarkRecord>[];
   final sizes = <String, Map<String, int>>{};
 
@@ -116,8 +120,8 @@ void main(List<String> arguments) {
       continue;
     }
     final benchmark = definition.instantiate(
-      writerFory: writerFory,
-      readerFory: readerFory,
+      writerFory: definition.unregistered ? unregisteredWriterFory : writerFory,
+      readerFory: definition.unregistered ? unregisteredReaderFory : readerFory,
       schemaMismatch: schemaMismatch,
     );
     sizes[benchmark.dataType] = schemaMismatch
@@ -328,7 +332,7 @@ void _printRecords(List<BenchmarkRecord> records) {
   for (final record in records) {
     stdout.writeln(
       '${record.serializer.padRight(10)} '
-      '${record.dataType.padRight(16)} '
+      '${record.dataType.padRight(30)} '
       '${record.operation.padRight(12)} '
       '${record.medianOpsPerSec.toStringAsFixed(2)}',
     );
@@ -343,7 +347,7 @@ void _printSizes(Map<String, Map<String, int>> sizes) {
     final protobuf = entry.value['protobuf'];
     final json = entry.value['json'];
     stdout.writeln(
-      '${entry.key.padRight(16)} '
+      '${entry.key.padRight(30)} '
       'fory=${entry.value['fory']} '
       'protobuf=${protobuf ?? 'n/a'} '
       'json=${json ?? 'n/a'}',

@@ -83,8 +83,8 @@ func (s *ptrToValueSerializer) Write(ctx *WriteContext, refMode RefMode, writeTy
 		// Do NOT write any flag - just continue to write the value data
 	}
 	if writeType {
-		// Always use TypeResolver to get the correct TypeID from registered TypeInfo
-		// This ensures compatible mode uses NAMED_COMPATIBLE_STRUCT instead of NAMED_STRUCT
+		// Always use TypeResolver to get the correct TypeID from TypeInfo
+		// This ensures compatible mode uses COMPATIBLE_STRUCT instead of STRUCT/TYPED_STRUCT/NAMED_STRUCT
 		typeInfo, err := ctx.TypeResolver().GetTypeInfo(value.Elem(), true)
 		if err != nil {
 			ctx.SetError(FromError(err))
@@ -189,8 +189,8 @@ func (s *ptrToValueSerializer) Read(ctx *ReadContext, refMode RefMode, readType 
 			return
 		}
 		internalTypeID := TypeId(typeID)
-		// Check if this is a struct type that needs type meta reading
-		if IsNamespacedType(internalTypeID) || internalTypeID == COMPATIBLE_STRUCT || internalTypeID == STRUCT {
+		// Check if this is a user-defined type (struct, enum, ext, union)
+		if isUserDefinedType(internalTypeID) {
 			typeInfo := ctx.TypeResolver().readTypeInfoWithTypeID(
 				buf, typeID, value.Type().Elem(), ctxErr)
 			if ctxErr.HasError() {
@@ -201,7 +201,7 @@ func (s *ptrToValueSerializer) Read(ctx *ReadContext, refMode RefMode, readType 
 			if ctxErr.HasError() {
 				return
 			}
-			if structSer, ok := serializer.(*structSerializer); ok && len(structSer.fieldDefs) > 0 {
+			if structSer, ok := serializer.(*structSerializer); ok {
 				// Allocate the pointer value if needed
 				if value.IsNil() {
 					// Pointer serializers reserve only when they allocate the pointed value.

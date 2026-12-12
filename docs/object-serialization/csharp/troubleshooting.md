@@ -25,16 +25,33 @@ This page covers common C# issues and fixes.
 
 **Symptom**: `Type not registered: ...`
 
-**Cause**: A user type was serialized/deserialized without registration.
+**Cause**: One of the following occurred:
+
+- A user-defined type was serialized or deserialized through a dynamic `object?` root, field, or collection (`List<object?>`, `Dictionary<object, object?>`) without registering it,
+- `Deserialize<object?>(payload)` received an unregistered (unbound) user-defined payload,
+- A type without `[ForyStruct]`, an external structural serializer, or a registered custom `Serializer<T>` was serialized or deserialized.
 
 **Fix**:
+
+- For concrete `[ForyStruct]`, enum, `[ForyUnion]`, or external structural types, use typed `Deserialize<MyType>(payload)` instead of `Deserialize<object?>(payload)` (no registration is required for declared-type reads).
+- For dynamic `object?` payloads, untyped cross-peer reads, or custom `Serializer<T>` implementations, register the type before the first root operation:
 
 ```csharp
 Fory fory = Fory.Builder().Build();
 fory.Register<MyType>(100);
+// Or for a hand-written Serializer<T>:
+// fory.Register<MyType, MyTypeSerializer>(100);
 ```
 
-Ensure the same type-ID/name mapping exists on both write and read sides.
+Ensure the same type-ID/name mapping exists on both write and read sides when using dynamic or untyped reads.
+
+## `InvalidOperationException` When Calling `Register`
+
+**Symptom**: `Cannot register types or serializers after Fory has been used for serialization or deserialization.`
+
+**Cause**: Calling `Register` after the first `Serialize` or `Deserialize` call on a `Fory` or `ThreadSafeFory` instance. Registration permanently freezes on the first root operation, even if that operation fails.
+
+**Fix**: Complete all `Register` calls during startup before performing any serialization or deserialization on that instance.
 
 ## `InvalidDataException: xlang bitmap mismatch`
 

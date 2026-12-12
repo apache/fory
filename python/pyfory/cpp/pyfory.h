@@ -30,13 +30,16 @@ namespace fory {
 inline constexpr bool Fory_IsInternalTypeId(uint8_t type_id) {
   switch (static_cast<TypeId>(type_id)) {
   case TypeId::ENUM:
+  case TypeId::TYPED_ENUM:
   case TypeId::NAMED_ENUM:
   case TypeId::STRUCT:
-  case TypeId::COMPATIBLE_STRUCT:
+  case TypeId::TYPED_STRUCT:
   case TypeId::NAMED_STRUCT:
-  case TypeId::NAMED_COMPATIBLE_STRUCT:
+  case TypeId::COMPATIBLE_STRUCT:
   case TypeId::EXT:
+  case TypeId::TYPED_EXT:
   case TypeId::NAMED_EXT:
+  case TypeId::UNION:
   case TypeId::TYPED_UNION:
   case TypeId::NAMED_UNION:
     return false;

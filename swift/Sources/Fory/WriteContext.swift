@@ -138,7 +138,7 @@ public final class WriteContext {
         if lastTypeInfo.serializerTypeID == typeID {
             return lastTypeInfo
         }
-        let info = try typeResolver.requireTypeInfo(for: type)
+        let info = try typeResolver.resolveStaticTypeInfo(for: type)
         lastTypeInfo = info
         return info
     }

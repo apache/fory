@@ -29,21 +29,22 @@ Before deserialization:
 
 - Authenticate the sender and protect message integrity at the transport or storage layer.
 - Enforce request or file size, timeout, and concurrency limits outside Fory.
-- Register only the application types the endpoint accepts and configure the reader before its
-  first root operation.
+- Prefer concrete declared target types (`deserialize(_:as:)` or `deserialize(_:with:)`) over dynamic `Any`, `AnyObject`, or `DynamicSerializer` paths so the reader controls the exact allowed type graph.
+- When dynamic deserialization is required, register only the application types the endpoint accepts and complete registration before the first root operation (registration freezes permanently on first use).
 - Validate the deserialized value against application authorization and domain rules before use.
 
 ## Built-in safeguards
 
 Security-related configuration:
 
-- Register only the expected generated models before deserializing untrusted payloads.
+- Dynamic `Any`, `AnyObject`, `AnyHashable`, protocol existential, and `DynamicSerializer` paths reject unregistered (unbound) user-defined payloads; register only the expected types when decoding dynamic payloads.
 - Use `checkClassVersion` with `compatible: false` for intentional same-schema payloads.
 - Set `maxDepth` for the largest nested user-value graph your service accepts. Static recursive
   values, dynamic `Any` values, and compatible field skipping share the same root budget.
 - Set `maxGraphMemoryBytes` as an approximate gate for collection, map, array, struct, class, and
   object-heavy payloads. It is not an exact heap cap; leaf values are gated by remaining input
   bytes.
+- Set `maxUnbackedContainerItems` to bound count-driven container items that advance without proportional input bytes.
 - Keep remote metadata size limits at their defaults unless a trusted peer needs larger metadata.
   Schema-version limits bound caching; additional valid schemas are decoded without caching.
 

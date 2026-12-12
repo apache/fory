@@ -22,9 +22,11 @@ enum DataKind: String, CaseIterable {
     case numericStruct = "struct"
     case sample = "sample"
     case mediaContent = "mediacontent"
+    case mediaContentUnregistered = "mediacontent_unregistered"
     case numericStructList = "structlist"
     case sampleList = "samplelist"
     case mediaContentList = "mediacontentlist"
+    case mediaContentListUnregistered = "mediacontentlist_unregistered"
 
     var title: String {
         switch self {
@@ -34,12 +36,16 @@ enum DataKind: String, CaseIterable {
             return "Sample"
         case .mediaContent:
             return "MediaContent"
+        case .mediaContentUnregistered:
+            return "MediaContentUnregistered"
         case .numericStructList:
             return "NumericStructList"
         case .sampleList:
             return "SampleList"
         case .mediaContentList:
             return "MediaContentList"
+        case .mediaContentListUnregistered:
+            return "MediaContentListUnregistered"
         }
     }
 }

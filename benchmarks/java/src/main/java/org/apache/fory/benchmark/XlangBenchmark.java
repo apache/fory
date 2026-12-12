@@ -73,6 +73,8 @@ public class XlangBenchmark {
 
     public Fory foryWriter;
     public Fory foryReader;
+    public Fory foryUnregisteredWriter;
+    public Fory foryUnregisteredReader;
     public boolean schemaMismatch;
 
     public NumericStruct numericStruct;
@@ -85,9 +87,13 @@ public class XlangBenchmark {
     public byte[] foryNumericStructBytes;
     public byte[] forySampleBytes;
     public byte[] foryMediaContentBytes;
+    public byte[] foryMediaContentUnregisteredBytes;
     public byte[] foryNumericStructListBytes;
     public byte[] forySampleListBytes;
     public byte[] foryMediaContentListBytes;
+    public byte[] foryMediaContentListUnregisteredBytes;
+    public Class<?> unregisteredMediaContentTarget;
+    public Class<?> unregisteredMediaContentListTarget;
 
     public byte[] protobufNumericStructBytes;
     public byte[] protobufSampleBytes;
@@ -121,6 +127,11 @@ public class XlangBenchmark {
       } else {
         foryReader = foryWriter;
       }
+      foryUnregisteredWriter = newBenchmarkFory(codegen);
+      foryUnregisteredReader = schemaMismatch ? newBenchmarkFory(codegen) : foryUnregisteredWriter;
+      unregisteredMediaContentTarget = schemaMismatch ? MediaContentV2.class : MediaContent.class;
+      unregisteredMediaContentListTarget =
+          schemaMismatch ? MediaContentListV2.class : MediaContentList.class;
 
       numericStruct = createNumericStruct();
       sample = createSample();
@@ -132,9 +143,11 @@ public class XlangBenchmark {
       foryNumericStructBytes = foryWriter.serialize(numericStruct);
       forySampleBytes = foryWriter.serialize(sample);
       foryMediaContentBytes = foryWriter.serialize(mediaContent);
+      foryMediaContentUnregisteredBytes = foryUnregisteredWriter.serialize(mediaContent);
       foryNumericStructListBytes = foryWriter.serialize(numericStructList);
       forySampleListBytes = foryWriter.serialize(sampleList);
       foryMediaContentListBytes = foryWriter.serialize(mediaContentList);
+      foryMediaContentListUnregisteredBytes = foryUnregisteredWriter.serialize(mediaContentList);
 
       if (!schemaMismatch) {
         protobufNumericStructBytes = toFixedProto(numericStruct).toByteArray();
@@ -173,6 +186,9 @@ public class XlangBenchmark {
         verifySchemaMismatch();
       } else {
         foryReader.deserialize(foryNumericStructBytes);
+        foryUnregisteredReader.deserialize(foryMediaContentUnregisteredBytes, MediaContent.class);
+        foryUnregisteredReader.deserialize(
+            foryMediaContentListUnregisteredBytes, MediaContentList.class);
         fromProtoStruct(protobufNumericStructBytes);
         fromFlatBufferNumericStruct(flatbufferNumericStructBuffer);
       }
@@ -228,6 +244,28 @@ public class XlangBenchmark {
           || mediaList.media_content_list.get(0).images.get(0).width
               != mediaContentList.media_content_list.get(0).images.get(0).width) {
         throw new IllegalStateException("MediaContentListV2 schema mismatch read failed");
+      }
+      MediaContentV2 unregMediaV2 =
+          (MediaContentV2)
+              foryUnregisteredReader.deserialize(
+                  foryMediaContentUnregisteredBytes, unregisteredMediaContentTarget);
+      if (unregMediaV2.media.width != mediaContent.media.width
+          || unregMediaV2.images.isEmpty()
+          || unregMediaV2.images.get(0).width != mediaContent.images.get(0).width) {
+        throw new IllegalStateException("Unregistered MediaContentV2 schema mismatch read failed");
+      }
+      MediaContentListV2 unregMediaListV2 =
+          (MediaContentListV2)
+              foryUnregisteredReader.deserialize(
+                  foryMediaContentListUnregisteredBytes, unregisteredMediaContentListTarget);
+      if (unregMediaListV2.media_content_list.isEmpty()
+          || unregMediaListV2.media_content_list.get(0).media.width
+              != mediaContentList.media_content_list.get(0).media.width
+          || unregMediaListV2.media_content_list.get(0).images.isEmpty()
+          || unregMediaListV2.media_content_list.get(0).images.get(0).width
+              != mediaContentList.media_content_list.get(0).images.get(0).width) {
+        throw new IllegalStateException(
+            "Unregistered MediaContentListV2 schema mismatch read failed");
       }
     }
   }
@@ -359,6 +397,17 @@ public class XlangBenchmark {
   }
 
   @Benchmark
+  public Object BM_Fory_MediaContent_Unregistered_Serialize(XlangState state) {
+    return state.foryUnregisteredWriter.serialize(state.mediaContent);
+  }
+
+  @Benchmark
+  public Object BM_Fory_MediaContent_Unregistered_Deserialize(XlangState state) {
+    return state.foryUnregisteredReader.deserialize(
+        state.foryMediaContentUnregisteredBytes, state.unregisteredMediaContentTarget);
+  }
+
+  @Benchmark
   public Object BM_Protobuf_MediaContent_Serialize(XlangState state) {
     rejectNonForySchemaMismatch();
     return toProto(state.mediaContent).toByteArray();
@@ -458,6 +507,17 @@ public class XlangBenchmark {
   @Benchmark
   public Object BM_Fory_MediaContentList_Deserialize(XlangState state) {
     return state.foryReader.deserialize(state.foryMediaContentListBytes);
+  }
+
+  @Benchmark
+  public Object BM_Fory_MediaContentList_Unregistered_Serialize(XlangState state) {
+    return state.foryUnregisteredWriter.serialize(state.mediaContentList);
+  }
+
+  @Benchmark
+  public Object BM_Fory_MediaContentList_Unregistered_Deserialize(XlangState state) {
+    return state.foryUnregisteredReader.deserialize(
+        state.foryMediaContentListUnregisteredBytes, state.unregisteredMediaContentListTarget);
   }
 
   @Benchmark

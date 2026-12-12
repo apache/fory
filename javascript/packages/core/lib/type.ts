@@ -73,126 +73,118 @@ export const TypeId = {
   MAP: 24,
   // a data type consisting of a set of named values.
   ENUM: 25,
-  // an enum whose value will be serialized as the registered name.
-  NAMED_ENUM: 26,
-  // a morphic(final) type serialized by Fory Struct serializer.
-  STRUCT: 27,
-  // a morphic(final) type serialized by Fory compatible Struct serializer.
-  COMPATIBLE_STRUCT: 28,
-  // a `struct` whose type mapping will be encoded as a name.
-  NAMED_STRUCT: 29,
-  // a `compatible_struct` whose type mapping will be encoded as a name.
-  NAMED_COMPATIBLE_STRUCT: 30,
-  // a type which will be serialized by a custom serializer.
-  EXT: 31,
-  // an `ext` type whose type mapping will be encoded as a name.
-  NAMED_EXT: 32,
-  // a tagged union type that can hold one of several alternative types.
-  UNION: 33,
+  // an enum with embedded numeric type ID.
+  TYPED_ENUM: 26,
+  // an enum whose type mapping is encoded as a name.
+  NAMED_ENUM: 27,
+  // a morphic(final) type serialized by Fory Struct serializer without wire identity.
+  STRUCT: 28,
+  // a struct with embedded numeric type ID.
+  TYPED_STRUCT: 29,
+  // a struct whose type mapping is encoded as a name.
+  NAMED_STRUCT: 30,
+  // a compatible struct whose wire schema metadata carries identity (UNBOUND, BY_ID, or BY_NAME).
+  COMPATIBLE_STRUCT: 31,
+  // a type serialized by a custom serializer without wire identity.
+  EXT: 32,
+  // an ext type with embedded numeric type ID.
+  TYPED_EXT: 33,
+  // an ext type whose type mapping is encoded as a name.
+  NAMED_EXT: 34,
+  // a tagged union type without wire identity.
+  UNION: 35,
   // a union value with embedded numeric union type ID.
-  TYPED_UNION: 34,
+  TYPED_UNION: 36,
   // a union value with embedded union type name/TypeDef.
-  NAMED_UNION: 35,
+  NAMED_UNION: 37,
   // represents an empty/unit value with no data.
-  NONE: 36,
+  NONE: 38,
   // an absolute length of time, independent of any calendar/timezone, as a count of nanoseconds.
-  DURATION: 37,
+  DURATION: 39,
   // a point in time, independent of any calendar/timezone, as a count of nanoseconds.
-  TIMESTAMP: 38,
+  TIMESTAMP: 40,
   // a naive date without timezone.
-  DATE: 39,
+  DATE: 41,
   // exact decimal value represented as an integer value in two's complement.
-  DECIMAL: 40,
+  DECIMAL: 42,
   // a variable-length array of bytes.
-  BINARY: 41,
+  BINARY: 43,
   // a multidimensional array which every sub-array can have different sizes but all have the same type.
-  ARRAY: 42,
+  ARRAY: 44,
   // one dimensional bool array.
-  BOOL_ARRAY: 43,
+  BOOL_ARRAY: 45,
   // one dimensional int8 array.
-  INT8_ARRAY: 44,
+  INT8_ARRAY: 46,
   // one dimensional int16 array.
-  INT16_ARRAY: 45,
+  INT16_ARRAY: 47,
   // one dimensional int32 array.
-  INT32_ARRAY: 46,
+  INT32_ARRAY: 48,
   // one dimensional int64 array.
-  INT64_ARRAY: 47,
+  INT64_ARRAY: 49,
   // one dimensional uint8 array.
-  UINT8_ARRAY: 48,
+  UINT8_ARRAY: 50,
   // one dimensional uint16 array.
-  UINT16_ARRAY: 49,
+  UINT16_ARRAY: 51,
   // one dimensional uint32 array.
-  UINT32_ARRAY: 50,
+  UINT32_ARRAY: 52,
   // one dimensional uint64 array.
-  UINT64_ARRAY: 51,
+  UINT64_ARRAY: 53,
   // one dimensional float8 array.
-  FLOAT8_ARRAY: 52,
+  FLOAT8_ARRAY: 54,
   // one dimensional float16 array.
-  FLOAT16_ARRAY: 53,
+  FLOAT16_ARRAY: 55,
   // one dimensional bfloat16 array.
-  BFLOAT16_ARRAY: 54,
+  BFLOAT16_ARRAY: 56,
   // one dimensional float32 array.
-  FLOAT32_ARRAY: 55,
+  FLOAT32_ARRAY: 57,
   // one dimensional float64 array.
-  FLOAT64_ARRAY: 56,
+  FLOAT64_ARRAY: 58,
 
   // BOUND id remains at 64
   BOUND: 64,
 
   isNamedType(id: number) {
-    return [
-      TypeId.NAMED_COMPATIBLE_STRUCT,
-      TypeId.NAMED_ENUM,
-      TypeId.NAMED_EXT,
-      TypeId.NAMED_STRUCT,
-      TypeId.NAMED_UNION,
-    ].includes(id as any);
+    return (
+      id === TypeId.NAMED_ENUM ||
+      id === TypeId.NAMED_STRUCT ||
+      id === TypeId.NAMED_EXT ||
+      id === TypeId.NAMED_UNION
+    );
   },
   polymorphicType(id: number) {
-    return [
-      TypeId.STRUCT,
-      TypeId.NAMED_STRUCT,
-      TypeId.COMPATIBLE_STRUCT,
-      TypeId.NAMED_COMPATIBLE_STRUCT,
-      TypeId.EXT,
-      TypeId.NAMED_EXT,
-    ].includes(id as any);
+    return (
+      (id >= TypeId.STRUCT && id <= TypeId.COMPATIBLE_STRUCT) ||
+      (id >= TypeId.EXT && id <= TypeId.NAMED_EXT)
+    );
   },
   structType(id: number) {
-    return [
-      TypeId.STRUCT,
-      TypeId.NAMED_STRUCT,
-      TypeId.COMPATIBLE_STRUCT,
-      TypeId.NAMED_COMPATIBLE_STRUCT,
-    ].includes(id as any);
+    return id >= TypeId.STRUCT && id <= TypeId.COMPATIBLE_STRUCT;
   },
   extType(id: number) {
-    return [TypeId.EXT, TypeId.NAMED_EXT].includes(id as any);
+    return id >= TypeId.EXT && id <= TypeId.NAMED_EXT;
   },
   enumType(id: number) {
-    return [TypeId.ENUM, TypeId.NAMED_ENUM].includes(id as any);
+    return id >= TypeId.ENUM && id <= TypeId.NAMED_ENUM;
+  },
+  unionType(id: number) {
+    return id >= TypeId.UNION && id <= TypeId.NAMED_UNION;
   },
   userDefinedType(id: number) {
-    return (
-      this.structType(id) ||
-      this.extType(id) ||
-      this.enumType(id) ||
-      id == TypeId.UNION ||
-      id == TypeId.TYPED_UNION ||
-      id == TypeId.NAMED_UNION
-    );
+    return id >= TypeId.ENUM && id <= TypeId.NAMED_UNION;
+  },
+  isUnboundType(id: number) {
+    return id === TypeId.ENUM || id === TypeId.STRUCT || id === TypeId.EXT || id === TypeId.UNION;
   },
   isBuiltin(id: number) {
     return !this.userDefinedType(id) && id !== TypeId.UNKNOWN;
   },
   needsUserTypeId(id: number) {
-    return [
-      TypeId.ENUM,
-      TypeId.STRUCT,
-      TypeId.COMPATIBLE_STRUCT,
-      TypeId.EXT,
-      TypeId.TYPED_UNION,
-    ].includes(id as any);
+    return (
+      id === TypeId.TYPED_ENUM ||
+      id === TypeId.TYPED_STRUCT ||
+      id === TypeId.TYPED_EXT ||
+      id === TypeId.TYPED_UNION
+    );
   },
   isCompressedType(typeId: number) {
     switch (typeId) {
@@ -211,19 +203,28 @@ export const TypeId = {
   isLeafTypeId(typeId: number) {
     // Primitives BOOL(1)..FLOAT64(20), STRING(21)
     if (typeId >= TypeId.BOOL && typeId <= TypeId.STRING) return true;
-    // ENUM(25), NAMED_ENUM(26)
-    if (typeId === TypeId.ENUM || typeId === TypeId.NAMED_ENUM) return true;
-    // NONE(36), DURATION(37), TIMESTAMP(38), DATE(39), DECIMAL(40), BINARY(41)
+    // ENUM(25), TYPED_ENUM(26), NAMED_ENUM(27)
+    if (typeId >= TypeId.ENUM && typeId <= TypeId.NAMED_ENUM) return true;
+    // NONE(38), DURATION(39), TIMESTAMP(40), DATE(41), DECIMAL(42), BINARY(43)
     if (typeId >= TypeId.NONE && typeId <= TypeId.BINARY) return true;
-    // Typed arrays BOOL_ARRAY(43)..FLOAT64_ARRAY(56)
+    // Typed arrays BOOL_ARRAY(45)..FLOAT64_ARRAY(58)
     if (typeId >= TypeId.BOOL_ARRAY && typeId <= TypeId.FLOAT64_ARRAY) return true;
     return false;
   },
 } as const;
 
+export enum TypeIdentityKind {
+  UNBOUND = 0,
+  BY_ID = 1,
+  BY_NAME = 2,
+}
+
 export enum ConfigFlags {
   isCrossLanguageFlag = 1 << 0,
   isOutOfBandFlag = 1 << 1,
+  protocolGenMask = 0xc0,
+  protocolGenV2 = 0x40,
+  xlangV2Header = 0x41,
 }
 
 export type CustomSerializer<T> = {

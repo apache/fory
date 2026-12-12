@@ -296,32 +296,19 @@ Uint8List _enumTypeMetaBytes(Type type, String name) {
   return buffer.toBytes();
 }
 
-TypeInfo _cachedTypeInfo(Int64 header) {
-  return TypeInfo(
-    type: Object,
-    kind: RegistrationKind.builtin,
-    typeId: TypeIds.struct,
-    supportsRef: false,
-    needsRootRef: false,
-    usesNestedTypeDefinitions: false,
-    readDataAlwaysAdvances: false,
+CheckedTypeDef _cachedTypeDef(Int64 header) {
+  final wireTypeDef = TypeDef(
     evolving: false,
-    fields: const <FieldInfo>[],
-    serializer: const _CacheTestSerializer(),
-    structSerializer: null,
+    wireTypeId: TypeIds.struct,
+    identityKind: TypeIdentityKind.unbound,
     userTypeId: null,
-    namespace: null,
-    typeName: null,
     encodedNamespace: null,
     encodedTypeName: null,
-    typeDef: TypeDef(
-      evolving: false,
-      fields: const <FieldInfo>[],
-      header: header,
-      encoded: Uint8List(0),
-    ),
-    remoteTypeDef: null,
+    fields: const <FieldInfo>[],
+    header: header,
+    encoded: Uint8List(0),
   );
+  return CheckedTypeDef(wireTypeDef: wireTypeDef, owner: null);
 }
 
 void _readTypeMeta(TypeResolver resolver, Uint8List bytes) {
@@ -336,7 +323,7 @@ TypeInfo _readTypeMetaBuffer(
   return resolver.readTypeMeta(
     buffer,
     expectedNamedType: expected,
-    sharedTypes: <TypeInfo>[],
+    sharedTypes: <CheckedTypeDef>[],
     metaStringReader: MetaStringReader(resolver),
   );
 }
@@ -581,7 +568,7 @@ void main() {
   group('xlang protocol regressions', () {
     test('deserializes NONE wire values as null', () {
       final fory = Fory();
-      final bytes = Uint8List.fromList(<int>[0x01, 0xff, TypeIds.none]);
+      final bytes = Uint8List.fromList(<int>[0x41, 0xff, TypeIds.none]);
 
       expect(fory.deserialize<Object?>(bytes), isNull);
       expect(fory.deserialize<Null>(bytes), isNull);
@@ -638,7 +625,7 @@ void main() {
       final fory = Fory();
       final bytes = fory.serializeBuiltin(7, typeId: TypeIds.varInt32);
 
-      expect(bytes[0], equals(0x01));
+      expect(bytes[0], equals(0x41));
       expect(bytes[1], equals(0xff));
       expect(bytes[2], equals(TypeIds.varInt32));
       expect(fory.deserialize<int>(bytes), equals(7));
@@ -682,10 +669,10 @@ void main() {
     test('parsed TypeDef cache publishes beyond old implementation floor', () {
       final cache = ParsedTypeMetaCache();
       const oldImplementationFloor = 8192;
-      late TypeInfo lastResolved;
+      late CheckedTypeDef lastResolved;
       for (var i = 0; i < oldImplementationFloor; i++) {
         final header = TypeHeader(Int64(i));
-        final resolved = _cachedTypeInfo(header.value);
+        final resolved = _cachedTypeDef(header.value);
         cache.remember(header, resolved);
         lastResolved = resolved;
       }
@@ -695,7 +682,7 @@ void main() {
         same(lastResolved),
       );
       final aboveOldFloor = TypeHeader(Int64(oldImplementationFloor));
-      final aboveOldFloorResolved = _cachedTypeInfo(aboveOldFloor.value);
+      final aboveOldFloorResolved = _cachedTypeDef(aboveOldFloor.value);
       cache.remember(aboveOldFloor, aboveOldFloorResolved);
 
       expect(cache.lookup(aboveOldFloor), same(aboveOldFloorResolved));
@@ -704,12 +691,12 @@ void main() {
     test('keys parsed TypeDef cache by top 52 bits', () {
       final cache = ParsedTypeMetaCache();
       final storedHeader = TypeHeader(Int64.fromWords(0x12345011, 0x23456789));
-      final stored = _cachedTypeInfo(storedHeader.value);
+      final stored = _cachedTypeDef(storedHeader.value);
       cache.remember(storedHeader, stored);
       final distractorHeader = TypeHeader(
         Int64.fromWords(0x12346022, 0x23456789),
       );
-      cache.remember(distractorHeader, _cachedTypeInfo(distractorHeader.value));
+      cache.remember(distractorHeader, _cachedTypeDef(distractorHeader.value));
       final currentHeader = TypeHeader(Int64.fromWords(0x12345ffe, 0x23456789));
 
       expect(cache.lookup(currentHeader), same(stored));
@@ -812,7 +799,7 @@ void main() {
         typeDefIds: typeDefIds,
         metaStringWriter: metaStringWriter,
       );
-      final sharedTypes = <TypeInfo>[];
+      final sharedTypes = <CheckedTypeDef>[];
 
       expect(
         fixture.resolver.readExpectedTypeDefMeta(
@@ -842,7 +829,7 @@ void main() {
     test('rejects cached TypeDef owner mismatch', () {
       final fixture = _ownerFixture();
       final encoded = _remoteOwnerBBytes();
-      final sharedTypes = <TypeInfo>[];
+      final sharedTypes = <CheckedTypeDef>[];
       final metaStringReader = MetaStringReader(fixture.resolver);
       final remoteB = fixture.resolver.readTypeMeta(
         Buffer.wrap(encoded),
@@ -878,7 +865,7 @@ void main() {
     test('rejects validated TypeDef owner mismatch', () {
       final fixture = _ownerFixture(maxSchemaVersionsPerType: 1);
       final encoded = _remoteOwnerBBytes();
-      final sharedTypes = <TypeInfo>[];
+      final sharedTypes = <CheckedTypeDef>[];
 
       expect(
         () => fixture.resolver.readExpectedTypeDefMeta(
@@ -1510,20 +1497,14 @@ void main() {
       );
 
       final remote = _readTypeMetaBuffer(reader, Buffer.wrap(alternate));
-      expect(remote, isNot(same(local)));
-      expect(identical(remote.type, local.type), isTrue);
-      expect(remote.remoteTypeDef, isNotNull);
-      expect(
-        TypeHeader.sameHash(remote.cachedTypeDefHeader, remoteHeader),
-        isTrue,
-      );
+      expect(remote, same(local));
 
       final hit = _typeDefFrame(
         alternate,
         Uint8List.fromList(<int>[0x11, 0x22, 0x33]),
         lowFlags: 0x0f00,
       );
-      expect(_readTypeMetaBuffer(reader, hit), same(remote));
+      expect(_readTypeMetaBuffer(reader, hit), same(local));
       expect(hit.readableBytes, 0);
     });
 

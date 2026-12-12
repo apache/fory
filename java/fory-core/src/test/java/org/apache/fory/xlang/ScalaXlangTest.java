@@ -256,6 +256,16 @@ public class ScalaXlangTest extends XlangTestBase {
   }
 
   @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
+  public void testUnregisteredSimpleStruct(boolean enableCodegen) throws IOException {
+    super.testUnregisteredSimpleStruct(enableCodegen);
+  }
+
+  @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
+  public void testAsymmetricSimpleStruct(boolean enableCodegen) throws IOException {
+    super.testAsymmetricSimpleStruct(enableCodegen);
+  }
+
+  @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
   public void testStructEvolvingOverride(boolean enableCodegen) throws IOException {
     super.testStructEvolvingOverride(enableCodegen);
   }

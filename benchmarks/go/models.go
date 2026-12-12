@@ -104,6 +104,8 @@ type SampleV2 struct {
 // Player enum type
 type Player int32
 
+func (Player) ForyEnumMarker() {}
+
 const (
 	PlayerJava  Player = 0
 	PlayerFlash Player = 1
@@ -111,6 +113,8 @@ const (
 
 // Size enum type
 type Size int32
+
+func (Size) ForyEnumMarker() {}
 
 const (
 	SizeSmall Size = 0

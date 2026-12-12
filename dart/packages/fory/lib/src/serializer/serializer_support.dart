@@ -197,12 +197,12 @@ T readFieldValue<T>(
   final usesDeclaredType = fieldUsesDeclaredType(context.typeResolver, field);
   if (!usesDeclaredType || declaredTypeInfo == null) {
     if (fieldType.ref) {
-      return context.readRef() as T;
+      return context.readRefWithExpected(declaredTypeInfo) as T;
     }
     if (fieldType.nullable) {
-      return context.readNullable() as T;
+      return context.readNullableWithExpected(declaredTypeInfo) as T;
     }
-    return context.readNonRef() as T;
+    return context.readNonRefWithExpected(declaredTypeInfo) as T;
   }
   final resolved = declaredTypeInfo;
   if (fieldType.nullable || fieldType.ref) {
@@ -232,7 +232,7 @@ T readFieldValue<T>(
 Object? readCompatibleField(ReadContext context, FieldInfo field) {
   final fieldType = field.fieldType;
   if (fieldType.isDynamic) {
-    return context.readRef();
+    return context.readSkipRef();
   }
   if (fieldType.isPrimitive) {
     if (fieldType.nullable) {
@@ -263,12 +263,12 @@ Object? readCompatibleField(ReadContext context, FieldInfo field) {
     // TypeDef. Their value carries TypeInfo, so a parsed Object host type must
     // not resolve through an unrelated local Object registration.
     if (fieldType.ref) {
-      return context.readRef();
+      return context.readSkipRef();
     }
     if (fieldType.nullable) {
-      return context.readNullable();
+      return context.readSkipNullable();
     }
-    return context.readNonRef();
+    return context.readSkipNonRef();
   }
   final declaredTypeInfo = _compatibleFieldDeclaredTypeInfo(
     context.typeResolver,
@@ -283,12 +283,12 @@ Object? readCompatibleField(ReadContext context, FieldInfo field) {
       );
   if (!usesDeclaredType) {
     if (fieldType.ref) {
-      return context.readRef();
+      return context.readSkipRef();
     }
     if (fieldType.nullable) {
-      return context.readNullable();
+      return context.readSkipNullable();
     }
-    return context.readNonRef();
+    return context.readSkipNonRef();
   }
   final resolved = declaredTypeInfo;
   if (fieldType.nullable || fieldType.ref) {
@@ -304,6 +304,7 @@ Object? readCompatibleField(ReadContext context, FieldInfo field) {
       resolved,
       fieldType,
       hasPreservedRef: preservedRefId != null,
+      allowSkipUnknown: true,
     );
     if (preservedRefId != null &&
         resolved.supportsRef &&
@@ -312,15 +313,16 @@ Object? readCompatibleField(ReadContext context, FieldInfo field) {
     }
     return value;
   }
-  return context.readResolvedValue(resolved, fieldType);
+  return context.readResolvedValue(resolved, fieldType, allowSkipUnknown: true);
 }
 
 bool _compatibleFieldCarriesTypeInfo(int typeId) =>
     typeId == TypeIds.struct ||
-    typeId == TypeIds.compatibleStruct ||
+    typeId == TypeIds.typedStruct ||
     typeId == TypeIds.namedStruct ||
-    typeId == TypeIds.namedCompatibleStruct ||
+    typeId == TypeIds.compatibleStruct ||
     typeId == TypeIds.ext ||
+    typeId == TypeIds.typedExt ||
     typeId == TypeIds.namedExt;
 
 TypeInfo? _compatibleFieldDeclaredTypeInfo(

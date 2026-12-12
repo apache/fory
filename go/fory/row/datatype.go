@@ -21,7 +21,7 @@ import (
 	"fmt"
 	"strings"
 
-	fory "github.com/apache/fory/go/fory"
+	fory "github.com/apache/fory/go/fory/v2"
 )
 
 // DataType describes the row-format type of a field.

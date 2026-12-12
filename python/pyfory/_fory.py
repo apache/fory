@@ -439,13 +439,15 @@ class Fory:
     def loads(
         self,
         buffer: Union[Buffer, bytes],
+        target_type=None,
+        *,
         buffers: Iterable = None,
         unsupported_objects: Iterable = None,
     ):
         """
         Deserialize bytes to an object, alias for `deserialize` method.
         """
-        return self.deserialize(buffer, buffers, unsupported_objects)
+        return self.deserialize(buffer, target_type, buffers=buffers, unsupported_objects=unsupported_objects)
 
     def serialize(
         self,
@@ -498,6 +500,7 @@ class Fory:
         buffer_callback=None,
         unsupported_callback=None,
     ) -> Buffer:
+        self.type_resolver.freeze()
         if buffer is None:
             self.buffer.set_writer_index(0)
             buffer = self.buffer
@@ -506,7 +509,7 @@ class Fory:
         mask_index = buffer.get_writer_index()
         buffer.grow(1)
         buffer.set_writer_index(mask_index + 1)
-        bitmap = 1 if self.xlang else 0
+        bitmap = 0x41 if self.xlang else 0x40
         if buffer_callback is not None:
             bitmap |= 2
         buffer.put_int8(mask_index, bitmap)
@@ -528,6 +531,8 @@ class Fory:
     def deserialize(
         self,
         buffer: Union[Buffer, bytes],
+        target_type=None,
+        *,
         buffers: Iterable = None,
         unsupported_objects: Iterable = None,
     ):
@@ -540,6 +545,8 @@ class Fory:
 
         Args:
             buffer: Serialized bytes or Buffer to deserialize from
+            target_type: Optional expected target type (class, generic alias, or container type)
+                for unregistered or target-guided deserialization
             buffers: Optional iterable of buffers for out-of-band deserialization
             unsupported_objects: Optional iterable of objects for unsupported type handling
 
@@ -554,23 +561,33 @@ class Fory:
             {'key': 'value'}
         """
         try:
-            return self._deserialize(buffer, buffers, unsupported_objects)
+            return self._deserialize(
+                buffer,
+                target_type=target_type,
+                buffers=buffers,
+                unsupported_objects=unsupported_objects,
+            )
         finally:
             self.reset_read()
 
     def _deserialize(
         self,
         buffer: Union[Buffer, bytes],
+        target_type=None,
+        *,
         buffers: Iterable = None,
         unsupported_objects: Iterable = None,
     ):
+        self.type_resolver.freeze()
         if isinstance(buffer, bytes):
             buffer = Buffer(buffer)
         read_context = self.read_context
         reader_index = buffer.get_reader_index()
         buffer.set_reader_index(reader_index + 1)
         bitmap = buffer.get_int8(reader_index) & 0xFF
-        if bitmap & ~0b11:
+        if (bitmap & 0xC0) != 0x40:
+            raise ValueError(f"Unsupported Fory protocol generation in root header bitmap 0x{bitmap:02x}")
+        if bitmap & 0x3C:
             raise ValueError(f"Unsupported root header bitmap 0x{bitmap:02x}")
         if bool(bitmap & 1) != self.xlang:
             raise ValueError("Header bitmap mismatch at xlang bit")
@@ -585,6 +602,14 @@ class Fory:
             unsupported_objects=unsupported_objects,
             peer_out_of_band_enabled=peer_out_of_band_enabled,
         )
+        if target_type is not None:
+            if target_type is read_context._last_root_target:
+                expected_typeinfo = read_context._last_root_target_info
+            else:
+                expected_typeinfo = self.type_resolver.resolve_target_type_info(target_type)
+                read_context._last_root_target = target_type
+                read_context._last_root_target_info = expected_typeinfo
+            return read_context.read_ref_expected(expected_typeinfo)
         return read_context.read_ref()
 
     def reset_write(self):
@@ -761,12 +786,14 @@ class ThreadSafeFory:
     def deserialize(
         self,
         buffer: Union[Buffer, bytes],
+        target_type=None,
+        *,
         buffers: Iterable = None,
         unsupported_objects: Iterable = None,
     ):
         fory = self._get_fory()
         try:
-            return fory.deserialize(buffer, buffers, unsupported_objects)
+            return fory.deserialize(buffer, target_type, buffers=buffers, unsupported_objects=unsupported_objects)
         finally:
             self._return_fory(fory)
 
@@ -782,10 +809,12 @@ class ThreadSafeFory:
     def loads(
         self,
         buffer: Union[Buffer, bytes],
+        target_type=None,
+        *,
         buffers: Iterable = None,
         unsupported_objects: Iterable = None,
     ):
-        return self.deserialize(buffer, buffers, unsupported_objects)
+        return self.deserialize(buffer, target_type, buffers=buffers, unsupported_objects=unsupported_objects)
 
     def dump(self, obj, stream):
         """

@@ -30,15 +30,15 @@ describe("fory", () => {
   test("should deserialize null work", () => {
     const fory = new Fory({ compatible: false });
 
-    expect(fory.deserialize(new Uint8Array([1, 253]))).toBe(null);
+    expect(fory.deserialize(new Uint8Array([0x41, 253]))).toBe(null);
   });
 
   test("should deserialize xlang disable work", () => {
     const fory = new Fory({ compatible: false });
     try {
-      // bit 0 = xlang flag, bit 1 = oob flag
-      // value 0 means xlang is disabled
-      fory.deserialize(new Uint8Array([0]));
+      // bits 6..7 = 01 (Fory 2.0), bit 0 = xlang flag, bit 1 = oob flag
+      // value 0x40 means Fory 2.0 native mode (xlang disabled)
+      fory.deserialize(new Uint8Array([0x40]));
       throw new Error("unreachable code");
     } catch (error) {
       expect(error.message).toBe("support crosslanguage mode only");
@@ -48,9 +48,8 @@ describe("fory", () => {
   test("should deserialize oob mode work", () => {
     const fory = new Fory({ compatible: false });
     try {
-      // bit 0 = xlang flag, bit 1 = oob flag
-      // value 3 = xlang (1) + oob (2)
-      fory.deserialize(new Uint8Array([3]));
+      // value 0x43 = Fory 2.0 (0x40) + xlang (1) + oob (2)
+      fory.deserialize(new Uint8Array([0x43]));
       throw new Error("unreachable code");
     } catch (error) {
       expect(error.message).toBe("outofband mode is not supported now");

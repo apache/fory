@@ -24,7 +24,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/apache/fory/go/fory"
+	"github.com/apache/fory/go/fory/v2"
 )
 
 // Fory is a thread-safe wrapper around fory.Fory using sync.Pool.

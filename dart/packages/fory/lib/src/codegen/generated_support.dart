@@ -108,8 +108,52 @@ final class GeneratedFieldInfo {
   }
 }
 
+List<RootContainerSpec> _rootContainerSpecsFor<T>() {
+  return <RootContainerSpec>[
+    RootContainerSpec(
+      containerType: List<T>,
+      containerTypeId: TypeIds.list,
+      elementType: T,
+      elementNullable: false,
+      castContainer: (raw) => List<T>.from(raw as List),
+    ),
+    RootContainerSpec(
+      containerType: List<T?>,
+      containerTypeId: TypeIds.list,
+      elementType: T,
+      elementNullable: true,
+      castContainer: (raw) => List<T?>.from(raw as List),
+    ),
+    RootContainerSpec(
+      containerType: Set<T>,
+      containerTypeId: TypeIds.set,
+      elementType: T,
+      elementNullable: false,
+      castContainer: (raw) => Set<T>.from(raw as Set),
+    ),
+    RootContainerSpec(
+      containerType: Map<String, T>,
+      containerTypeId: TypeIds.map,
+      elementType: T,
+      elementNullable: false,
+      keyType: String,
+      keyTypeId: TypeIds.string,
+      castContainer: (raw) => Map<String, T>.from(raw as Map),
+    ),
+    RootContainerSpec(
+      containerType: Map<int, T>,
+      containerTypeId: TypeIds.map,
+      elementType: T,
+      elementNullable: false,
+      keyType: int,
+      keyTypeId: TypeIds.varInt64,
+      castContainer: (raw) => Map<int, T>.from(raw as Map),
+    ),
+  ];
+}
+
 @internal
-final class GeneratedEnumSchema {
+final class GeneratedEnumSchema<T> {
   final Type type;
   final Serializer<Object?> Function() serializerFactory;
 
@@ -117,6 +161,8 @@ final class GeneratedEnumSchema {
     required this.type,
     required this.serializerFactory,
   });
+
+  List<RootContainerSpec> get rootContainers => _rootContainerSpecsFor<T>();
 }
 
 @internal
@@ -164,14 +210,48 @@ final class GeneratedStructSchema<T> {
           (index) => fields[index].toFieldInfo(),
         ),
       );
+
+  late final List<RootContainerSpec> rootContainers =
+      _rootContainerSpecsFor<T>();
 }
 
 @internal
-void registerGeneratedEnum(
+void rememberGeneratedEnumSchema<T>(GeneratedEnumSchema<T> schema) {
+  GeneratedTypeCatalog.remember(
+    schema.type,
+    GeneratedTypeEntry(
+      kind: GeneratedTypeKind.enumType,
+      serializerFactory: schema.serializerFactory,
+      readDataAlwaysAdvances: true,
+      rootContainers: schema.rootContainers,
+    ),
+  );
+}
+
+@internal
+void rememberGeneratedStructSchema<T>(GeneratedStructSchema<T> schema) {
+  GeneratedTypeCatalog.remember(
+    schema.type,
+    GeneratedTypeEntry(
+      kind: GeneratedTypeKind.struct,
+      serializerFactory: schema.serializerFactory,
+      evolving: schema.evolving,
+      needsRootRef: schema.needsRootRef,
+      usesNestedTypeDefinitions: schema.usesNestedTypeDefinitions,
+      readDataAlwaysAdvances: schema.readDataAlwaysAdvances,
+      fields: schema.fieldInfos,
+      rootContainers: schema.rootContainers,
+    ),
+  );
+}
+
+@internal
+void registerGeneratedEnum<T>(
   Fory fory,
-  GeneratedEnumSchema schema, {
+  GeneratedEnumSchema<T> schema, {
   int? id,
   String? name,
+  void Function()? rememberLibrarySchemas,
 }) {
   fory.registerGenerated(
     schema.type,
@@ -179,9 +259,11 @@ void registerGeneratedEnum(
       kind: GeneratedTypeKind.enumType,
       serializerFactory: schema.serializerFactory,
       readDataAlwaysAdvances: true,
+      rootContainers: schema.rootContainers,
     ),
     id: id,
     name: name,
+    rememberLibrarySchemas: rememberLibrarySchemas,
   );
 }
 
@@ -191,6 +273,7 @@ void registerGeneratedStruct<T>(
   GeneratedStructSchema<T> schema, {
   int? id,
   String? name,
+  void Function()? rememberLibrarySchemas,
 }) {
   fory.registerGenerated(
     schema.type,
@@ -202,9 +285,11 @@ void registerGeneratedStruct<T>(
       usesNestedTypeDefinitions: schema.usesNestedTypeDefinitions,
       readDataAlwaysAdvances: schema.readDataAlwaysAdvances,
       fields: schema.fieldInfos,
+      rootContainers: schema.rootContainers,
     ),
     id: id,
     name: name,
+    rememberLibrarySchemas: rememberLibrarySchemas,
   );
 }
 

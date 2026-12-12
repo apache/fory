@@ -117,7 +117,7 @@ Unlike generic IDLs, Fory IDL is designed specifically for Fory serialization:
 
 - **Reference Tracking**: First-class support for shared and circular references via `ref`
 - **Nullable Fields**: Explicit `optional` modifier for nullable types
-- **Type Registration**: Built-in support for both numeric IDs and name-based registration
+- **Type Registration**: Generates optional registration helpers for numeric IDs or names when dynamic, polymorphic, or untyped deserialization is needed, while statically typed reads work without global wire ID/name registration
 - **Native Code Generation**: Generates idiomatic code with Fory annotations/macros
 
 ### Low Integration Overhead
@@ -250,7 +250,7 @@ See [Type System](schema-idl.md#type-system) for complete mappings.
 ## Best Practices
 
 1. **Use meaningful package names**: Group related types together
-2. **Assign type IDs for performance**: Numeric IDs are faster than name-based registration
+2. **Assign type IDs for dynamic or polymorphic contracts**: Statically typed reads work without global wire ID or name registration; when types cross dynamic, polymorphic, or untyped boundaries, numeric IDs are more compact and faster than name-based registration
 3. **Reserve ID ranges**: Leave gaps for future additions (e.g., 100-199 for users, 200-299 for orders)
 4. **Use `optional` explicitly**: Make nullability clear in the schema
 5. **Use `ref` for shared objects**: Enable reference tracking when objects are shared

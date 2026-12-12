@@ -123,8 +123,7 @@ type Node struct {
     Next  *Node `fory:"ref"`
 }
 
-f := fory.New(fory.WithXlang(true), fory.WithTrackRef(true))
-f.RegisterStruct(Node{}, 1)
+f := fory.New(fory.WithTrackRef(true))
 
 // Create circular list
 n1 := &Node{Value: 1}
@@ -136,10 +135,10 @@ n3.Next = n1  // Circular reference back to n1
 
 data, _ := f.Serialize(n1)
 
-var result Node
-f.Deserialize(data, &result)
+var result *Node
+_ = f.Deserialize(data, &result)
 // Circular structure is preserved
-// result.Next.Next.Next == &result
+// result.Next.Next.Next == result
 ```
 
 ### Parent-Child Tree
@@ -151,8 +150,7 @@ type TreeNode struct {
     Children []*TreeNode `fory:"ref"`
 }
 
-f := fory.New(fory.WithXlang(true), fory.WithTrackRef(true))
-f.RegisterStruct(TreeNode{}, 1)
+f := fory.New(fory.WithTrackRef(true))
 
 root := &TreeNode{Value: "root"}
 child1 := &TreeNode{Value: "child1", Parent: root}
@@ -161,9 +159,9 @@ root.Children = []*TreeNode{child1, child2}
 
 data, _ := f.Serialize(root)
 
-var result TreeNode
-f.Deserialize(data, &result)
-// result.Children[0].Parent == &result
+var result *TreeNode
+_ = f.Deserialize(data, &result)
+// result.Children[0].Parent == result
 ```
 
 ### Graph Structures
@@ -174,8 +172,7 @@ type GraphNode struct {
     Neighbors []*GraphNode `fory:"ref"`
 }
 
-f := fory.New(fory.WithXlang(true), fory.WithTrackRef(true))
-f.RegisterStruct(GraphNode{}, 1)
+f := fory.New(fory.WithTrackRef(true))
 
 // Create a graph
 a := &GraphNode{ID: 1}
@@ -189,8 +186,8 @@ c.Neighbors = []*GraphNode{a, b}
 
 data, _ := f.Serialize(a)
 
-var result GraphNode
-f.Deserialize(data, &result)
+var result *GraphNode
+_ = f.Deserialize(data, &result)
 ```
 
 ## Shared Object Deduplication
@@ -208,9 +205,7 @@ type Application struct {
     FallbackConfig *Config `fory:"ref"`
 }
 
-f := fory.New(fory.WithXlang(true), fory.WithTrackRef(true))
-f.RegisterStruct(Config{}, 1)
-f.RegisterStruct(Application{}, 2)
+f := fory.New(fory.WithTrackRef(true))
 
 // Shared configuration
 config := &Config{Setting: "value"}
@@ -226,7 +221,7 @@ data, _ := f.Serialize(app)
 // 'config' serialized once, others are references
 
 var result Application
-f.Deserialize(data, &result)
+_ = f.Deserialize(data, &result)
 // result.MainConfig == result.BackupConfig == result.FallbackConfig
 ```
 
@@ -303,7 +298,7 @@ package main
 
 import (
     "fmt"
-    "github.com/apache/fory/go/fory"
+    "github.com/apache/fory/go/fory/v2"
 )
 
 type Person struct {
@@ -313,8 +308,7 @@ type Person struct {
 }
 
 func main() {
-    f := fory.New(fory.WithXlang(true), fory.WithTrackRef(true))
-    f.RegisterStruct(Person{}, 1)
+    f := fory.New(fory.WithTrackRef(true))
 
     // Create people with mutual friendships
     alice := &Person{Name: "Alice"}
@@ -337,7 +331,7 @@ func main() {
     fmt.Printf("Serialized %d bytes\n", len(data))
 
     // Deserialize
-    var result Person
+    var result *Person
     if err := f.Deserialize(data, &result); err != nil {
         panic(err)
     }

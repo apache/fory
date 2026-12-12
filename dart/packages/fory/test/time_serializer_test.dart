@@ -29,7 +29,7 @@ Timestamp _timestamp(int seconds, int nanoseconds) =>
 
 Buffer _dateBuffer(Int64 epochDay) {
   return Buffer(32)
-    ..writeUint8(0x01)
+    ..writeUint8(0x41)
     ..writeUint8(0xff)
     ..writeUint8(TypeIds.date)
     ..writeVarInt64(epochDay);
@@ -37,7 +37,7 @@ Buffer _dateBuffer(Int64 epochDay) {
 
 Buffer _durationBuffer(Int64 seconds) {
   return Buffer(32)
-    ..writeUint8(0x01)
+    ..writeUint8(0x41)
     ..writeUint8(0xff)
     ..writeUint8(TypeIds.duration)
     ..writeVarInt64(seconds)
@@ -46,7 +46,7 @@ Buffer _durationBuffer(Int64 seconds) {
 
 Buffer _dateTimeBuffer(Int64 seconds) {
   return Buffer(32)
-    ..writeUint8(0x01)
+    ..writeUint8(0x41)
     ..writeUint8(0xff)
     ..writeUint8(TypeIds.timestamp)
     ..writeInt64(seconds)
@@ -126,7 +126,7 @@ void main() {
       final bytes = fory.serialize(value);
       expect(
         bytes,
-        equals(Uint8List.fromList([0x01, 0xff, TypeIds.date, 0x01])),
+        equals(Uint8List.fromList([0x41, 0xff, TypeIds.date, 0x01])),
       );
       expect(fory.deserialize<LocalDate>(bytes), equals(value));
     });

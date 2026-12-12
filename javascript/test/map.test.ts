@@ -26,7 +26,7 @@ import { describe, expect, test } from "@jest/globals";
 function firstChunkSizeOffset(bytes: Uint8Array): number {
   const reader = new BinaryReader({});
   reader.reset(bytes);
-  expect(reader.readUint8()).toBe(ConfigFlags.isCrossLanguageFlag);
+  expect(reader.readUint8()).toBe(ConfigFlags.xlangV2Header);
   expect(reader.readInt8()).toBe(RefFlags.RefValueFlag);
   expect(reader.readUint8()).toBe(TypeId.MAP);
   expect(reader.readVarUint32Small7()).toBe(1);
@@ -37,13 +37,13 @@ function firstChunkSizeOffset(bytes: Uint8Array): number {
 function structMapHeader(fory: Fory, bytes: Uint8Array, compatible: boolean, wrapperId: number) {
   fory.readContext.reset(bytes);
   const reader = fory.readContext.reader;
-  expect(reader.readUint8()).toBe(ConfigFlags.isCrossLanguageFlag);
+  expect(reader.readUint8()).toBe(ConfigFlags.xlangV2Header);
   expect(reader.readInt8()).toBe(RefFlags.RefValueFlag);
   if (compatible) {
     expect(reader.readUint8()).toBe(TypeId.COMPATIBLE_STRUCT);
     fory.readContext.readTypeMeta();
   } else {
-    expect(reader.readUint8()).toBe(TypeId.STRUCT);
+    expect(reader.readUint8()).toBe(TypeId.TYPED_STRUCT);
     expect(reader.readVarUint32Small7()).toBe(wrapperId);
     reader.readInt32();
   }

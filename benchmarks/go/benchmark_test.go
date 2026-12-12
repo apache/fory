@@ -23,7 +23,7 @@ import (
 	"testing"
 
 	pb "github.com/apache/fory/benchmarks/go/proto"
-	"github.com/apache/fory/go/fory"
+	"github.com/apache/fory/go/fory/v2"
 	"github.com/vmihailenco/msgpack/v5"
 	"google.golang.org/protobuf/proto"
 )
@@ -40,6 +40,14 @@ func newFory() *fory.Fory {
 	)
 	registerForyTypes(f)
 	return f
+}
+
+func newForyUnregistered() *fory.Fory {
+	return fory.New(
+		fory.WithXlang(true),
+		fory.WithTrackRef(false),
+		fory.WithCompatible(true),
+	)
 }
 
 func newForyReader() *fory.Fory {
@@ -860,6 +868,120 @@ func BenchmarkMsgpack_MediaContentList_Deserialize(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		var result MediaContentList
 		err := msgpack.Unmarshal(data, &result)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// ============================================================================
+// Unregistered MediaContent / MediaContentList Benchmarks (Fory 2.0)
+// ============================================================================
+
+func BenchmarkFory_MediaContent_Unregistered_Serialize(b *testing.B) {
+	f := newForyUnregistered()
+	obj := CreateMediaContent()
+	buf := fory.NewByteBuffer(make([]byte, 0, 2048))
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buf.Reset()
+		err := f.SerializeTo(buf, &obj)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkFory_MediaContent_Unregistered_Deserialize(b *testing.B) {
+	writer := newForyUnregistered()
+	reader := newForyUnregistered()
+	obj := CreateMediaContent()
+	data, err := writer.Serialize(&obj)
+	if err != nil {
+		b.Fatal(err)
+	}
+	data = append([]byte(nil), data...)
+
+	if schemaMismatchEnabled() {
+		var result MediaContentV2
+		if err := reader.Deserialize(data, &result); err != nil {
+			b.Fatal(err)
+		}
+		if result.Media.Width != int64(obj.Media.Width) ||
+			len(result.Images) == 0 || result.Images[0].Width != int64(obj.Images[0].Width) {
+			b.Fatal("MediaContentV2 unregistered schema mismatch read failed")
+		}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var result MediaContentV2
+			if err := reader.Deserialize(data, &result); err != nil {
+				b.Fatal(err)
+			}
+		}
+		return
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var result MediaContent
+		err := reader.Deserialize(data, &result)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkFory_MediaContentList_Unregistered_Serialize(b *testing.B) {
+	f := newForyUnregistered()
+	obj := CreateMediaContentList()
+	buf := fory.NewByteBuffer(make([]byte, 0, 131072))
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buf.Reset()
+		err := f.SerializeTo(buf, &obj)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkFory_MediaContentList_Unregistered_Deserialize(b *testing.B) {
+	writer := newForyUnregistered()
+	reader := newForyUnregistered()
+	obj := CreateMediaContentList()
+	data, err := writer.Serialize(&obj)
+	if err != nil {
+		b.Fatal(err)
+	}
+	data = append([]byte(nil), data...)
+
+	if schemaMismatchEnabled() {
+		var result MediaContentListV2
+		if err := reader.Deserialize(data, &result); err != nil {
+			b.Fatal(err)
+		}
+		if len(result.MediaContentList) == 0 ||
+			result.MediaContentList[0].Media.Width != int64(obj.MediaContentList[0].Media.Width) ||
+			len(result.MediaContentList[0].Images) == 0 ||
+			result.MediaContentList[0].Images[0].Width != int64(obj.MediaContentList[0].Images[0].Width) {
+			b.Fatal("MediaContentListV2 unregistered schema mismatch read failed")
+		}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var result MediaContentListV2
+			if err := reader.Deserialize(data, &result); err != nil {
+				b.Fatal(err)
+			}
+		}
+		return
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var result MediaContentList
+		err := reader.Deserialize(data, &result)
 		if err != nil {
 			b.Fatal(err)
 		}

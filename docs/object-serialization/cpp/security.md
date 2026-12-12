@@ -29,23 +29,29 @@ Before deserialization:
 
 - Authenticate the sender and protect message integrity at the transport or storage layer.
 - Enforce request or file size, timeout, and concurrency limits outside Fory.
-- Register only the application types the endpoint accepts and configure the reader before its
-  first root operation.
+- Prefer concrete declared target types (`deserialize<T>(...)`), which only construct `T` and its
+  statically declared field graph. When using polymorphic smart pointers or `std::any`, register
+  only the concrete application types the endpoint accepts before the first root operation.
 - Validate the deserialized value against application authorization and domain rules before use.
 
 ## Built-in safeguards
 
 Security-related configuration:
 
-- Register all structs and polymorphic implementations before deserializing untrusted payloads.
+- Register only the concrete derived implementations accepted by polymorphic smart pointers
+  (`std::shared_ptr<Base>`, `std::unique_ptr<Base>`) and `std::any` before the first root
+  operation. Registration freezes permanently on the first `serialize` or `deserialize` call, and
+  unregistered wire types are rejected by dynamic and polymorphic reads.
 - Use `check_struct_version(true)` with `compatible(false)` for intentional same-schema payloads.
 - Keep `max_graph_memory_bytes(...)` at the fixed `128 MiB` default for most inputs, or set a
   positive value for a trusted workload that needs a different collection/map/struct gate.
+- Keep `max_unbacked_container_items(...)` at `8192` unless trusted compact codecs require a
+  larger root allowance. Zero rejects every unbacked item.
 - Keep `max_dyn_depth(...)` as low as your model permits to reject unexpectedly deep polymorphic
   graphs.
 - Keep remote metadata size limits at their defaults unless a trusted peer needs larger metadata.
   Schema-version limits bound caching; additional valid schemas are decoded without caching.
-- Prefer concrete fields over broad polymorphic fields for untrusted input.
+- Prefer concrete fields over broad polymorphic fields or `std::any` for untrusted input.
 
 ## Verification
 

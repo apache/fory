@@ -25,6 +25,7 @@ import {
   ForyTypeInfoSymbol,
   WithForyClsInfo,
   TypeId,
+  TypeIdentityKind,
   CustomSerializer,
 } from "./type";
 import { containerDeclaresElementTypes, InputType, ResultType, TypeInfo } from "./typeInfo";
@@ -46,9 +47,12 @@ export default class Fory {
   readonly config: Config;
   readonly writeContext: WriteContext;
   readonly readContext: ReadContext;
+  private registrationOpen = true;
   private readonly rootSerializers = new WeakMap<Serializer, (data: any) => PlatformBuffer>();
 
   private readonly rootDeserializers = new WeakMap<Serializer, (bytes: Uint8Array) => any>();
+  private readonly targetRootSerializers = new WeakMap<object, (data: any) => PlatformBuffer>();
+  private readonly targetRootDeserializers = new WeakMap<object, (bytes: Uint8Array) => any>();
 
   constructor(config?: Partial<Config>) {
     this.config = this.initConfig(config);
@@ -147,6 +151,11 @@ export default class Fory {
     deserialize(bytes: Uint8Array): InstanceType<T> | null;
   };
   register(constructor: any, customSerializer?: CustomSerializer<any>) {
+    if (!this.registrationOpen) {
+      throw new Error(
+        "Cannot register types after serialization or deserialization has started on this Fory instance",
+      );
+    }
     let serializer: Serializer;
     if (constructor.prototype?.[ForyTypeInfoSymbol]) {
       const typeInfo: TypeInfo = (constructor.prototype[ForyTypeInfoSymbol] as WithForyClsInfo)
@@ -177,22 +186,92 @@ export default class Fory {
     };
   }
 
-  deserialize<T = any>(bytes: Uint8Array, serializer: Serializer = this.anySerializer): T | null {
-    this.readContext.reset(bytes);
-    try {
-      const reader = this.readContext.reader;
-      const bitmap = reader.readUint8();
-      if (bitmap !== ConfigFlags.isCrossLanguageFlag) {
-        this.throwInvalidRootHeader(bitmap);
-      }
-      return serializer.readRef();
-    } finally {
-      this.readContext.resetReadDepth();
+  private resolveTargetSerializer(target: Serializer | TypeInfo | (new () => any)): Serializer {
+    if (target === this.anySerializer || typeof (target as Serializer)?.readRef === "function") {
+      return target as Serializer;
     }
+    if (
+      !(target instanceof TypeInfo) &&
+      typeof target === "function" &&
+      target.prototype?.[ForyTypeInfoSymbol]
+    ) {
+      const typeInfo: TypeInfo = (target.prototype[ForyTypeInfoSymbol] as WithForyClsInfo)
+        .structTypeInfo;
+      if (typeInfo.identityKind !== TypeIdentityKind.UNBOUND) {
+        const registered = this.typeResolver.getSerializerByTypeInfo(typeInfo);
+        if (!registered?._initialized) {
+          throw new Error(
+            `Type ${typeInfo.named || typeInfo.userTypeId} must be registered before first use`,
+          );
+        }
+        return registered;
+      }
+      return this.typeResolver.getOrGenerateUnboundSerializer(typeInfo, target);
+    }
+    if (target instanceof TypeInfo) {
+      if (
+        TypeId.userDefinedType(target.typeId) &&
+        target.identityKind !== TypeIdentityKind.UNBOUND
+      ) {
+        const registered = this.typeResolver.getSerializerByTypeInfo(target);
+        if (!registered?._initialized) {
+          throw new Error(
+            `Type ${target.named || target.userTypeId} must be registered before first use`,
+          );
+        }
+        return registered;
+      }
+      return this.typeResolver.getOrGenerateUnboundSerializer(target);
+    }
+    throw new Error("Expected a Fory Serializer, TypeInfo, or decorated class");
+  }
+
+  deserialize<T extends TypeInfo>(bytes: Uint8Array, target: T): ResultType<T>;
+  deserialize<T extends new () => any>(bytes: Uint8Array, target: T): InstanceType<T> | null;
+  deserialize<T = any>(bytes: Uint8Array, serializer?: Serializer): T | null;
+  deserialize<T = any>(
+    bytes: Uint8Array,
+    target: Serializer | TypeInfo | (new () => any) = this.anySerializer,
+  ): T | null {
+    const cached = this.targetRootDeserializers.get(target);
+    if (cached !== undefined) {
+      return cached(bytes);
+    }
+    return this.deserializeSlow(bytes, target);
+  }
+
+  private deserializeSlow(bytes: Uint8Array, target: Serializer | TypeInfo | (new () => any)) {
+    if (this.registrationOpen) {
+      this.registrationOpen = false;
+    }
+    const serializer = this.resolveTargetSerializer(target);
+    const readContext = this.readContext;
+    const reader = readContext.reader;
+    const rootHeader = ConfigFlags.xlangV2Header;
+    const rootDeserializer = (input: Uint8Array) => {
+      readContext.reset(input);
+      try {
+        const bitmap = reader.readUint8();
+        if (bitmap !== rootHeader) {
+          this.throwInvalidRootHeader(bitmap);
+        }
+        return serializer.readRef();
+      } finally {
+        readContext.resetReadDepth();
+      }
+    };
+    this.targetRootDeserializers.set(target, rootDeserializer);
+    return rootDeserializer(bytes);
   }
 
   private throwInvalidRootHeader(bitmap: number): never {
-    const knownFlags = ConfigFlags.isCrossLanguageFlag | ConfigFlags.isOutOfBandFlag;
+    if ((bitmap & ConfigFlags.protocolGenMask) !== ConfigFlags.protocolGenV2) {
+      throw new Error(
+        `unsupported protocol generation in root header bitmap 0x${bitmap.toString(16)}`,
+      );
+    }
+    const knownFlags =
+      ConfigFlags.protocolGenMask | ConfigFlags.isCrossLanguageFlag | ConfigFlags.isOutOfBandFlag;
     if ((bitmap & ~knownFlags) !== 0) {
       throw new Error(`unsupported root header bitmap 0x${bitmap.toString(16)}`);
     }
@@ -209,8 +288,11 @@ export default class Fory {
     }
     const writeContext = this.writeContext;
     const writer = writeContext.writer;
-    const rootHeader = ConfigFlags.isCrossLanguageFlag;
+    const rootHeader = ConfigFlags.xlangV2Header;
     rootSerializer = (data: any) => {
+      if (this.registrationOpen) {
+        this.registrationOpen = false;
+      }
       writeContext.reset();
       writer.writeUint8(rootHeader);
       writer.reserve(serializer.fixedSize);
@@ -229,12 +311,15 @@ export default class Fory {
     const readContext = this.readContext;
     const reader = readContext.reader;
     const rootSerializer =
-      TypeId.polymorphicType(serializer.getTypeId()) ||
+      TypeId.userDefinedType(serializer.getTypeId()) ||
       containerDeclaresElementTypes(serializer.getTypeInfo())
         ? serializer
         : this.anySerializer;
-    const rootHeader = ConfigFlags.isCrossLanguageFlag;
+    const rootHeader = ConfigFlags.xlangV2Header;
     rootDeserializer = (bytes: Uint8Array) => {
+      if (this.registrationOpen) {
+        this.registrationOpen = false;
+      }
       readContext.reset(bytes);
       try {
         const bitmap = reader.readUint8();
@@ -250,7 +335,30 @@ export default class Fory {
     return rootDeserializer;
   }
 
-  serialize<T = any>(data: T, serializer: Serializer = this.anySerializer) {
-    return this.getRootSerializer(serializer)(data);
+  serialize<T extends TypeInfo>(data: InputType<T> | null, target: T): PlatformBuffer;
+  serialize<T extends new () => any>(
+    data: Partial<InstanceType<T>> | null,
+    target: T,
+  ): PlatformBuffer;
+  serialize<T = any>(data: T, serializer?: Serializer): PlatformBuffer;
+  serialize<T = any>(
+    data: T,
+    target: Serializer | TypeInfo | (new () => any) = this.anySerializer,
+  ) {
+    const cached = this.targetRootSerializers.get(target);
+    if (cached !== undefined) {
+      return cached(data);
+    }
+    return this.serializeSlow(data, target);
+  }
+
+  private serializeSlow(data: any, target: Serializer | TypeInfo | (new () => any)) {
+    if (this.registrationOpen) {
+      this.registrationOpen = false;
+    }
+    const serializer = this.resolveTargetSerializer(target);
+    const rootSerializer = this.getRootSerializer(serializer);
+    this.targetRootSerializers.set(target, rootSerializer);
+    return rootSerializer(data);
   }
 }

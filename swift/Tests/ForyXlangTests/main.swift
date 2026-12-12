@@ -705,6 +705,11 @@ private func handleSimpleStruct(_ bytes: [UInt8]) throws -> [UInt8] {
     return try roundTripSingle(bytes, fory: fory, as: SimpleStruct.self)
 }
 
+private func handleUnregisteredSimpleStruct(_ bytes: [UInt8]) throws -> [UInt8] {
+    let fory = Fory(config: .init(trackRef: false, compatible: true))
+    return try roundTripSingle(bytes, fory: fory, as: SimpleStruct.self)
+}
+
 private func handleExactFieldTags(_ bytes: [UInt8]) throws -> [UInt8] {
     let fory = Fory(config: .init(trackRef: false, compatible: false))
     try fory.register(ExactFieldTags.self, id: 104)
@@ -1188,6 +1193,8 @@ private func rewritePayload(caseName: String, bytes: [UInt8]) throws -> [UInt8] 
         return try handleExactFieldTags(bytes)
     case "test_named_simple_struct":
         return try handleNamedSimpleStruct(bytes)
+    case "test_unregistered_simple_struct", "test_asymmetric_simple_struct":
+        return try handleUnregisteredSimpleStruct(bytes)
     case "test_struct_evolving_override":
         return try handleStructEvolvingOverride(bytes)
     case "test_list":

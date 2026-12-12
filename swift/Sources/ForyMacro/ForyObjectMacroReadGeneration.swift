@@ -621,9 +621,9 @@ private func fieldCanReadInlineStructData(_ field: ParsedField) -> Bool {
     }
     switch field.typeID {
     case MacroTypeId.structType,
-        MacroTypeId.compatibleStruct,
+        MacroTypeId.typedStruct,
         MacroTypeId.namedStruct,
-        MacroTypeId.namedCompatibleStruct:
+        MacroTypeId.compatibleStruct:
         return true
     default:
         return false
@@ -804,7 +804,7 @@ private func compatibleScalarPayloadType(_ typeText: String) -> String {
 
 private func compatibleScalarTypeID(_ typeID: UInt32) -> Bool {
     switch typeID {
-    case 1...15, 17...21, 40:
+    case 1...15, 17...21, 42:
         return true
     default:
         return false

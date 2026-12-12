@@ -4608,7 +4608,8 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
   /// This is used by collection serializers to write element type info.
   /// Matches Rust's struct_::write_type_info.
   static void write_type_info(WriteContext &ctx) {
-    auto type_info_res = ctx.type_resolver().template get_type_info<T>();
+    auto type_info_res =
+        ctx.type_resolver().template get_or_init_local_type_info<T>();
     if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
       ctx.set_error(std::move(type_info_res).error());
       return;
@@ -4623,20 +4624,10 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
   /// Read and validate type info.
   /// This consumes the type_id and meta index from the buffer.
   static void read_type_info(ReadContext &ctx) {
-    auto type_info_res = ctx.type_resolver().template get_type_info<T>();
-    if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
-      ctx.set_error(std::move(type_info_res).error());
-      return;
-    }
-    const TypeInfo *expected = type_info_res.value();
-    const TypeInfo *type_info =
-        ctx.read_any_type_info_owner(ctx.error(), expected);
-    if (FORY_PREDICT_FALSE(ctx.has_error())) {
-      return;
-    }
-    if (!type_id_matches(type_info->type_id, static_cast<uint32_t>(type_id))) {
-      ctx.set_error(Error::type_mismatch(type_info->type_id,
-                                         static_cast<uint32_t>(type_id)));
+    if (ctx.is_compatible()) {
+      (void)ctx.template read_compatible_struct_meta_for<T>(ctx.error());
+    } else {
+      ctx.template read_non_compatible_struct_type_info_for<T>(ctx.error());
     }
   }
 
@@ -4644,7 +4635,8 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
                     bool write_type, bool has_generics = false) {
     const TypeInfo *type_info = nullptr;
     if (write_type) {
-      auto type_info_res = ctx.type_resolver().template get_type_info<T>();
+      auto type_info_res =
+          ctx.type_resolver().template get_or_init_local_type_info<T>();
       if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
         ctx.set_error(std::move(type_info_res).error());
         return;
@@ -4671,19 +4663,24 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
 
     if (write_type) {
       if (FORY_PREDICT_FALSE(type_info == nullptr)) {
-        ctx.set_error(Error::type_error("Type not registered"));
+        ctx.set_error(Error::type_error("Type not initialized"));
         return;
       }
       uint32_t tid = type_info->type_id;
 
-      // Fast path: check if this is a simple STRUCT type (no meta needed)
-      if (tid == static_cast<uint32_t>(TypeId::STRUCT)) {
-        // Simple STRUCT - just write the type_id directly
+      // Fast path: COMPATIBLE_STRUCT writes 1-byte type_id + streaming
+      // TypeMeta.
+      if (FORY_PREDICT_TRUE(tid ==
+                            static_cast<uint32_t>(TypeId::COMPATIBLE_STRUCT))) {
+        ctx.write_uint8(static_cast<uint8_t>(TypeId::COMPATIBLE_STRUCT));
+        ctx.write_type_meta(type_info);
+      } else if (tid == static_cast<uint32_t>(TypeId::STRUCT) ||
+                 tid == static_cast<uint32_t>(TypeId::TYPED_STRUCT)) {
         ctx.write_struct_type_id_direct(tid, type_info->user_type_id);
       } else {
-        // Complex type (NAMED_STRUCT, COMPATIBLE_STRUCT, etc.) - use TypeInfo*
-        ctx.write_struct_type_info(type_info);
-        if (FORY_PREDICT_FALSE(ctx.has_error())) {
+        auto write_res = ctx.write_struct_type_info(type_info);
+        if (FORY_PREDICT_FALSE(!write_res.ok())) {
+          ctx.set_error(std::move(write_res).error());
           return;
         }
       }
@@ -4695,7 +4692,8 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
     // Only write struct version hash when check_struct_version is enabled,
     // matching Java's behavior in ObjectSerializer.write().
     if (ctx.check_struct_version()) {
-      auto type_info_res = ctx.type_resolver().template get_type_info<T>();
+      auto type_info_res =
+          ctx.type_resolver().template get_or_init_local_type_info<T>();
       if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
         ctx.set_error(std::move(type_info_res).error());
         return;
@@ -4727,7 +4725,8 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
     // Only write struct version hash when check_struct_version is enabled,
     // matching Java's behavior in ObjectSerializer.write().
     if (ctx.check_struct_version()) {
-      auto type_info_res = ctx.type_resolver().template get_type_info<T>();
+      auto type_info_res =
+          ctx.type_resolver().template get_or_init_local_type_info<T>();
       if (FORY_PREDICT_FALSE(!type_info_res.ok())) {
         ctx.set_error(std::move(type_info_res).error());
         return;
@@ -4783,141 +4782,24 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
       // storage is owned by the holder that stores or allocates the value.
       // Containers, maps, arrays, smart pointers, and dynamic materializers
       // reserve the storage they own.
-      // In compatible mode: use meta sharing (matches Rust behavior)
       if (ctx.is_compatible()) {
-        // In compatible mode: always use remote TypeMeta for schema evolution
         if (read_type) {
-          // Read type_id
-          uint32_t remote_type_id = ctx.read_uint8(ctx.error());
+          const TypeInfo *adapted =
+              ctx.template read_compatible_struct_meta_for<T>(ctx.error());
           if (FORY_PREDICT_FALSE(ctx.has_error())) {
             return T{};
           }
-          uint32_t remote_user_type_id = 0;
-          switch (static_cast<TypeId>(remote_type_id)) {
-          case TypeId::ENUM:
-          case TypeId::STRUCT:
-          case TypeId::EXT:
-          case TypeId::TYPED_UNION:
-            remote_user_type_id = ctx.read_var_uint32(ctx.error());
-            if (FORY_PREDICT_FALSE(ctx.has_error())) {
-              return T{};
-            }
-            break;
-          default:
-            break;
+          if (FORY_PREDICT_TRUE(adapted == nullptr)) {
+            return read_data_fast(ctx);
           }
-          const bool remote_has_meta =
-              remote_type_id ==
-                  static_cast<uint8_t>(TypeId::COMPATIBLE_STRUCT) ||
-              remote_type_id ==
-                  static_cast<uint8_t>(TypeId::NAMED_COMPATIBLE_STRUCT) ||
-              remote_type_id == static_cast<uint8_t>(TypeId::NAMED_STRUCT);
-          (void)remote_user_type_id;
-          if (remote_has_meta) {
-            // Read TypeMeta inline using streaming protocol
-            auto local_type_info_res =
-                ctx.type_resolver().template get_type_info<T>();
-            if (!local_type_info_res.ok()) {
-              ctx.set_error(std::move(local_type_info_res).error());
-              return T{};
-            }
-            auto remote_type_info_res =
-                ctx.read_type_meta_owner(local_type_info_res.value());
-            if (!remote_type_info_res.ok()) {
-              ctx.set_error(std::move(remote_type_info_res).error());
-              return T{};
-            }
-            return read_compatible(ctx, remote_type_info_res.value(),
-                                   local_type_info_res.value());
-          }
-          return read_data(ctx);
-        } else {
-          // read_type=false in compatible mode: same version, use sorted order
-          // (fast path)
-          return read_data(ctx);
+          return read_compatible_evolved(ctx, adapted);
         }
+        return read_data_fast(ctx);
       } else {
-        // Non-compatible mode: read type info if requested, then read data.
-        //
-        // For xlang, we delegate type-info parsing to ReadContext so that
-        // named structs/ext/enums consume their namespace/type-name
-        // metadata exactly as Java/Rust do. This keeps the reader
-        // position aligned with the subsequent class-version hash and
-        // payload, and also validates that the concrete type id matches
-        // the expected static type.
         if (read_type) {
-          // Direct lookup using compile-time type_index<T>() - O(1) hash lookup
-          auto type_info_res = ctx.type_resolver().template get_type_info<T>();
-          if (!type_info_res.ok()) {
-            ctx.set_error(std::move(type_info_res).error());
+          ctx.template read_non_compatible_struct_type_info_for<T>(ctx.error());
+          if (FORY_PREDICT_FALSE(ctx.has_error())) {
             return T{};
-          }
-          const TypeInfo *type_info = type_info_res.value();
-          uint32_t expected_type_id = type_info->type_id;
-
-          // FAST PATH: For simple numeric type IDs (not named types), we can
-          // just read the varint and compare directly without hash lookup.
-          // Named types require metadata parsing.
-          if (expected_type_id != static_cast<uint8_t>(TypeId::NAMED_ENUM) &&
-              expected_type_id != static_cast<uint8_t>(TypeId::NAMED_EXT) &&
-              expected_type_id != static_cast<uint8_t>(TypeId::NAMED_STRUCT) &&
-              expected_type_id != static_cast<uint8_t>(TypeId::NAMED_UNION) &&
-              expected_type_id !=
-                  static_cast<uint8_t>(TypeId::NAMED_COMPATIBLE_STRUCT) &&
-              expected_type_id !=
-                  static_cast<uint8_t>(TypeId::COMPATIBLE_STRUCT)) {
-            // Simple type ID - just read and compare varint directly
-            uint32_t remote_type_id = ctx.read_uint8(ctx.error());
-            if (FORY_PREDICT_FALSE(ctx.has_error())) {
-              return T{};
-            }
-            uint32_t remote_user_type_id = 0;
-            switch (static_cast<TypeId>(remote_type_id)) {
-            case TypeId::ENUM:
-            case TypeId::STRUCT:
-            case TypeId::EXT:
-            case TypeId::TYPED_UNION:
-              remote_user_type_id = ctx.read_var_uint32(ctx.error());
-              if (FORY_PREDICT_FALSE(ctx.has_error())) {
-                return T{};
-              }
-              break;
-            default:
-              break;
-            }
-            if (remote_type_id != expected_type_id) {
-              ctx.set_error(
-                  Error::type_mismatch(remote_type_id, expected_type_id));
-              return T{};
-            }
-            switch (static_cast<TypeId>(expected_type_id)) {
-            case TypeId::ENUM:
-            case TypeId::STRUCT:
-            case TypeId::EXT:
-            case TypeId::TYPED_UNION:
-              if (type_info->user_type_id == kInvalidUserTypeId ||
-                  remote_user_type_id != type_info->user_type_id) {
-                ctx.set_error(Error::type_mismatch(remote_user_type_id,
-                                                   type_info->user_type_id));
-                return T{};
-              }
-              break;
-            default:
-              break;
-            }
-          } else {
-            // Named type - need to parse full type info
-            const TypeInfo *remote_info =
-                ctx.read_any_type_info_owner(ctx.error(), type_info);
-            if (FORY_PREDICT_FALSE(ctx.has_error())) {
-              return T{};
-            }
-            uint32_t remote_type_id = remote_info ? remote_info->type_id : 0u;
-            if (remote_type_id != expected_type_id) {
-              ctx.set_error(
-                  Error::type_mismatch(remote_type_id, expected_type_id));
-              return T{};
-            }
           }
         }
         return read_data(ctx);
@@ -4978,21 +4860,9 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
       return T{};
     }
 
-    // Fast path: same schema hash, read fields in local sorted order.
-    if (remote_type_info->type_meta->hash == local_type_info->type_meta->hash) {
-      if constexpr (detail::CompileTimeFieldHelpers<
-                        T>::strict_compatible_safe) {
-        // Safe to use schema-consistent fast path (no per-field type info).
-        detail::read_struct_fields_impl_fast(
-            obj, ctx, std::make_index_sequence<field_count>{});
-        if (FORY_PREDICT_FALSE(ctx.has_error())) {
-          return T{};
-        }
-        ctx.buffer().shrink_input_buffer();
-        return obj;
-      }
-
-      // Compatible fast path: same order, but allow per-field type info.
+    // Fast path: same schema hash or L2-promoted isomorphic schema.
+    if (remote_type_info->exact_local_schema ||
+        remote_type_info->type_meta->hash == local_type_info->type_meta->hash) {
       detail::read_struct_fields_impl_fast(
           obj, ctx, std::make_index_sequence<field_count>{});
       if (FORY_PREDICT_FALSE(ctx.has_error())) {
@@ -5014,26 +4884,44 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
     return obj;
   }
 
+  static FORY_NOINLINE T
+  read_compatible_evolved(ReadContext &ctx, const TypeInfo *remote_type_info) {
+    if (FORY_PREDICT_FALSE(ctx.check_struct_version())) {
+      return read_compatible(ctx, remote_type_info);
+    }
+    T obj{};
+    using FieldDescriptor =
+        decltype(fory_field_info(std::declval<const T &>()));
+    constexpr size_t field_count = FieldDescriptor::Size;
+    detail::read_struct_fields_compatible(
+        obj, ctx, remote_type_info->type_meta.get(),
+        std::make_index_sequence<field_count>{});
+    if (FORY_PREDICT_FALSE(ctx.has_error())) {
+      return T{};
+    }
+    ctx.buffer().shrink_input_buffer();
+    return obj;
+  }
+
   static T read_compatible(ReadContext &ctx, const TypeInfo *remote_type_info) {
-    auto local_type_info_res = ctx.type_resolver().template get_type_info<T>();
-    if (!local_type_info_res.ok()) {
+    auto local_type_info_res =
+        ctx.type_resolver().template get_or_init_local_type_info<T>();
+    if (FORY_PREDICT_FALSE(!local_type_info_res.ok())) {
       ctx.set_error(std::move(local_type_info_res).error());
       return T{};
     }
     return read_compatible(ctx, remote_type_info, local_type_info_res.value());
   }
 
-  static T read_data(ReadContext &ctx) {
-    // Only read struct version hash when check_struct_version is enabled,
-    // matching Java's behavior in ObjectSerializer.read().
-    if (ctx.check_struct_version()) {
+  static FORY_ALWAYS_INLINE T read_data_fast(ReadContext &ctx) {
+    if (FORY_PREDICT_FALSE(ctx.check_struct_version())) {
       int32_t read_version = ctx.buffer().read_int32(ctx.error());
       if (FORY_PREDICT_FALSE(ctx.has_error())) {
         return T{};
       }
       auto local_type_info_res =
-          ctx.type_resolver().template get_type_info<T>();
-      if (!local_type_info_res.ok()) {
+          ctx.type_resolver().template get_or_init_local_type_info<T>();
+      if (FORY_PREDICT_FALSE(!local_type_info_res.ok())) {
         ctx.set_error(std::move(local_type_info_res).error());
         return T{};
       }
@@ -5047,7 +4935,7 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
           TypeMeta::compute_struct_version(*local_type_info->type_meta);
       auto version_res = TypeMeta::check_struct_version(
           read_version, local_version, local_type_info->type_name);
-      if (!version_res.ok()) {
+      if (FORY_PREDICT_FALSE(!version_res.ok())) {
         ctx.set_error(std::move(version_res).error());
         return T{};
       }
@@ -5057,8 +4945,52 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
     using FieldDescriptor =
         decltype(fory_field_info(std::declval<const T &>()));
     constexpr size_t field_count = FieldDescriptor::Size;
-    detail::read_struct_fields_impl(obj, ctx,
-                                    std::make_index_sequence<field_count>{});
+    detail::read_struct_fields_impl_fast(
+        obj, ctx, std::make_index_sequence<field_count>{});
+    if (FORY_PREDICT_FALSE(ctx.has_error())) {
+      return T{};
+    }
+
+    ctx.buffer().shrink_input_buffer();
+    return obj;
+  }
+
+  static T read_data(ReadContext &ctx) {
+    // Only read struct version hash when check_struct_version is enabled,
+    // matching Java's behavior in ObjectSerializer.read().
+    if (FORY_PREDICT_FALSE(ctx.check_struct_version())) {
+      int32_t read_version = ctx.buffer().read_int32(ctx.error());
+      if (FORY_PREDICT_FALSE(ctx.has_error())) {
+        return T{};
+      }
+      auto local_type_info_res =
+          ctx.type_resolver().template get_or_init_local_type_info<T>();
+      if (FORY_PREDICT_FALSE(!local_type_info_res.ok())) {
+        ctx.set_error(std::move(local_type_info_res).error());
+        return T{};
+      }
+      const TypeInfo *local_type_info = local_type_info_res.value();
+      if (!local_type_info->type_meta) {
+        ctx.set_error(Error::type_error(
+            "Type metadata not initialized for requested struct"));
+        return T{};
+      }
+      int32_t local_version =
+          TypeMeta::compute_struct_version(*local_type_info->type_meta);
+      auto version_res = TypeMeta::check_struct_version(
+          read_version, local_version, local_type_info->type_name);
+      if (FORY_PREDICT_FALSE(!version_res.ok())) {
+        ctx.set_error(std::move(version_res).error());
+        return T{};
+      }
+    }
+
+    T obj{};
+    using FieldDescriptor =
+        decltype(fory_field_info(std::declval<const T &>()));
+    constexpr size_t field_count = FieldDescriptor::Size;
+    detail::read_struct_fields_impl_fast(
+        obj, ctx, std::make_index_sequence<field_count>{});
     if (FORY_PREDICT_FALSE(ctx.has_error())) {
       return T{};
     }
@@ -5083,7 +5015,22 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
 
     // In compatible mode with type info provided, use schema evolution path
     if (ctx.is_compatible() && type_info.type_meta) {
-      return read_compatible(ctx, &type_info);
+      if (type_info.exact_local_schema) {
+        return read_data_fast(ctx);
+      }
+      if (type_info.local_slot_index ==
+          TypeResolver::local_type_slot_index<T>()) {
+        return read_compatible(ctx, &type_info);
+      }
+      const TypeInfo *adapted =
+          ctx.template adapt_struct_meta_for<T>(&type_info, ctx.error());
+      if (FORY_PREDICT_FALSE(ctx.has_error())) {
+        return T{};
+      }
+      if (adapted == nullptr) {
+        return read_data_fast(ctx);
+      }
+      return read_compatible(ctx, adapted);
     }
 
     // Otherwise use normal read path

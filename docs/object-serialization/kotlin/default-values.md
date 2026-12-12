@@ -43,6 +43,7 @@ This feature is available when:
 
 ```kotlin
 import org.apache.fory.kotlin.ForyKotlin
+import org.apache.fory.kotlin.deserialize
 
 // Original data class
 data class User(val name: String, val age: Int)
@@ -51,17 +52,16 @@ data class User(val name: String, val age: Int)
 data class UserV2(val name: String, val age: Int, val email: String = "default@example.com")
 
 fun main() {
-    val fory = ForyKotlin.builder().withXlang(false)
+    val fory = ForyKotlin.builder()
+        .withXlang(false)
         .build()
-    fory.register(User::class.java)
-    fory.register(UserV2::class.java)
 
-    // Serialize with old schema
+    // Serialize with old schema (no registration required)
     val oldUser = User("John", 30)
     val serialized = fory.serialize(oldUser)
 
-    // Deserialize with new schema - missing field gets default value
-    val newUser = fory.deserialize(serialized) as UserV2
+    // Deserialize into the target schema - missing field gets default value
+    val newUser = fory.deserialize<UserV2>(serialized)
     println(newUser) // UserV2(name=John, age=30, email=default@example.com)
 }
 ```
@@ -97,7 +97,7 @@ val fory = ForyKotlin.builder().withXlang(false)
 val original = ConfigV1("myConfig")
 val serialized = fory.serialize(original)
 
-val deserialized = fory.deserialize(serialized) as ConfigV2
+val deserialized = fory.deserialize<ConfigV2>(serialized)
 // deserialized.name == "myConfig"
 // deserialized.settings == mapOf("default" to "value")
 // deserialized.tags == listOf("default")
@@ -121,7 +121,7 @@ data class PersonV2(
 val original = PersonV1("John")
 val serialized = fory.serialize(original)
 
-val deserialized = fory.deserialize(serialized) as PersonV2
+val deserialized = fory.deserialize<PersonV2>(serialized)
 // deserialized.name == "John"
 // deserialized.nickname == null (default)
 // deserialized.age == null (default)

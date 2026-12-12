@@ -36,6 +36,7 @@ use serializers::{
 
 pub fn run_serialization_benchmarks(c: &mut Criterion) {
     let fory_serializer = ForySerializer::new();
+    let fory_unregistered_serializer = ForySerializer::new_unregistered();
     let protobuf_serializer = ProtobufSerializer::new();
     let msgpack_serializer = MsgpackSerializer::new();
 
@@ -57,6 +58,11 @@ pub fn run_serialization_benchmarks(c: &mut Criterion) {
         &protobuf_serializer,
         &msgpack_serializer,
     );
+    run_unregistered_benchmark_case::<MediaContent>(
+        c,
+        "mediacontent_unregistered",
+        &fory_unregistered_serializer,
+    );
     run_benchmark_case::<NumericStructList>(
         c,
         &fory_serializer,
@@ -75,6 +81,54 @@ pub fn run_serialization_benchmarks(c: &mut Criterion) {
         &protobuf_serializer,
         &msgpack_serializer,
     );
+    run_unregistered_benchmark_case::<MediaContentList>(
+        c,
+        "mediacontentlist_unregistered",
+        &fory_unregistered_serializer,
+    );
+}
+
+fn run_unregistered_benchmark_case<T>(
+    c: &mut Criterion,
+    group_name: &str,
+    fory_serializer: &ForySerializer,
+) where
+    T: SchemaMismatchCase,
+    ForySerializer: BenchmarkSerializer<T>,
+{
+    let data = T::create();
+    let mismatch = schema_mismatch_enabled();
+    let mut group = c.benchmark_group(group_name);
+
+    group.bench_function("fory_serialize", |b| {
+        b.iter(|| {
+            let _ = black_box(fory_serializer.serialize(black_box(&data)).unwrap());
+        })
+    });
+
+    let fory_bytes = fory_serializer.serialize(&data).unwrap();
+    if mismatch {
+        let value: T::Read = fory_serializer.deserialize_value(&fory_bytes).unwrap();
+        T::verify_mismatch(&value, &data);
+    }
+    group.bench_function("fory_deserialize", |b| {
+        b.iter(|| {
+            if mismatch {
+                let value: T::Read = black_box(
+                    fory_serializer
+                        .deserialize_value(black_box(&fory_bytes))
+                        .unwrap(),
+                );
+                black_box(value);
+            } else {
+                let value: T =
+                    black_box(fory_serializer.deserialize(black_box(&fory_bytes)).unwrap());
+                black_box(value);
+            }
+        })
+    });
+
+    group.finish();
 }
 
 fn run_benchmark_case<T>(
@@ -218,6 +272,25 @@ mod tests {
         assert_round_trip::<NumericStructList>();
         assert_round_trip::<SampleList>();
         assert_round_trip::<MediaContentList>();
+
+        let unregistered = ForySerializer::new_unregistered();
+        let mc = MediaContent::create();
+        let mc_bytes = unregistered.serialize(&mc).unwrap();
+        assert_eq!(
+            mc,
+            unregistered
+                .deserialize_value::<MediaContent>(&mc_bytes)
+                .unwrap()
+        );
+
+        let mcl = MediaContentList::create();
+        let mcl_bytes = unregistered.serialize(&mcl).unwrap();
+        assert_eq!(
+            mcl,
+            unregistered
+                .deserialize_value::<MediaContentList>(&mcl_bytes)
+                .unwrap()
+        );
     }
 
     #[test]

@@ -224,18 +224,7 @@ public class Fingerprint {
 
   private static int fingerprintTypeId(FieldTypes.FieldType fieldType) {
     int typeId = fieldType.getTypeId();
-    if (typeId == Types.UNKNOWN) {
-      return Types.UNKNOWN;
-    }
-    if (Types.isUnionType(typeId)
-        || typeId == Types.ENUM
-        || typeId == Types.NAMED_ENUM
-        || typeId == Types.STRUCT
-        || typeId == Types.COMPATIBLE_STRUCT
-        || typeId == Types.NAMED_STRUCT
-        || typeId == Types.NAMED_COMPATIBLE_STRUCT
-        || typeId == Types.EXT
-        || typeId == Types.NAMED_EXT) {
+    if (typeId == Types.UNKNOWN || Types.isUserDefinedType(typeId)) {
       return Types.UNKNOWN;
     }
     return typeId;

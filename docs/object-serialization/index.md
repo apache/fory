@@ -19,8 +19,10 @@ license: |
   limitations under the License.
 ---
 
-Binary Object Serialization reconstructs object graphs, including registered application types,
-collections, polymorphic values, and optional shared references.
+Binary Object Serialization reconstructs object graphs, including application types, collections,
+polymorphic values, and optional shared references. Statically typed reads deserialize directly into
+a declared target type without type registration, while explicit registration binds types for
+polymorphic fields, untyped/dynamic reads, and custom serializers.
 
 ## Choose a mode
 

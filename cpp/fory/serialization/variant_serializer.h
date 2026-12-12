@@ -174,20 +174,14 @@ template <typename... Ts> struct Serializer<std::variant<Ts...>> {
   using VariantType = std::variant<Ts...>;
 
   static inline void write_type_info(WriteContext &ctx) {
-    // write UNION type_id to indicate variant/sum type
-    ctx.write_uint8(static_cast<uint8_t>(type_id));
+    auto res = ctx.write_union_type_info<VariantType>();
+    if (FORY_PREDICT_FALSE(!res.ok())) {
+      ctx.set_error(std::move(res).error());
+    }
   }
 
   static inline void read_type_info(ReadContext &ctx) {
-    // Read and validate UNION type_id
-    uint32_t type_id_read = ctx.read_uint8(ctx.error());
-    if (FORY_PREDICT_FALSE(ctx.has_error())) {
-      return;
-    }
-    if (!type_id_matches(type_id_read, static_cast<uint32_t>(type_id))) {
-      ctx.set_error(
-          Error::type_mismatch(type_id_read, static_cast<uint32_t>(type_id)));
-    }
+    ctx.read_union_type_info_for<VariantType>(ctx.error());
   }
 
   static inline void write(const VariantType &variant, WriteContext &ctx,

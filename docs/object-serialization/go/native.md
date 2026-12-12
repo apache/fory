@@ -45,7 +45,7 @@ Use native serialization when:
 ```go
 package main
 
-import "github.com/apache/fory/go/fory"
+import "github.com/apache/fory/go/fory/v2"
 
 type Order struct {
     ID     int64
@@ -54,9 +54,6 @@ type Order struct {
 
 func main() {
     f := fory.New(fory.WithXlang(false))
-    if err := f.RegisterStruct(Order{}, 100); err != nil {
-        panic(err)
-    }
 
     data, err := f.Serialize(&Order{ID: 1, Amount: 42.5})
     if err != nil {
@@ -75,12 +72,11 @@ thread-safe; use the thread-safe wrapper for concurrent goroutines.
 
 ```go
 import (
-    "github.com/apache/fory/go/fory"
-    "github.com/apache/fory/go/fory/threadsafe"
+    "github.com/apache/fory/go/fory/v2"
+    "github.com/apache/fory/go/fory/v2/threadsafe"
 )
 
 f := threadsafe.New(fory.WithXlang(false), fory.WithTrackRef(true))
-_ = f.RegisterStruct(Order{}, 100)
 ```
 
 ## Schema Evolution
@@ -101,9 +97,15 @@ every reader and writer always uses the same Go struct schema.
 
 ## Registration
 
-Register structs before serializing them. Prefer explicit numeric IDs for long-lived payloads:
+Concrete Go structs, `fory.EnumMarker` enums, and `fory.UnionDescriptor` unions
+serialize and deserialize into typed target pointers (`&decoded`) without
+registration in native mode as well. Register types before the first root
+operation when deserializing into `any` or Go interface targets, using custom
+extensions, or using unmarked enums/unions (registration freezes permanently on
+first use, returning `fory.ErrRegistrationFrozen` afterward):
 
 ```go
+// Optional: register structs for interface/any targets using compact numeric IDs
 _ = f.RegisterStruct(Order{}, 100)
 _ = f.RegisterStruct(LineItem{}, 101)
 ```
@@ -114,7 +116,7 @@ Name-based registration is useful when ID coordination is harder:
 _ = f.RegisterStructByName(Order{}, "example.Order")
 ```
 
-If you register without stable IDs, every writer and reader must make the same registration choices.
+Every writer and reader using dynamic/interface reads must share the same registration IDs or names.
 
 ## Go Object Surface
 
@@ -172,7 +174,7 @@ _ = data
 - Reuse `Fory` or the thread-safe wrapper instead of constructing a Fory instance per request.
 - Use `WithCompatible(false)` only when every reader and writer always uses the same Go struct
   schema and wants faster serialization and smaller size.
-- Register structs with explicit numeric IDs.
+- When registering types for interface or dynamic reads, prefer explicit numeric IDs.
 - Disable reference tracking unless the graph requires identity or cycles.
 - Copy returned bytes only when the data must survive the next serialization call.
 
@@ -191,8 +193,9 @@ _ = data
 
 ### A non-Go implementation cannot read the payload
 
-The writer is using native serialization. Rebuild it with `fory.WithXlang(true)` and align type
-registration with every peer.
+The writer is using native serialization. Rebuild it with `fory.WithXlang(true)`, deserialize into
+matching target types on each peer, and align type registration if either peer uses dynamic or
+polymorphic reads.
 
 ### A rolling deployment fails after a field change
 

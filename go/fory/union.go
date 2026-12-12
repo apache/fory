@@ -39,6 +39,12 @@ type UnionSetter interface {
 	ForyUnionSet(caseId uint32, value any)
 }
 
+// UnionDescriptor supplies union case metadata so unregistered Go unions can be
+// serialized and deserialized as UNBOUND UNION values without global registration.
+type UnionDescriptor interface {
+	ForyUnionCases() []UnionCase
+}
+
 // UnionCase describes a single union alternative.
 type UnionCase struct {
 	ID     uint32
@@ -218,13 +224,17 @@ func (s *UnionSerializer) Read(ctx *ReadContext, refMode RefMode, readType bool,
 	}
 	if readType {
 		resolver := ctx.TypeResolver()
-		expected := resolver.getTypeInfoByType(value.Type())
+		expected := resolver.getOrCreateLocalTargetTypeInfo(value.Type())
 		if expected == nil {
 			ctx.SetError(DeserializationErrorf("unregistered union type: %v", value.Type()))
 			return
 		}
 		typeID := uint32(ctx.Buffer().ReadUint8(err))
 		if ctx.HasError() {
+			return
+		}
+		if !isUnionTypeId(TypeId(typeID)) {
+			ctx.SetError(TypeMismatchError(TypeId(typeID), UNION))
 			return
 		}
 		// A declared union is owned by its registered concrete Go type. Shared references and

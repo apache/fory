@@ -91,6 +91,7 @@ public final class ForyBuilder {
   Boolean scopedMetaShareEnabled;
   Boolean codeGenEnabled;
   Boolean deserializeUnknownClass;
+  boolean deserializeUnknownClassExplicitlyEnabled = false;
   boolean asyncCompilationEnabled = false;
   boolean registerGuavaTypes = true;
   boolean suppressClassRegistrationWarnings = true;
@@ -709,6 +710,7 @@ public final class ForyBuilder {
     }
     boolean compatible = isCompatible();
     this.compatible = compatible;
+    this.deserializeUnknownClassExplicitlyEnabled = Boolean.TRUE.equals(deserializeUnknownClass);
     if (compatible) {
       checkClassVersion = false;
       if (deserializeUnknownClass == null) {

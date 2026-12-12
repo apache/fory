@@ -54,27 +54,30 @@ Use this when:
 Writer schema:
 
 ```ts
-const writerType = Type.struct(
-  { typeId: 1001 },
-  {
-    name: Type.string(),
-    age: Type.int32(),
-  },
-);
+import Fory, { Type } from "@apache-fory/core";
+
+const writerType = Type.struct({
+  name: Type.string(),
+  age: Type.int32(),
+});
 ```
 
 Reader schema with fewer fields:
 
 ```ts
-const readerType = Type.struct(
-  { typeId: 1001 },
-  {
-    name: Type.string(),
-  },
-);
+const readerType = Type.struct({
+  name: Type.string(),
+});
+
+const writerFory = new Fory();
+const readerFory = new Fory();
+
+const bytes = writerFory.serialize({ name: "Alice", age: 30 }, writerType);
+const decoded = readerFory.deserialize(bytes, readerType);
+// { name: 'Alice' }
 ```
 
-With compatible mode, the reader ignores fields it does not know about, and fills unknown fields with default values.
+With compatible mode, the reader ignores fields it does not know about, and fills missing fields with default values. No wire-identity registration is required for declared-type evolution.
 
 ## When to Use Each Mode
 
@@ -95,12 +98,14 @@ You can disable evolution metadata for a specific struct even inside a `compatib
 
 ```ts
 const fixedType = Type.struct(
-  { typeId: 1002, evolving: false },
   {
     name: Type.string(),
   },
+  { evolving: false },
 );
 ```
+
+For registered schemas, set `evolving: false` in the first options object (`Type.struct({ typeId: 1002, evolving: false }, { name: Type.string() })`).
 
 `evolving: false` can be faster and smaller for that struct. Use it only when every reader and
 writer always uses the same struct schema. If one side writes with `evolving: false` and the other
@@ -108,7 +113,7 @@ reads expecting compatible metadata, deserialization will fail.
 
 ## Xlang Requirement
 
-Compatible mode only protects you from schema differences in the _fields_ of a type. You still need the same type identity (same numeric ID or same `typeName`) on every side. See [Cross-Language Interoperability](basic-serialization.md#cross-language-interoperability).
+Compatible mode handles schema differences in the _fields_ of a type. Declared-type reads (`fory.deserialize(bytes, target)`) work without wire IDs or names; when any peer reads dynamically or without a declared target type, every peer must register the same numeric `typeId` or `typeName`. See [Cross-Language Interoperability](basic-serialization.md#cross-language-interoperability).
 
 ## Related Topics
 

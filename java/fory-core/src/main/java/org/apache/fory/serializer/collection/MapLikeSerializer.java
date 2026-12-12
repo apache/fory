@@ -36,6 +36,7 @@ import java.lang.reflect.Constructor;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Map.Entry;
+import org.apache.fory.Fory;
 import org.apache.fory.annotation.CodegenInvoke;
 import org.apache.fory.config.Config;
 import org.apache.fory.context.CopyContext;
@@ -656,11 +657,9 @@ public abstract class MapLikeSerializer<T> extends Serializer<T> {
               readContext.decreaseDepth();
             }
           } else {
-            if (trackKeyRef) {
-              key = readContext.readRef(state.keyTypeInfoReadCache);
-            } else {
-              key = readContext.readNonRef(state.keyTypeInfoReadCache);
-            }
+            key =
+                readNullChunkEntryWithGenerics(
+                    readContext, trackKeyRef, true, state.keyTypeInfoReadCache);
           }
           map.put(key, null);
         }
@@ -703,16 +702,50 @@ public abstract class MapLikeSerializer<T> extends Serializer<T> {
           readContext.decreaseDepth();
         }
       } else {
-        if (trackValueRef) {
-          value = readContext.readRef(state.valueTypeInfoReadCache);
-        } else {
-          value = readContext.readNonRef(state.valueTypeInfoReadCache);
-        }
+        value =
+            readNullChunkEntryWithGenerics(
+                readContext, trackValueRef, false, state.valueTypeInfoReadCache);
       }
       map.put(null, value);
     } else {
       map.put(null, null);
     }
+  }
+
+  private Object readNullChunkEntryWithGenerics(
+      ReadContext readContext, boolean trackRef, boolean isKey, TypeInfoHolder typeInfoCache) {
+    Generics generics = readContext.getGenerics();
+    GenericType genericType = generics.nextGenericType(readContext.getDepth());
+    GenericType entryGenericType =
+        (genericType != null && genericType.getTypeParametersCount() >= 2)
+            ? (isKey ? genericType.getTypeParameter0() : genericType.getTypeParameter1())
+            : null;
+    Class<?> targetClass = entryGenericType == null ? null : entryGenericType.getCls();
+    if (targetClass == null || targetClass == Object.class) {
+      return trackRef ? readContext.readRef(typeInfoCache) : readContext.readNonRef(typeInfoCache);
+    }
+    boolean hasGenericParams = entryGenericType.hasGenericParameters();
+    if (hasGenericParams) {
+      generics.pushGenericType(entryGenericType, readContext.getDepth());
+    }
+    Object v;
+    if (trackRef) {
+      int nextReadRefId = readContext.tryPreserveRefId();
+      if (nextReadRefId >= Fory.NOT_NULL_VALUE_FLAG) {
+        TypeInfo typeInfo = typeResolver.readTypeInfo(readContext, targetClass);
+        v = readContext.readNonRef(typeInfo);
+        readContext.setReadRef(nextReadRefId, v);
+      } else {
+        v = readContext.getReadRef();
+      }
+    } else {
+      TypeInfo typeInfo = typeResolver.readTypeInfo(readContext, targetClass);
+      v = readContext.readNonRef(typeInfo);
+    }
+    if (hasGenericParams) {
+      generics.popGenericType(readContext.getDepth());
+    }
+    return v;
   }
 
   private Object readNonEmptyValueFromNullChunk(
@@ -844,14 +877,22 @@ public abstract class MapLikeSerializer<T> extends Serializer<T> {
     checkChunkSize(chunkSize, size);
     Serializer keySerializer, valueSerializer;
     if (!keyIsDeclaredType) {
-      keySerializer =
-          typeResolver.readTypeInfo(readContext, state.keyTypeInfoReadCache).getSerializer();
+      Class<?> keyClass = keyGenericType == null ? null : keyGenericType.getCls();
+      TypeInfo keyTypeInfo =
+          (keyClass != null && keyClass != Object.class)
+              ? typeResolver.readTypeInfo(readContext, keyClass)
+              : typeResolver.readTypeInfo(readContext, state.keyTypeInfoReadCache);
+      keySerializer = keyTypeInfo.getSerializer();
     } else {
       keySerializer = keyGenericType.getSerializer(typeResolver);
     }
     if (!valueIsDeclaredType) {
-      valueSerializer =
-          typeResolver.readTypeInfo(readContext, state.valueTypeInfoReadCache).getSerializer();
+      Class<?> valueClass = valueGenericType == null ? null : valueGenericType.getCls();
+      TypeInfo valueTypeInfo =
+          (valueClass != null && valueClass != Object.class)
+              ? typeResolver.readTypeInfo(readContext, valueClass)
+              : typeResolver.readTypeInfo(readContext, state.valueTypeInfoReadCache);
+      valueSerializer = valueTypeInfo.getSerializer();
     } else {
       valueSerializer = valueGenericType.getSerializer(typeResolver);
     }

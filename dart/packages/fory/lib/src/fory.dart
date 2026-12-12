@@ -44,7 +44,11 @@ import 'package:fory/src/serializer/serializer.dart';
 final class Fory {
   static const int _xlangHeaderFlag = 0x01;
   static const int _outOfBandHeaderFlag = 0x02;
-  static const int _knownHeaderFlags = _xlangHeaderFlag | _outOfBandHeaderFlag;
+  static const int _protocolGenMask = 0xc0;
+  static const int _protocolGenV2 = 0x40;
+  static const int _xlangV2Header = _protocolGenV2 | _xlangHeaderFlag;
+  static const int _knownHeaderFlags =
+      _protocolGenMask | _xlangHeaderFlag | _outOfBandHeaderFlag;
 
   late final Buffer _readBuffer;
   late final Buffer _writeBuffer;
@@ -128,11 +132,13 @@ final class Fory {
   /// The target [buffer] is cleared before bytes are written. [trackRef] has
   /// the same root-level semantics as [serialize].
   void serializeTo(Object? value, Buffer buffer, {bool trackRef = false}) {
-    _registrationOpen = false;
+    if (_registrationOpen) {
+      _freezeRegistration();
+    }
     buffer.clear();
     _writeContext.prepare(buffer, trackRef: trackRef);
     try {
-      buffer.writeUint8(_xlangHeaderFlag);
+      buffer.writeUint8(_xlangV2Header);
       _writeContext.writeRootValue(value, trackRef: trackRef);
     } finally {
       _writeContext.reset();
@@ -150,11 +156,13 @@ final class Fory {
     required int typeId,
     bool trackRef = false,
   }) {
-    _registrationOpen = false;
+    if (_registrationOpen) {
+      _freezeRegistration();
+    }
     buffer.clear();
     _writeContext.prepare(buffer, trackRef: trackRef);
     try {
-      buffer.writeUint8(_xlangHeaderFlag);
+      buffer.writeUint8(_xlangV2Header);
       _writeContext.writeRootBuiltinValue(
         value,
         typeId: typeId,
@@ -167,15 +175,18 @@ final class Fory {
 
   /// Deserializes [bytes] and then checks that the result is assignable to [T].
   ///
-  /// The payload is decoded from its wire metadata first. `T` is used as a
-  /// post-read type check, not as an alternate schema.
+  /// When [T] is a locally registered struct/enum/ext/union (including an
+  /// unregistered static codec bound via `register(Type)`), [T] also supplies
+  /// the declared target type for Fory 2.0 `UNBOUND` wire payloads.
   T deserialize<T>(Uint8List bytes) {
-    _registrationOpen = false;
+    if (_registrationOpen) {
+      _freezeRegistration();
+    }
     _readBuffer.wrap(bytes);
     _readContext.prepare(_readBuffer);
     try {
       final header = _readBuffer.readUint8();
-      if (header != _xlangHeaderFlag) {
+      if (header != _xlangV2Header) {
         _throwInvalidRootHeader(header);
       }
       final value = _readContext.readRefAs<T>();
@@ -194,14 +205,15 @@ final class Fory {
   /// [T].
   ///
   /// The wire metadata normally determines the decoded value type. Supplying
-  /// [T] also preserves typed root `Int64` values for varint64 payloads so
-  /// callers can distinguish them from plain `int` roots where the platform
-  /// representation supports that distinction.
+  /// [T] also preserves typed root `Int64` values for varint64 payloads and
+  /// supplies the declared target type for Fory 2.0 `UNBOUND` wire payloads.
   ///
   /// Only xlang payloads are supported. This method consumes bytes from the
   /// current reader position of [buffer].
   T deserializeFrom<T>(Buffer buffer) {
-    _registrationOpen = false;
+    if (_registrationOpen) {
+      _freezeRegistration();
+    }
     final fullBytes = bufferBytes(buffer);
     if (bufferWriterIndex(buffer) == fullBytes.length) {
       return _deserializeBuffer<T>(buffer);
@@ -223,7 +235,7 @@ final class Fory {
     _readContext.prepare(buffer);
     try {
       final header = buffer.readUint8();
-      if (header != _xlangHeaderFlag) {
+      if (header != _xlangV2Header) {
         _throwInvalidRootHeader(header);
       }
       final value = _readContext.readRefAs<T>();
@@ -239,7 +251,19 @@ final class Fory {
   }
 
   @pragma('vm:never-inline')
+  void _freezeRegistration() {
+    _registrationOpen = false;
+    _typeResolver.finalizeRegistrations();
+  }
+
+  @pragma('vm:never-inline')
   Never _throwInvalidRootHeader(int header) {
+    if ((header & _protocolGenMask) != _protocolGenV2) {
+      throw StateError(
+        'Unsupported protocol generation in root header bitmap '
+        '0x${header.toRadixString(16)}.',
+      );
+    }
     if ((header & ~_knownHeaderFlags) != 0) {
       throw StateError(
         'Unsupported root header bitmap 0x${header.toRadixString(16)}.',
@@ -255,9 +279,12 @@ final class Fory {
 
   /// Registers a generated type.
   ///
-  /// Exactly one registration mode is required:
-  /// - pass [id] for id-based registration, or
-  /// - pass [name] for name-based registration.
+  /// Registration modes:
+  /// - pass [id] for id-based registration,
+  /// - pass [name] for name-based registration, or
+  /// - omit both [id] and [name] to bind the local static codec as an
+  ///   unregistered Fory 2.0 `UNBOUND` type (declared-type serialization without
+  ///   dynamic `Object?` registration).
   ///
   /// [name] may include a namespace prefix separated by `.`, such as
   /// `example.Person`. The final segment is the type name.
@@ -280,9 +307,11 @@ final class Fory {
 
   /// Registers a custom serializer for [type].
   ///
-  /// Exactly one registration mode is required:
-  /// - pass [id] for id-based registration, or
-  /// - pass [name] for name-based registration.
+  /// Registration modes:
+  /// - pass [id] for id-based registration,
+  /// - pass [name] for name-based registration, or
+  /// - omit both [id] and [name] to bind the local static codec as an
+  ///   unregistered Fory 2.0 `UNBOUND` type.
   ///
   /// [name] may include a namespace prefix separated by `.`, such as
   /// `example.Person`. The final segment is the type name.
@@ -315,8 +344,10 @@ final class Fory {
     GeneratedTypeEntry entry, {
     int? id,
     String? name,
+    void Function()? rememberLibrarySchemas,
   }) {
     _checkRegistrationOpen();
+    rememberLibrarySchemas?.call();
     GeneratedTypeCatalog.remember(type, entry);
     _typeResolver.registerGenerated(
       type,

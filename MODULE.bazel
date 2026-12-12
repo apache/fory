@@ -17,7 +17,7 @@
 
 module(
     name = "fory",
-    version = "1.8.0",
+    version = "2.0.0",
 )
 
 # Platforms (needed for platform-specific build configurations)

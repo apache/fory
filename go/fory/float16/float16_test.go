@@ -21,7 +21,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/apache/fory/go/fory/float16"
+	"github.com/apache/fory/go/fory/v2/float16"
 	"github.com/stretchr/testify/assert"
 )
 

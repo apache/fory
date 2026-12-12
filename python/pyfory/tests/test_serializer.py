@@ -414,7 +414,7 @@ def test_date_serializer_uses_xlang_varint64_and_native_int32(xlang):
     day = datetime.date(1969, 12, 31)
     payload = fory.serialize(day)
     buffer = Buffer(payload)
-    assert buffer.read_uint8() == (1 if xlang else 0)
+    assert buffer.read_uint8() == (0x41 if xlang else 0x40)
     assert buffer.read_int8() == -1
     assert buffer.read_uint8() == TypeId.DATE
     if xlang:
@@ -1095,10 +1095,10 @@ class SparseIntEnum(IntEnum):
 
 def test_enum():
     fory = Fory(xlang=False, ref=True, compatible=False)
-    assert ser_de(fory, EnumClass.E1) == EnumClass.E1
-    assert ser_de(fory, EnumClass.E2) == EnumClass.E2
-    assert ser_de(fory, EnumClass.E3) == EnumClass.E3
-    assert ser_de(fory, EnumClass.E4) == EnumClass.E4
+    assert fory.deserialize(fory.serialize(EnumClass.E1), EnumClass) == EnumClass.E1
+    assert fory.deserialize(fory.serialize(EnumClass.E2), EnumClass) == EnumClass.E2
+    assert fory.deserialize(fory.serialize(EnumClass.E3), EnumClass) == EnumClass.E3
+    assert fory.deserialize(fory.serialize(EnumClass.E4), EnumClass) == EnumClass.E4
     assert isinstance(fory.type_resolver.get_serializer(EnumClass), EnumSerializer)
 
 
@@ -1111,12 +1111,12 @@ def test_xlang_enum_uses_sparse_integer_values():
 
 def test_duplicate_serialize():
     fory = Fory(xlang=False, ref=True, compatible=False)
-    assert ser_de(fory, EnumClass.E1) == EnumClass.E1
-    assert ser_de(fory, EnumClass.E2) == EnumClass.E2
-    assert ser_de(fory, EnumClass.E4) == EnumClass.E4
-    assert ser_de(fory, EnumClass.E2) == EnumClass.E2
-    assert ser_de(fory, EnumClass.E1) == EnumClass.E1
-    assert ser_de(fory, EnumClass.E4) == EnumClass.E4
+    assert fory.deserialize(fory.serialize(EnumClass.E1), EnumClass) == EnumClass.E1
+    assert fory.deserialize(fory.serialize(EnumClass.E2), EnumClass) == EnumClass.E2
+    assert fory.deserialize(fory.serialize(EnumClass.E4), EnumClass) == EnumClass.E4
+    assert fory.deserialize(fory.serialize(EnumClass.E2), EnumClass) == EnumClass.E2
+    assert fory.deserialize(fory.serialize(EnumClass.E1), EnumClass) == EnumClass.E1
+    assert fory.deserialize(fory.serialize(EnumClass.E4), EnumClass) == EnumClass.E4
 
 
 def test_pandas_range_index():

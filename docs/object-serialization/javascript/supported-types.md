@@ -79,7 +79,7 @@ Type.bfloat16();
 ```ts
 Type.list(Type.string());
 Type.list(
-  Type.struct("example.item", {
+  Type.struct({
     id: Type.int64(),
   }),
 );
@@ -116,26 +116,38 @@ These map to JavaScript `Map` and `Set` values.
 ## Structs
 
 ```ts
-Type.struct("example.user", {
+Type.struct({
   id: Type.int64(),
   name: Type.string(),
   tags: Type.list(Type.string()),
 });
 ```
 
-Structs can be declared inline, by decorators, or nested within other schemas.
+Structs can be declared inline, by decorators (`@Type.struct()`), or nested within other schemas. Omit `typeId` and `typeName` for declared-type serialization without `fory.register(...)`; supply `typeId` or `typeName` and register the schema when used dynamically.
 
 ## Enums
 
 ```ts
-Type.enum("example.color", {
+Type.enum({
   Red: 1,
   Green: 2,
   Blue: 3,
 });
 ```
 
-Fory encodes enum values by their ordinal position in the object (not their value). Both sides must declare enum members in the same order. When interoperating with another language, make sure the member order matches, not just the values.
+Fory encodes enum values by their ordinal position in the object (not their value). Both sides must declare enum members in the same order. Omit `typeId` and `typeName` for declared-type serialization, or supply one and call `fory.register(...)` for dynamic/untyped reads.
+
+## Unions
+
+```ts
+const itemType = Type.struct({ name: Type.string() });
+const eventType = Type.union({
+  0: Type.int32(),
+  1: itemType,
+});
+```
+
+Unions work without wire-identity registration when passed directly to `fory.serialize` / `fory.deserialize`, or with an explicit `typeId`/`typeName` registered via `fory.register(...)` for dynamic reads.
 
 ## Nullable fields
 
@@ -147,10 +159,10 @@ Type.string().setNullable(true);
 
 ## Dynamic Fields
 
-Use `Type.any()` when a field can hold values of different concrete types.
+Use `Type.any()` when a field can hold values of different concrete types. User-defined types stored in `Type.any()` must declare a `typeId` or `typeName` and be registered with `fory.register(...)`.
 
 ```ts
-const eventType = Type.struct("example.event", {
+const eventType = Type.struct({
   kind: Type.string(),
   payload: Type.any(),
 });
@@ -163,14 +175,14 @@ Explicit field schemas are preferable when the type is known — `Type.any()` is
 When the same object instance can appear in multiple fields, or when your graph is circular, opt individual fields into reference tracking:
 
 ```ts
-Type.struct("example.node").setTrackingRef(true).setNullable(true);
+nodeType.clone().setTrackingRef(true).setNullable(true);
 ```
 
 This requires `new Fory({ ref: true })`. See [References](references.md).
 
 ## Extension Types
 
-For types that need completely custom encoding, use `Type.ext(...)` and pass a custom serializer to `fory.register(...)`. This is an advanced use case; the standard `Type.struct` covers most scenarios.
+For types that need completely custom encoding, use `Type.ext()` (or `Type.ext(id)` / `Type.ext(name)` for dynamic use) and call `fory.register(CustomClass, customCodec)` to bind JavaScript `write` and `read` functions. This is an advanced use case; the standard `Type.struct` covers most scenarios.
 
 ## Related Topics
 

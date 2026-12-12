@@ -146,7 +146,7 @@ fn test_date_uses_var_i64_day_count() {
     fory.serialize_to(&mut buf, &day).unwrap();
 
     let mut reader = Reader::new(buf.as_slice());
-    assert_eq!(reader.read_u8().unwrap(), 1);
+    assert_eq!(reader.read_u8().unwrap(), 0x41);
     assert_eq!(reader.read_i8().unwrap(), -1);
     assert_eq!(reader.read_u8().unwrap(), TypeId::DATE as u8);
     assert_eq!(reader.read_var_i64().unwrap(), -1);
@@ -165,7 +165,7 @@ fn test_date_uses_i32_day_count_in_native_mode() {
     fory.serialize_to(&mut buf, &day).unwrap();
 
     let mut reader = Reader::new(buf.as_slice());
-    assert_eq!(reader.read_u8().unwrap(), 0);
+    assert_eq!(reader.read_u8().unwrap(), 0x40);
     assert_eq!(reader.read_i8().unwrap(), -1);
     assert_eq!(reader.read_u8().unwrap(), TypeId::DATE as u8);
     assert_eq!(reader.read_i32().unwrap(), -1);
@@ -478,6 +478,44 @@ fn test_simple_struct() {
     let new_local_obj: SimpleStruct = fory.deserialize(&new_bytes).unwrap();
     assert_eq!(new_local_obj, local_obj);
     fs::write(&data_file_path, new_bytes).unwrap();
+}
+
+fn run_unregistered_simple_struct() {
+    let data_file_path = get_data_file();
+    let bytes = fs::read(&data_file_path).unwrap();
+    let fory = Fory::builder().compatible(true).xlang(true).build();
+
+    let local_obj = SimpleStruct {
+        f1: HashMap::from([(1, 1.0f64), (2, 2.0f64)]),
+        f2: 39,
+        f3: Item {
+            name: "item".to_string(),
+        },
+        f4: "f4".to_string(),
+        f5: Color::White,
+        f6: vec!["f6".to_string()],
+        f7: 40,
+        f8: 41,
+        last: 42,
+    };
+    let remote_obj: SimpleStruct = fory.deserialize(&bytes).unwrap();
+    assert_eq!(remote_obj, local_obj);
+    let new_bytes = fory.serialize(&remote_obj).unwrap();
+    let new_local_obj: SimpleStruct = fory.deserialize(&new_bytes).unwrap();
+    assert_eq!(new_local_obj, local_obj);
+    fs::write(&data_file_path, new_bytes).unwrap();
+}
+
+#[test]
+#[ignore]
+fn test_unregistered_simple_struct() {
+    run_unregistered_simple_struct();
+}
+
+#[test]
+#[ignore]
+fn test_asymmetric_simple_struct() {
+    run_unregistered_simple_struct();
 }
 
 #[test]

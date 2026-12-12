@@ -1784,7 +1784,8 @@ TEST(StructComprehensiveTest, StructEvolvingOverride) {
 
   auto fixed_info = fory.type_resolver().get_type_info<FixedStruct>();
   ASSERT_TRUE(fixed_info.ok());
-  EXPECT_EQ(fixed_info.value()->type_id, static_cast<uint32_t>(TypeId::STRUCT));
+  EXPECT_EQ(fixed_info.value()->type_id,
+            static_cast<uint32_t>(TypeId::TYPED_STRUCT));
 
   EvolvingStruct evolving{123};
   auto evolving_bytes_result = fory.serialize(evolving);

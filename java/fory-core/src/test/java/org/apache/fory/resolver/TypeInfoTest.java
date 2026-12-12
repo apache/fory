@@ -79,8 +79,8 @@ public class TypeInfoTest {
     assertNotNull(explicitEvolvingInfo);
     assertNotNull(fixedInfo);
     assertNotNull(legacyFixedInfo);
-    assertEquals(evolvingInfo.getTypeId(), Types.NAMED_COMPATIBLE_STRUCT);
-    assertEquals(explicitEvolvingInfo.getTypeId(), Types.NAMED_COMPATIBLE_STRUCT);
+    assertEquals(evolvingInfo.getTypeId(), Types.COMPATIBLE_STRUCT);
+    assertEquals(explicitEvolvingInfo.getTypeId(), Types.COMPATIBLE_STRUCT);
     assertEquals(fixedInfo.getTypeId(), Types.NAMED_STRUCT);
     assertEquals(legacyFixedInfo.getTypeId(), Types.NAMED_STRUCT);
 
@@ -112,10 +112,11 @@ public class TypeInfoTest {
         fory.getTypeResolver().getTypeInfo(ExplicitEvolvingStruct.class, false).getTypeId(),
         Types.COMPATIBLE_STRUCT);
     assertEquals(
-        fory.getTypeResolver().getTypeInfo(FixedStruct.class, false).getTypeId(), Types.STRUCT);
+        fory.getTypeResolver().getTypeInfo(FixedStruct.class, false).getTypeId(),
+        Types.TYPED_STRUCT);
     assertEquals(
         fory.getTypeResolver().getTypeInfo(LegacyFixedStruct.class, false).getTypeId(),
-        Types.STRUCT);
+        Types.TYPED_STRUCT);
   }
 
   @Test(

@@ -42,6 +42,7 @@ final class BenchmarkDefinition<TModel,
   final void Function(Object? decoded, TModel expected) verifyForyMismatch;
   final Object? Function(Uint8List bytes) parseProtobuf;
   final Object? Function(String text) parseJson;
+  final bool unregistered;
 
   const BenchmarkDefinition({
     required this.dataType,
@@ -54,6 +55,7 @@ final class BenchmarkDefinition<TModel,
     required this.verifyForyMismatch,
     required this.parseProtobuf,
     required this.parseJson,
+    this.unregistered = false,
   });
 
   InstantiatedBenchmark instantiate({
@@ -279,6 +281,58 @@ List<BenchmarkDefinition<Object, protobuf.GeneratedMessage>>
           fromPbMediaContentList(pb.MediaContentList.fromBuffer(bytes)),
       parseJson: (text) => MediaContentList.fromJson(jsonDecode(text)),
     ),
+    BenchmarkDefinition<MediaContent, pb.MediaContent>(
+      dataType: 'mediacontent_unregistered',
+      createModel: createMediaContent,
+      toProto: toPbMediaContent,
+      serializeProtobuf: (model, _) => toPbMediaContent(model).writeToBuffer(),
+      serializeJson: (model) => jsonEncode(model.toJson()),
+      parseFory: (fory, bytes) => fory.deserialize<MediaContent>(bytes),
+      parseForyMismatch: (fory, bytes) =>
+          fory.deserialize<MediaContentV2>(bytes),
+      verifyForyMismatch: (decoded, expected) {
+        if (decoded is! MediaContentV2 ||
+            decoded.media.width != expected.media.width ||
+            decoded.images.isEmpty ||
+            decoded.images.first.width != expected.images.first.width) {
+          throw StateError(
+            'MediaContentV2 unregistered schema mismatch read failed.',
+          );
+        }
+      },
+      parseProtobuf: (bytes) =>
+          fromPbMediaContent(pb.MediaContent.fromBuffer(bytes)),
+      parseJson: (text) => MediaContent.fromJson(jsonDecode(text)),
+      unregistered: true,
+    ),
+    BenchmarkDefinition<MediaContentList, pb.MediaContentList>(
+      dataType: 'mediacontentlist_unregistered',
+      createModel: createMediaContentList,
+      toProto: toPbMediaContentList,
+      serializeProtobuf: (model, _) =>
+          toPbMediaContentList(model).writeToBuffer(),
+      serializeJson: (model) => jsonEncode(model.toJson()),
+      parseFory: (fory, bytes) => fory.deserialize<MediaContentList>(bytes),
+      parseForyMismatch: (fory, bytes) =>
+          fory.deserialize<MediaContentListV2>(bytes),
+      verifyForyMismatch: (decoded, expected) {
+        if (decoded is! MediaContentListV2 ||
+            decoded.mediaContentList.isEmpty ||
+            decoded.mediaContentList.first.media.width !=
+                expected.mediaContentList.first.media.width ||
+            decoded.mediaContentList.first.images.isEmpty ||
+            decoded.mediaContentList.first.images.first.width !=
+                expected.mediaContentList.first.images.first.width) {
+          throw StateError(
+            'MediaContentListV2 unregistered schema mismatch read failed.',
+          );
+        }
+      },
+      parseProtobuf: (bytes) =>
+          fromPbMediaContentList(pb.MediaContentList.fromBuffer(bytes)),
+      parseJson: (text) => MediaContentList.fromJson(jsonDecode(text)),
+      unregistered: true,
+    ),
   ].cast<BenchmarkDefinition<Object, protobuf.GeneratedMessage>>();
 }
 
@@ -298,6 +352,22 @@ Fory newBenchmarkReaderFory({required bool schemaMismatch}) {
     registerBenchmarkTypesV2(fory);
   } else {
     registerBenchmarkTypes(fory);
+  }
+  return fory;
+}
+
+Fory newBenchmarkUnregisteredWriterFory() {
+  final fory = Fory(compatible: true);
+  registerBenchmarkMediaTypesUnregistered(fory);
+  return fory;
+}
+
+Fory newBenchmarkUnregisteredReaderFory({required bool schemaMismatch}) {
+  final fory = Fory(compatible: true);
+  if (schemaMismatch) {
+    registerBenchmarkMediaTypesV2Unregistered(fory);
+  } else {
+    registerBenchmarkMediaTypesUnregistered(fory);
   }
   return fory;
 }

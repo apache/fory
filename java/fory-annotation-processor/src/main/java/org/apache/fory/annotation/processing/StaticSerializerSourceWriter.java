@@ -205,8 +205,10 @@ final class StaticSerializerSourceWriter {
     builder.append("    super(typeResolver, type, typeDef, DESCRIPTORS);\n");
     writeConstructorBody(
         "buildLocalFieldGroups(DESCRIPTORS)",
-        "typeDef != null && !HAS_NESTED_COMPATIBLE_STRUCT_FIELDS && typeDef.getId() == TypeDef.buildTypeDef(typeResolver, type).getId()",
-        "typeDef.readDataAlwaysAdvances()");
+        "typeDef != null && (typeDef.isIdentityOnly() || (!HAS_NESTED_COMPATIBLE_STRUCT_FIELDS && typeDef.getId() == TypeDef.buildTypeDef(typeResolver, type).getId()))",
+        "typeDef.isIdentityOnly() ? "
+            + struct.readDataAlwaysAdvances
+            + " : typeDef.readDataAlwaysAdvances()");
     builder.append("  }\n\n");
   }
 

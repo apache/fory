@@ -37,7 +37,7 @@ func readContextReusesOverflowSchemas() throws {
     let local = try resolver.requireTypeInfo(for: SchemaReuseValue.self)
     func metadata(_ name: String) throws -> TypeMeta {
         try TypeMeta(
-            typeID: TypeId.structType.rawValue, userTypeID: 901,
+            typeID: TypeId.compatibleStruct.rawValue, userTypeID: 901,
             namespace: .empty(specialChar1: ".", specialChar2: "_"),
             typeName: .empty(specialChar1: "$", specialChar2: "_"), registerByName: false,
             fields: [
@@ -47,8 +47,16 @@ func readContextReusesOverflowSchemas() throws {
             ])
     }
     let first = try metadata("first")
-    let firstHash = typeMetaHashFromHeader(try ByteBuffer(bytes: first.encode()).readUInt64())
-    _ = try resolver.cacheTypeInfo(first, forHeaderHash: firstHash, localTypeInfo: local, config: config)
+    let firstBytes = try first.encode()
+    let firstDecoded = try TypeMeta.decode(ByteBuffer(bytes: firstBytes))
+    let firstAdapted = try resolver.adaptWireTypeMeta(firstDecoded, for: local)
+    _ = resolver.storeRemoteCheckedTypeMeta(
+        firstDecoded,
+        owner: local,
+        targetTypeInfo: local,
+        adaptedTypeInfo: firstAdapted,
+        config: config
+    )
     for typed in [false, true] {
         let buffer = ByteBuffer()
         buffer.writeVarUInt32(TypeId.compatibleStruct.rawValue)
@@ -215,7 +223,7 @@ func remoteSchemaLogicalKeyLimitPersists() throws {
             fields = []
         }
         return try TypeMeta(
-            typeID: TypeId.structType.rawValue,
+            typeID: TypeId.compatibleStruct.rawValue,
             userTypeID: userTypeID,
             namespace: .empty(specialChar1: ".", specialChar2: "_"),
             typeName: .empty(specialChar1: "$", specialChar2: "_"),
@@ -230,20 +238,28 @@ func remoteSchemaLogicalKeyLimitPersists() throws {
         let header = try buffer.readUInt64()
         buffer.setCursor(0)
         let decoded = try TypeMeta.decode(buffer)
-        let typeInfo = try resolver.cacheTypeInfo(
+        let headerHash = typeMetaHashFromHeader(header)
+        if let cached = resolver.getCheckedTypeMeta(forHeaderHash: headerHash),
+            let adapted = cached.adaptedTypeInfo(for: localTypeInfo.serializerTypeID)
+        {
+            return (header, adapted)
+        }
+        let adapted = try resolver.adaptWireTypeMeta(decoded, for: localTypeInfo)
+        _ = resolver.storeRemoteCheckedTypeMeta(
             decoded,
-            forHeaderHash: typeMetaHashFromHeader(header),
-            localTypeInfo: localTypeInfo,
+            owner: localTypeInfo,
+            targetTypeInfo: localTypeInfo,
+            adaptedTypeInfo: adapted,
             config: config
         )
-        return (header, typeInfo)
+        return (header, adapted)
     }
 
     func expectUncached(_ typeMeta: TypeMeta) throws {
         let first = try cache(typeMeta)
         let second = try cache(typeMeta)
         #expect(first.typeInfo !== second.typeInfo)
-        #expect(resolver.getTypeInfo(forHeaderHash: typeMetaHashFromHeader(first.header)) == nil)
+        #expect(resolver.getCheckedTypeMeta(forHeaderHash: typeMetaHashFromHeader(first.header)) == nil)
     }
 
     var firstTypeInfo: TypeInfo?

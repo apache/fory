@@ -135,14 +135,14 @@ public static class FieldSkipper
 
     private static object? ReadInlineTypedPayload(ReadContext context)
     {
-        TypeInfo typeInfo = context.TypeResolver.ReadAnyTypeInfo(context);
+        TypeInfo typeInfo = context.TypeResolver.ReadSkipTypeInfo(context);
         context.TypeResolver.SkipAnyValue(typeInfo, context);
         return null;
     }
 
     private static object? ReadInlineTypedPayload(ReadContext context, uint refId)
     {
-        TypeInfo typeInfo = context.TypeResolver.ReadAnyTypeInfo(context);
+        TypeInfo typeInfo = context.TypeResolver.ReadSkipTypeInfo(context);
         return context.TypeResolver.ReadAnyValue(typeInfo, context, refId);
     }
 
@@ -298,6 +298,7 @@ public static class FieldSkipper
             case (uint)TypeId.None:
                 return;
             case (uint)TypeId.Enum:
+            case (uint)TypeId.TypedEnum:
             case (uint)TypeId.NamedEnum:
                 _ = context.Reader.ReadVarUInt32();
                 return;
@@ -350,11 +351,11 @@ public static class FieldSkipper
         TypeInfo? elementTypeInfo = null;
         if (!declared)
         {
-            elementTypeInfo = context.TypeResolver.ReadAnyTypeInfo(context);
+            elementTypeInfo = context.TypeResolver.ReadSkipTypeInfo(context);
         }
         else if (context.Compatible && HasInlineTypeInfo(elementType.TypeId))
         {
-            elementTypeInfo = context.TypeResolver.ReadAnyTypeInfo(context);
+            elementTypeInfo = context.TypeResolver.ReadSkipTypeInfo(context);
         }
 
         bool guardUnbackedItems = elementRefMode == RefMode.None &&
@@ -416,11 +417,11 @@ public static class FieldSkipper
                     TypeInfo? keyTypeInfo = null;
                     if (!keyDeclared)
                     {
-                        keyTypeInfo = context.TypeResolver.ReadAnyTypeInfo(context);
+                        keyTypeInfo = context.TypeResolver.ReadSkipTypeInfo(context);
                     }
                     else if (context.Compatible && HasInlineTypeInfo(keyType.TypeId))
                     {
-                        keyTypeInfo = context.TypeResolver.ReadAnyTypeInfo(context);
+                        keyTypeInfo = context.TypeResolver.ReadSkipTypeInfo(context);
                     }
 
                     SkipValue(context, keyType, trackKeyRef ? RefMode.Tracking : RefMode.None, keyTypeInfo);
@@ -431,11 +432,11 @@ public static class FieldSkipper
                     TypeInfo? valueTypeInfo = null;
                     if (!valueDeclared)
                     {
-                        valueTypeInfo = context.TypeResolver.ReadAnyTypeInfo(context);
+                        valueTypeInfo = context.TypeResolver.ReadSkipTypeInfo(context);
                     }
                     else if (context.Compatible && HasInlineTypeInfo(valueType.TypeId))
                     {
-                        valueTypeInfo = context.TypeResolver.ReadAnyTypeInfo(context);
+                        valueTypeInfo = context.TypeResolver.ReadSkipTypeInfo(context);
                     }
 
                     SkipValue(context, valueType, trackValueRef ? RefMode.Tracking : RefMode.None, valueTypeInfo);
@@ -454,21 +455,21 @@ public static class FieldSkipper
             TypeInfo? keyChunkTypeInfo = null;
             if (!keyDeclared)
             {
-                keyChunkTypeInfo = context.TypeResolver.ReadAnyTypeInfo(context);
+                keyChunkTypeInfo = context.TypeResolver.ReadSkipTypeInfo(context);
             }
             else if (context.Compatible && HasInlineTypeInfo(keyType.TypeId))
             {
-                keyChunkTypeInfo = context.TypeResolver.ReadAnyTypeInfo(context);
+                keyChunkTypeInfo = context.TypeResolver.ReadSkipTypeInfo(context);
             }
 
             TypeInfo? valueChunkTypeInfo = null;
             if (!valueDeclared)
             {
-                valueChunkTypeInfo = context.TypeResolver.ReadAnyTypeInfo(context);
+                valueChunkTypeInfo = context.TypeResolver.ReadSkipTypeInfo(context);
             }
             else if (context.Compatible && HasInlineTypeInfo(valueType.TypeId))
             {
-                valueChunkTypeInfo = context.TypeResolver.ReadAnyTypeInfo(context);
+                valueChunkTypeInfo = context.TypeResolver.ReadSkipTypeInfo(context);
             }
 
             bool guardChunk = !trackKeyRef &&
@@ -504,7 +505,9 @@ public static class FieldSkipper
         }
 
         uint typeId = fieldType.TypeId;
-        return typeId is >= 1 and <= 26 or >= 33 and <= 35 or >= 37 and <= 56;
+        return typeId is >= (uint)TypeId.Bool and <= (uint)TypeId.NamedEnum
+            or >= (uint)TypeId.Union and <= (uint)TypeId.NamedUnion
+            or >= (uint)TypeId.Duration and <= (uint)TypeId.Float64Array;
     }
 
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]

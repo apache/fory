@@ -64,7 +64,6 @@ struct User: Equatable {
 }
 
 let fory = Fory()
-try fory.register(User.self, id: 1)
 
 let input = User(id: 1, name: "Alice")
 let bytes = try fory.serialize(input)
@@ -75,6 +74,11 @@ assert(input == decoded)
 ```bash
 swift run
 ```
+
+Typed deserialization (`try fory.deserialize(bytes, as: User.self)` or `let decoded: User = ...`)
+works without registering types; see
+[type registration](../object-serialization/swift/type-registration.md) when using protocol
+existentials, `Any` reads, or custom serializers.
 
 Swift uses xlang mode. Continue with
 [Swift Object Serialization](../object-serialization/swift/index.md),

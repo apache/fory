@@ -64,7 +64,14 @@ final class PersonSerializer extends Serializer<Person> {
 }
 ```
 
-Register the serializer before you use it:
+Register the serializer before the first root operation on your `Fory` instance. Omit `id:` and `name:` for declared-type serialization (`deserialize<Person>(bytes)`):
+
+```dart
+final fory = Fory();
+fory.registerSerializer(Person, const PersonSerializer());
+```
+
+Pass `id:` or `name:` when the type is used in dynamic `Object?` payloads, polymorphic fields, or untyped cross-peer reads:
 
 ```dart
 final fory = Fory();
@@ -134,7 +141,7 @@ Skipping this step causes back-references to that object to resolve to `null`.
 ## Tips
 
 - Use `context.buffer` for direct byte reads/writes in hot paths.
-- Register the serializer with the same identity (`id` or `name`) on every side.
+- Register the serializer before the first root operation on every side; omit `id:`/`name:` for declared-type reads or pass matching `id:`/`name:` for dynamic or untyped reads.
 
 ## Related Topics
 

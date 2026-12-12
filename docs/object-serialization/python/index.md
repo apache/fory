@@ -49,7 +49,7 @@ license: |
 
 ### Security & Safety
 
-- **Strict mode** prevents deserialization of untrusted types by type registration and checks.
+- **Strict mode** enforces declared-type or registered-type boundaries during deserialization, preventing arbitrary class loading.
 - **Reference tracking** for handling circular references safely
 
 ## Installation
@@ -82,9 +82,9 @@ pip install -e ".[dev]"
 `pyfory` provides `ThreadSafeFory` for thread-safe serialization using a pooled wrapper:
 
 ```python
-import pyfory
 import threading
 from dataclasses import dataclass
+import pyfory
 
 @dataclass
 class Person:
@@ -92,25 +92,26 @@ class Person:
     age: int
 
 # Create a thread-safe xlang Fory instance
-fory = pyfory.ThreadSafeFory(xlang=True, ref=True)
-fory.register(Person)
+fory = pyfory.ThreadSafeFory(xlang=True)
 
 # Use in multiple threads safely
 def serialize_in_thread(thread_id):
     person = Person(name=f"User{thread_id}", age=25 + thread_id)
     data = fory.serialize(person)
-    result = fory.deserialize(data)
+    result = fory.deserialize(data, Person)
     print(f"Thread {thread_id}: {result}")
 
 threads = [threading.Thread(target=serialize_in_thread, args=(i,)) for i in range(10)]
-for t in threads: t.start()
-for t in threads: t.join()
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
 ```
 
 **Key Features:**
 
 - **Instance Pool**: Maintains a pool of `Fory` instances protected by a lock for thread safety
-- **Shared Configuration**: All registrations must be done upfront and are applied to all instances
+- **Shared Configuration**: Any registrations for untyped, polymorphic, or custom types must be done upfront and are applied to all instances
 - **Same API**: Drop-in replacement for `Fory` class with identical methods
 - **Registration Safety**: Prevents registration after first use to ensure consistency
 
@@ -123,21 +124,20 @@ for t in threads: t.join()
 ## Quick Start
 
 ```python
-import pyfory
 from dataclasses import dataclass
+import pyfory
 
 @dataclass
 class Person:
     name: str
-    age: int
+    age: pyfory.Int32
 
 # Create an xlang Fory instance
-fory = pyfory.Fory(xlang=True, ref=True)
-fory.register(Person)
+fory = pyfory.Fory(xlang=True)
 
 person = Person("Alice", 30)
 data = fory.serialize(person)
-result = fory.deserialize(data)
+result = fory.deserialize(data, Person)
 print(result)  # Person(name='Alice', age=30)
 ```
 
@@ -145,7 +145,9 @@ print(result)  # Person(name='Alice', age=30)
 
 Use xlang mode for cross-language payloads and dataclass schemas shared with other Fory implementations. Xlang mode is the default Python wire mode, and Python examples that use it set `xlang=True` explicitly so the mode choice is visible.
 
-Use native mode for Python-only traffic. Native mode is selected with `xlang=False` and owns pickle/cloudpickle-style behavior such as functions, lambdas, classes, methods, `__reduce__`, `__getstate__`, and out-of-band pickle protocol 5 buffers. It is optimized for Python's type system and supports a broader Python object surface than xlang mode, so use it when replacing pickle or cloudpickle. Compatible mode is enabled by default. Set `compatible=False` only when every reader and writer uses the same Python class schema and you want faster serialization and smaller size.
+Use native mode for Python-only traffic. Native mode is selected with `xlang=False` and owns pickle/cloudpickle-style behavior such as functions, lambdas, classes, methods, `__reduce__`, `__getstate__`, and out-of-band pickle protocol 5 buffers. It is optimized for Python's type system and supports a broader Python object surface than xlang mode, so use it when replacing pickle or cloudpickle.
+
+Both modes support declared-type deserialization (`fory.deserialize(data, TargetType)`) without registration for dataclasses, enums, and typed containers with `strict=True` enabled, and both enable compatible mode by default. Set `compatible=False` only when every reader and writer uses the same schema and you want faster serialization and smaller size.
 
 See [Native Serialization](native.md) for Python-only serialization details and [Cross-Language Interoperability](basic-serialization.md#cross-language-interoperability) for Python xlang registration and interoperability rules.
 

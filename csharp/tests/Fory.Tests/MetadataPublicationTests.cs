@@ -171,8 +171,15 @@ public sealed class MetadataPublicationTests
                 byte[] exact = reader.Serialize(new Payload { Count = 37, Message = "correct" });
                 byte[] evolved = writer.Serialize(new ExtendedPayload { Count = 37, Message = "correct", Extra = 99 });
                 Check(reader.Deserialize<Payload>(exact));
-                // Registration between completed roots is supported; no concurrent mutation.
-                reader.Register<ExtendedPayload>("test", "Extra");
+                // Registration is frozen once any root operation starts.
+                try
+                {
+                    reader.Register<ExtendedPayload>("test", "Extra");
+                    throw new Exception("expected post-use registration to fail");
+                }
+                catch (InvalidOperationException)
+                {
+                }
                 Task[] workers = new Task[4];
                 for (int worker = 0; worker < workers.Length; worker++)
                 {
