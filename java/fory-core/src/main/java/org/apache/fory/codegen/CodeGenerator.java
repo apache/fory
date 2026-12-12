@@ -21,6 +21,7 @@ package org.apache.fory.codegen;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -32,6 +33,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 import org.apache.fory.annotation.Internal;
 import org.apache.fory.builder.AccessorHelper;
 import org.apache.fory.builder.Generated;
@@ -77,6 +80,15 @@ public class CodeGenerator {
       new WeakHashMap<>();
   private static final MultiKeyWeakMap<DelayedRef<CodeGenerator>> sharedCodeGenerator2 =
       new MultiKeyWeakMap<>();
+
+  // Guards `blockedCompiles` and the owner and hold count of every compile state. The wait-for
+  // graph is JVM-wide: a thread can hold compile locks of generators for different class loaders.
+  private static final ReentrantLock compileGraphLock = new ReentrantLock();
+  // Signalled whenever a compile state is unlocked.
+  private static final Condition compileStateUnlocked = compileGraphLock.newCondition();
+  // Threads waiting for the lock of a compile state, mapped to that state. With
+  // `CompileState.owner`, this is the wait-for graph of the compile locks.
+  private static final Map<Thread, CompileState> blockedCompiles = new HashMap<>();
 
   // use this package when bean class name starts with java.
   private static final String FALLBACK_PACKAGE = Generated.class.getPackage().getName();
@@ -125,13 +137,14 @@ public class CodeGenerator {
    * @param units compile units
    */
   public ClassLoader compile(CompileUnit... units) {
-    return compile(Arrays.asList(units), compileState -> compileState.lock.lock(), null, null);
+    return compile(Arrays.asList(units), null, null, null);
   }
 
   public ClassLoader compile(List<CompileUnit> units, CompileCallback callback) {
     return compile(units, callback, null, null);
   }
 
+  // A null callback locks the compile state with `lock(CompileState)`.
   private ClassLoader compile(
       List<CompileUnit> units,
       CompileCallback callback,
@@ -154,30 +167,96 @@ public class CodeGenerator {
       parentClassLoader = classLoader;
     }
     CompileState compileState = getCompileState(compileUnits);
-    callback.lock(compileState);
+    if (callback != null) {
+      callback.lock(compileState);
+    } else if (!lock(compileState)) {
+      // Generating a codec compiles the codecs of the classes it refers to, and classes can refer
+      // to each other. The thread holding these units waits for a unit this thread holds, so
+      // waiting here would deadlock. Compile them in this thread too; `defineClasses` keeps the
+      // first definition of each class.
+      return defineClasses(toBytecode(parentClassLoader, compileUnits, directUnit, invocations));
+    }
     Map<String, byte[]> classes;
     if (compileState.finished) {
       classes = compileState.result;
-      compileState.lock.unlock();
+      unlock(compileState, callback);
     } else {
       try {
-        classes =
-            JaninoUtils.toBytecode(parentClassLoader, compileUnits.toArray(new CompileUnit[0]));
-        if (directUnit != null && invocations.length != 0) {
-          String classFile = directUnit.getQualifiedClassName().replace('.', '/') + ".class";
-          byte[] bytecode = classes.get(classFile);
-          if (bytecode == null) {
-            throw new CodegenException("Missing generated direct invocation class " + classFile);
-          }
-          classes.put(classFile, JaninoUtils.installDirectInvocations(bytecode, invocations));
-        }
+        classes = toBytecode(parentClassLoader, compileUnits, directUnit, invocations);
         compileState.result = classes;
         compileState.finished = true;
       } finally {
-        compileState.lock.unlock();
+        unlock(compileState, callback);
       }
     }
     return defineClasses(classes);
+  }
+
+  private static Map<String, byte[]> toBytecode(
+      ClassLoader parentClassLoader,
+      List<CompileUnit> compileUnits,
+      CompileUnit directUnit,
+      JaninoUtils.DirectInvocation[] invocations) {
+    Map<String, byte[]> classes =
+        JaninoUtils.toBytecode(parentClassLoader, compileUnits.toArray(new CompileUnit[0]));
+    if (directUnit != null && invocations.length != 0) {
+      String classFile = directUnit.getQualifiedClassName().replace('.', '/') + ".class";
+      byte[] bytecode = classes.get(classFile);
+      if (bytecode == null) {
+        throw new CodegenException("Missing generated direct invocation class " + classFile);
+      }
+      classes.put(classFile, JaninoUtils.installDirectInvocations(bytecode, invocations));
+    }
+    return classes;
+  }
+
+  /**
+   * Locks {@code state} unless waiting for it would deadlock. Code generation runs while the unit's
+   * lock is held and may compile other units, so a thread can wait for one unit while holding
+   * another. Returns false if the thread holding {@code state} waits, directly or through other
+   * threads, for a unit the current thread holds.
+   */
+  private static boolean lock(CompileState state) {
+    Thread current = Thread.currentThread();
+    compileGraphLock.lock();
+    try {
+      while (!state.lock.tryLock()) {
+        // Follow the owner, the state it waits for, that state's owner, and so on. Every step
+        // after the first passes a blocked thread, so a longer walk is a cycle without this thread.
+        Thread owner = state.owner;
+        for (int i = 0; owner != null && i <= blockedCompiles.size(); i++) {
+          if (owner == current) {
+            return false;
+          }
+          CompileState waitedState = blockedCompiles.get(owner);
+          owner = waitedState == null ? null : waitedState.owner;
+        }
+        blockedCompiles.put(current, state);
+        try {
+          compileStateUnlocked.awaitUninterruptibly();
+        } finally {
+          blockedCompiles.remove(current);
+        }
+      }
+      state.owner = current;
+      state.holdCount++;
+      return true;
+    } finally {
+      compileGraphLock.unlock();
+    }
+  }
+
+  private static void unlock(CompileState state, CompileCallback callback) {
+    compileGraphLock.lock();
+    try {
+      if (callback == null && --state.holdCount == 0) {
+        state.owner = null;
+      }
+      state.lock.unlock();
+      compileStateUnlocked.signalAll();
+    } finally {
+      compileGraphLock.unlock();
+    }
   }
 
   /**
