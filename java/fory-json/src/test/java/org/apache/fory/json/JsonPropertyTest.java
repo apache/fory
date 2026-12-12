@@ -31,26 +31,39 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.text.DecimalFormat;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.apache.fory.json.annotation.JsonProperty;
 import org.apache.fory.json.annotation.JsonProperty.NullHandling;
 import org.apache.fory.json.data.BeanProperties;
+import org.apache.fory.json.data.BeanProperties.AnnotatedOverloadSetterBean;
 import org.apache.fory.json.data.BeanProperties.BooleanBean;
+import org.apache.fory.json.data.BeanProperties.BoxedOverloadSetterBean;
 import org.apache.fory.json.data.BeanProperties.ConflictingTypesBean;
 import org.apache.fory.json.data.BeanProperties.DuplicateGetterBean;
+import org.apache.fory.json.data.BeanProperties.FieldTypedSetterBean;
 import org.apache.fory.json.data.BeanProperties.FinalFieldBean;
+import org.apache.fory.json.data.BeanProperties.GenericOverloadBox;
+import org.apache.fory.json.data.BeanProperties.GenericOverloadSetterBean;
 import org.apache.fory.json.data.BeanProperties.GetterBean;
 import org.apache.fory.json.data.BeanProperties.GetterOnlyBean;
+import org.apache.fory.json.data.BeanProperties.GetterTypedSetterBean;
 import org.apache.fory.json.data.BeanProperties.InheritedChild;
 import org.apache.fory.json.data.BeanProperties.InheritedParent;
 import org.apache.fory.json.data.BeanProperties.InvalidAccessorBean;
 import org.apache.fory.json.data.BeanProperties.MixedBean;
+import org.apache.fory.json.data.BeanProperties.MultiOverloadSetterBean;
+import org.apache.fory.json.data.BeanProperties.ObjectOverloadSetterBean;
+import org.apache.fory.json.data.BeanProperties.OverloadChild;
 import org.apache.fory.json.data.BeanProperties.OverloadedSetterBean;
+import org.apache.fory.json.data.BeanProperties.ReferenceOverloadSetterBean;
 import org.apache.fory.json.data.BeanProperties.SetterBean;
 import org.apache.fory.json.data.BeanProperties.SetterOnlyBean;
+import org.apache.fory.json.data.BeanProperties.UnmatchedSetterBean;
 import org.apache.fory.json.meta.JsonFieldAccessor;
+import org.apache.fory.reflect.TypeRef;
 import org.testng.annotations.Factory;
 import org.testng.annotations.Test;
 
@@ -349,6 +362,75 @@ public class JsonPropertyTest extends ForyJsonTestModels {
         ForyJsonException.class,
         () -> json.fromJson("{\"value\":\"alpha\"}", OverloadedSetterBean.class));
     assertThrows(ForyJsonException.class, () -> json.toJson(new ConflictingTypesBean()));
+  }
+
+  @Test
+  public void overloadedSettersMatchPropertyType() {
+    ForyJson json = newJson();
+    String status = "{\"status\":4}";
+    GetterTypedSetterBean typed = json.fromJson(status, GetterTypedSetterBean.class);
+    assertEquals(typed.getStatus(), 4);
+    assertEquals(json.toJson(typed), status);
+    typed = json.fromJson(status.getBytes(StandardCharsets.UTF_8), GetterTypedSetterBean.class);
+    assertEquals(typed.getStatus(), 4);
+    assertGeneratedWhenSupported(json, GetterTypedSetterBean.class);
+    assertEquals(
+        json.fromJson(status, ObjectOverloadSetterBean.class).getStatus(), 4, "object overload");
+    assertEquals(json.fromJson(status, OverloadChild.class).getStatus(), 4, "child overload");
+    assertEquals(json.toJson(new OverloadChild()), "{\"status\":0}");
+    assertGeneratedWhenSupported(json, OverloadChild.class);
+    // Annotations on an unselected overload still apply to the whole property.
+    AnnotatedOverloadSetterBean annotated =
+        json.fromJson("{\"code\":4}", AnnotatedOverloadSetterBean.class);
+    assertEquals(annotated.getStatus(), 4);
+    assertEquals(json.toJson(annotated), "{\"code\":4}");
+    // Without a getter the write field is the property type source.
+    FieldTypedSetterBean field = json.fromJson("{\"count\":5}", FieldTypedSetterBean.class);
+    assertEquals(FieldTypedSetterBean.count(field), 5);
+    assertEquals(json.toJson(field), "{\"count\":5}");
+    GenericOverloadSetterBean generic =
+        json.fromJson("{\"tags\":[\"a\",\"b\"]}", GenericOverloadSetterBean.class);
+    assertEquals(generic.getTags(), Arrays.asList("a", "b"));
+    assertEquals(json.toJson(generic), "{\"tags\":[\"a\",\"b\"]}");
+    assertEquals(json.fromJson(status, MultiOverloadSetterBean.class).getStatus(), 4, "three");
+  }
+
+  @Test
+  public void overloadedSettersReferenceValues() {
+    ForyJson json = newJson();
+    ReferenceOverloadSetterBean value =
+        json.fromJson("{\"amount\":1.5}", ReferenceOverloadSetterBean.class);
+    assertEquals(value.getAmount().toPlainString(), "1.5");
+    assertEquals(json.toJson(value), "{\"amount\":1.5}");
+    // JSON null must reach the BigDecimal overload, not the String overload.
+    value = json.fromJson("{\"amount\":null}", ReferenceOverloadSetterBean.class);
+    assertEquals(value.getAmount(), null);
+    BoxedOverloadSetterBean boxed = json.fromJson("{\"count\":5}", BoxedOverloadSetterBean.class);
+    assertEquals(boxed.getCount(), Integer.valueOf(5));
+    boxed = json.fromJson("{\"count\":null}", BoxedOverloadSetterBean.class);
+    assertEquals(boxed.getCount(), null);
+    // A type-variable setter must receive JSON null instead of the more specific String overload.
+    TypeRef<GenericOverloadBox<Integer>> intBox = new TypeRef<GenericOverloadBox<Integer>>() {};
+    assertEquals(json.fromJson("{\"value\":5}", intBox).getValue(), Integer.valueOf(5));
+    assertEquals(json.fromJson("{\"value\":null}", intBox).getValue(), null);
+    // This Class-based check covers the raw owner only. The null case above guards the
+    // GenericOverloadBox<Integer> codec: it fails when the setter cast is disabled.
+    assertGeneratedWhenSupported(json, GenericOverloadBox.class);
+    // The null cases above only cover the generated cast when the codec is actually generated.
+    assertGeneratedWhenSupported(json, ReferenceOverloadSetterBean.class);
+    assertGeneratedWhenSupported(json, BoxedOverloadSetterBean.class);
+  }
+
+  @Test
+  public void rejectUnmatchedOverloadedSetters() {
+    ForyJson json = newJson();
+    assertThrows(
+        ForyJsonException.class, () -> json.fromJson("{\"status\":1}", UnmatchedSetterBean.class));
+    assertThrows(ForyJsonException.class, () -> json.toJson(new UnmatchedSetterBean()));
+    // GenericOverloadBox<String> resolves setValue(T) and setValue(String) to the same type.
+    assertThrows(
+        ForyJsonException.class,
+        () -> json.fromJson("{\"value\":\"a\"}", new TypeRef<GenericOverloadBox<String>>() {}));
   }
 
   @Test

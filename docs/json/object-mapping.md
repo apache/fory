@@ -54,6 +54,13 @@ By default, Fory JSON builds one logical property from members with the same Jav
 - public non-static boolean getters named `isX()`;
 - public non-static void setters named `setX(value)`.
 
+A class may overload a setter, such as `setStatus(int)` and `setStatus(HttpStatus)`. Fory JSON reads
+the property through the overload whose parameter type equals the property type: the getter's return
+type or, when there is no getter, the type of the field that writes the property. Annotations on any
+of the overloads still apply to the whole property. If no single overload matches, for example
+because the property has no getter or field, or its writes are ignored, codec creation fails. Kotlin
+and Scala model properties do not support overloaded setters.
+
 Static, transient, synthetic, and `Class<?>` fields are excluded. `getClass()` and accessors whose
 value type is `Class<?>` are also excluded. An annotation placed on an ineligible member is rejected
 instead of being silently ignored.

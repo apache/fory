@@ -148,6 +148,7 @@ final class ObjectCodecBuilder {
     Method anySetter =
         addJsonMethods(
             type,
+            ownerType,
             propertyDiscoveryEnabled,
             record,
             builders,
@@ -1178,6 +1179,7 @@ final class ObjectCodecBuilder {
 
   private static Method addJsonMethods(
       Class<?> type,
+      TypeRef<?> ownerType,
       boolean propertyDiscoveryEnabled,
       boolean record,
       LinkedHashMap<String, FieldBuilder> builders,
@@ -1186,6 +1188,7 @@ final class ObjectCodecBuilder {
       JsonObjectModel objectModel) {
     Method anyGetter = null;
     Method anySetter = null;
+    Map<FieldBuilder, List<Method>> overloadedSetters = null;
     for (Method method : type.getMethods()) {
       // javac copies runtime annotations to generic bridge methods. Those generated methods do not
       // own JSON declarations and processing them would reject an otherwise valid concrete method.
@@ -1244,7 +1247,21 @@ final class ObjectCodecBuilder {
           builder = new FieldBuilder(propertyName, annotations);
           builders.put(propertyName, builder);
         }
-        builder.setReadSetter(type, method);
+        Method previous = builder.readSetter;
+        // A second accepted same-name setter is an overload. getMethods order is unspecified, so
+        // all overloads are collected and resolved only after every getter has been seen.
+        if (builder.setReadSetter(type, method) && previous != null) {
+          if (overloadedSetters == null) {
+            overloadedSetters = new LinkedHashMap<>();
+          }
+          List<Method> setters = overloadedSetters.get(builder);
+          if (setters == null) {
+            setters = new ArrayList<>(2);
+            setters.add(previous);
+            overloadedSetters.put(builder, setters);
+          }
+          setters.add(method);
+        }
       }
     }
     if (anyGetter != null) {
@@ -1258,6 +1275,11 @@ final class ObjectCodecBuilder {
         builders.put(propertyName, builder);
       }
       builder.setAnyGetter(type, anyGetter);
+    }
+    if (overloadedSetters != null) {
+      for (Map.Entry<FieldBuilder, List<Method>> entry : overloadedSetters.entrySet()) {
+        entry.getKey().selectReadSetter(ownerType, entry.getValue());
+      }
     }
     return anySetter;
   }
@@ -1399,7 +1421,15 @@ final class ObjectCodecBuilder {
     addFields(type, true, hasAnyField, builders, annotations, objectModel.nonPropertyFields());
     addObjectModelAccessors(type, builders, annotations, objectModel);
     Method anySetter =
-        addJsonMethods(type, true, false, builders, generatedCodec, annotations, objectModel);
+        addJsonMethods(
+            type,
+            TypeRef.of(type),
+            true,
+            false,
+            builders,
+            generatedCodec,
+            annotations,
+            objectModel);
     if (anySetter != null) {
       throw new ForyJsonException(
           "Singleton JSON model has an effective @JsonAnySetter on " + type.getName());
@@ -3227,9 +3257,14 @@ final class ObjectCodecBuilder {
       objectModelType = type;
     }
 
-    private void setReadSetter(Class<?> type, Method setter) {
+    /**
+     * Merges the setter's annotations into this property and selects it as the read setter. Returns
+     * false when the setter is already selected or cannot be used for reads. Same-name overloads
+     * replace each other here; {@code addJsonMethods} collects them for {@link #selectReadSetter}.
+     */
+    private boolean setReadSetter(Class<?> type, Method setter) {
       if (setter.equals(readSetter)) {
-        return;
+        return false;
       }
       mergeIgnore(setter);
       mergeAnnotation(type, setter);
@@ -3239,13 +3274,66 @@ final class ObjectCodecBuilder {
       mergeCodec(parameter);
       mergeUnwrapped(parameter);
       if (ignoreRead || field != null && !fieldReadAllowed) {
-        return;
-      }
-      if (readSetter != null) {
-        throw new ForyJsonException("Duplicate JSON setter for property " + name);
+        return false;
       }
       readSetter = setter;
       readField = null;
+      return true;
+    }
+
+    /**
+     * Selects the one setter, among all same-name setters of this property, whose parameter type
+     * equals the property's write type. Methods arrive in unspecified {@code getMethods} order, so
+     * this runs only after the getter and field are known. The selected setter is later checked by
+     * {@link #validateTypes}, which requires the read type to equal the write type, so an overload
+     * of any other type could never be accepted. Without a write type, or without exactly one
+     * match, the property stays ambiguous and is rejected.
+     */
+    private void selectReadSetter(TypeRef<?> ownerType, List<Method> overloads) {
+      if (readSetter == null) {
+        // @JsonIgnore on a later overload or its parameter ignores reads for the whole property.
+        return;
+      }
+      if (objectModelType != null) {
+        // Kotlin and Scala models install their own property setter; extra same-name setters stay
+        // rejected rather than competing with it.
+        throw new ForyJsonException(
+            "Duplicate JSON setter for model property " + name + " among " + overloads);
+      }
+      Method selected = matchReadSetter(ownerType, overloads);
+      if (selected == null) {
+        throw new ForyJsonException(
+            "Duplicate JSON setter for property "
+                + name
+                + ": no single overload has the getter or field type among "
+                + overloads);
+      }
+      readSetter = selected;
+    }
+
+    private Method matchReadSetter(TypeRef<?> ownerType, List<Method> overloads) {
+      Type writeType =
+          writeGetter != null
+              ? writeGetter.getGenericReturnType()
+              : writeField == null ? null : writeField.getGenericType();
+      if (writeType == null) {
+        return null;
+      }
+      Type propertyType = ownerType.resolveType(writeType).getType();
+      Method selected = null;
+      for (Method candidate : overloads) {
+        Type parameterType =
+            ownerType.resolveType(candidate.getGenericParameterTypes()[0]).getType();
+        if (parameterType.equals(propertyType)) {
+          if (selected != null) {
+            // Generic owners can resolve two overloads to the same type, e.g. setValue(T) and
+            // setValue(String) on Box<String>; Java rejects that call as ambiguous too.
+            return null;
+          }
+          selected = candidate;
+        }
+      }
+      return selected;
     }
 
     private void restrictObjectModelField(boolean constructorProperty) {
