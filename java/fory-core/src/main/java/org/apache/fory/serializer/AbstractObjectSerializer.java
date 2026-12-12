@@ -19,7 +19,6 @@
 
 package org.apache.fory.serializer;
 
-
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
