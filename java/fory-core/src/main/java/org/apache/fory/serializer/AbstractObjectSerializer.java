@@ -19,7 +19,6 @@
 
 package org.apache.fory.serializer;
 
-import org.apache.fory.platform.GraalvmSupport;
 
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
@@ -111,9 +110,6 @@ public abstract class AbstractObjectSerializer<T> extends Serializer<T> {
     this.isRecord = RecordUtils.isRecord(type);
     this.objectInstantiator = objectInstantiator;
     this.objectGraphMemoryBytes = GraphMemoryEstimates.shallowObjectBytes(type);
-    if (GraalvmSupport.isGraalBuildTime()) {
-      buildFieldsInfo();
-    }
   }
 
   // Keep exception construction and message formatting off the field write success path.
