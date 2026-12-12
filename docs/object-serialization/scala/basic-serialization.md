@@ -206,8 +206,9 @@ During copy, cyclic graphs are supported when the copied root can be allocated
 and registered before cyclic fields are copied, which is the normal-class shape
 used by schema IDL for construction cycles. If a copy starts at an immutable
 constructor-owned value that participates in the cycle, such as a Scala enum
-case or case class, the serializer fails with a clear error because no copied
-identity can be published until construction has completed.
+case, case class, or immutable collection or map, the serializer fails with a
+clear error because no copied identity can be published until construction has
+completed.
 
 ### First round trip
 

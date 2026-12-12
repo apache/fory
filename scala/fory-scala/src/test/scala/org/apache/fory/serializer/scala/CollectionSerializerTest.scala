@@ -162,16 +162,20 @@ class CollectionSerializerTest extends AnyWordSpec with Matchers {
       val mutableMap = scala.collection.mutable.LinkedHashMap.empty[String, AnyRef]
       val immutableList = List[AnyRef](mutableMap)
       mutableMap.put("list", immutableList)
-      intercept[CopyException] {
+      val immutableListFailure = intercept[CopyException] {
         runtime.copy(immutableList)
       }
+      immutableListFailure.getMessage should include("constructor-owned immutable value")
+      immutableListFailure.getMessage should include(immutableList.getClass.getName)
 
       val mutableList = scala.collection.mutable.ListBuffer.empty[AnyRef]
       val immutableMap = Map[String, AnyRef]("list" -> mutableList)
       mutableList += immutableMap
-      intercept[CopyException] {
+      val immutableMapFailure = intercept[CopyException] {
         runtime.copy(immutableMap)
       }
+      immutableMapFailure.getMessage should include("constructor-owned immutable value")
+      immutableMapFailure.getMessage should include(immutableMap.getClass.getName)
     }
   }
 }

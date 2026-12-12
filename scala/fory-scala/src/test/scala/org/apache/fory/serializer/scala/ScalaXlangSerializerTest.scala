@@ -130,21 +130,17 @@ class ScalaXlangSerializerTest extends AnyWordSpec with Matchers {
       copiedCyclic(0) shouldBe theSameInstanceAs(copiedCyclic)
     }
 
-    "fail clearly for immutable collections at the root of mixed cycles" in {
+    "fail clearly for an immutable map at the root of a mixed cycle" in {
       val runtime = fory
-      val mutableMap = scala.collection.mutable.LinkedHashMap.empty[String, AnyRef]
-      val immutableList = List[AnyRef](mutableMap)
-      mutableMap.put("list", immutableList)
-      intercept[CopyException] {
-        runtime.copy(immutableList)
-      }
-
       val mutableList = scala.collection.mutable.ListBuffer.empty[AnyRef]
-      val immutableMap = scala.collection.immutable.Map[String, AnyRef]("list" -> mutableList)
+      val immutableMap =
+        scala.collection.immutable.HashMap[String, AnyRef]("list" -> mutableList)
       mutableList += immutableMap
-      intercept[CopyException] {
+      val failure = intercept[CopyException] {
         runtime.copy(immutableMap)
       }
+      failure.getMessage should include("constructor-owned immutable value")
+      failure.getMessage should include(immutableMap.getClass.getName)
     }
 
     "rebuild declared Scala collection fields" in {
