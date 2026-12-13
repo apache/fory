@@ -25,6 +25,8 @@ import static org.testng.Assert.assertEquals;
 import com.google.common.collect.ImmutableList;
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.URI;
 import java.nio.charset.Charset;
 import java.sql.Time;
@@ -131,6 +133,29 @@ public class ForyCopyTest extends ForyTestBase {
     assertSame(Collections.EMPTY_SET);
     assertSame(Collections.emptySortedSet());
     assertSame(Collections.emptySortedMap());
+  }
+
+  @Test
+  public void testRecordCopyWithPrebuiltFieldInfos() throws Exception {
+    Fory recordFory = builder().withRefCopy(true).withCodegen(false).build();
+    Object serializer = recordFory.getTypeResolver().getSerializer(CopyRecord.class);
+    Field allFieldsField = serializer.getClass().getDeclaredField("allFields");
+    allFieldsField.setAccessible(true);
+    Object fieldInfos = allFieldsField.get(serializer);
+    Method setFieldInfos =
+        AbstractObjectSerializer.class.getDeclaredMethod("setFieldInfos", fieldInfos.getClass());
+    setFieldInfos.setAccessible(true);
+    setFieldInfos.invoke(serializer, fieldInfos);
+
+    List<String> values = new ArrayList<>(Arrays.asList("one", "two"));
+    CopyRecord original = new CopyRecord("record", values);
+    CopyRecord copy = recordFory.copy(original);
+
+    Assert.assertEquals(copy, original);
+    Assert.assertNotSame(copy, original);
+    Assert.assertNotSame(copy.values(), original.values());
+    copy.values().add("three");
+    Assert.assertEquals(original.values().size(), 2);
   }
 
   @Test
@@ -326,6 +351,8 @@ public class ForyCopyTest extends ForyTestBase {
     Assert.assertEquals(obj, newObj);
     Assert.assertNotSame(obj, newObj);
   }
+
+  private record CopyRecord(String name, List<String> values) {}
 
   private static final class ExplodingCopyBean {}
 
