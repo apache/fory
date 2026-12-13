@@ -1101,6 +1101,11 @@ public abstract class AbstractObjectSerializer<T> extends Serializer<T> {
 
   void setFieldInfos(SerializationFieldInfo[] fieldInfos) {
     this.fieldInfos = fieldInfos;
+    setCopyRecordInfo(fieldInfos);
+  }
+
+  private void setCopyRecordInfo(SerializationFieldInfo[] fieldInfos) {
+    setCopyRecordInfo(fieldInfos);
   }
 
   private SerializationFieldInfo[] buildFieldsInfo() {
