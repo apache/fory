@@ -86,6 +86,7 @@ import org.apache.fory.context.ReadContext;
 import org.apache.fory.context.WriteContext;
 import org.apache.fory.exception.ForyException;
 import org.apache.fory.resolver.TypeResolver;
+import org.apache.fory.serializer.AbstractObjectSerializer;
 import org.apache.fory.serializer.EnumSerializerTest;
 import org.apache.fory.serializer.EnumSerializerTest.EnumFoo;
 import org.apache.fory.serializer.Serializer;
