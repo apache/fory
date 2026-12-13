@@ -1105,7 +1105,13 @@ public abstract class AbstractObjectSerializer<T> extends Serializer<T> {
   }
 
   private void setCopyRecordInfo(SerializationFieldInfo[] fieldInfos) {
-    setCopyRecordInfo(fieldInfos);
+    if (isRecord) {
+      List<String> fieldNames =
+          Arrays.stream(fieldInfos)
+              .map(f -> f.fieldAccessor.getField().getName())
+              .collect(Collectors.toList());
+      copyRecordInfo = new RecordInfo(type, fieldNames);
+    }
   }
 
   private SerializationFieldInfo[] buildFieldsInfo() {
@@ -1141,13 +1147,7 @@ public abstract class AbstractObjectSerializer<T> extends Serializer<T> {
         FieldGroups.buildDescriptorGrouper(typeResolver, descriptors, false, null);
     FieldGroups fieldGroups = FieldGroups.buildFieldInfos(typeResolver, descriptorGrouper);
     fieldInfos = fieldGroups.allFields;
-    if (isRecord) {
-      List<String> fieldNames =
-          Arrays.stream(fieldInfos)
-              .map(f -> f.fieldAccessor.getField().getName())
-              .collect(Collectors.toList());
-      copyRecordInfo = new RecordInfo(type, fieldNames);
-    }
+    setCopyRecordInfo(fieldInfos);
     return fieldInfos;
   }
 
