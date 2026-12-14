@@ -28,11 +28,11 @@ import org.apache.fory.serializer.AbstractObjectSerializer;
 import org.testng.Assert;
 import org.testng.annotations.Test;
 
-public class ForyCopyTest extends ForyTestBase {
+public class ForyCopyTest {
 
   @Test
   public void testRecordCopyWithPrebuiltFieldInfos() throws Exception {
-    Fory recordFory = builder().withRefCopy(true).withCodegen(false).build();
+    Fory recordFory = Fory.builder().withRefCopy(true).withCodegen(false).build();
     Object serializer = recordFory.getTypeResolver().getSerializer(CopyRecord.class);
     Field allFieldsField = serializer.getClass().getDeclaredField("allFields");
     allFieldsField.setAccessible(true);
