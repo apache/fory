@@ -22,7 +22,6 @@ package org.apache.fory.codegen;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
-import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
@@ -84,6 +83,7 @@ public class CodeGeneratorTest {
   private static WeakHashMap<ClassLoader, DelayedRef<CodeGenerator>> sharedCodeGenerator;
   private static MultiKeyWeakMap<DelayedRef<CodeGenerator>> sharedCodeGenerator2;
   private static ReentrantLock compileGraphLock;
+  private static Map<CompileState, Object> compileLockOwners;
   private static Map<Thread, CompileState> blockedCompiles;
 
   static {
@@ -100,6 +100,9 @@ public class CodeGeneratorTest {
       Field field4 = CodeGenerator.class.getDeclaredField("blockedCompiles");
       field4.setAccessible(true);
       blockedCompiles = (Map) field4.get(null);
+      Field field5 = CodeGenerator.class.getDeclaredField("compileLockOwners");
+      field5.setAccessible(true);
+      compileLockOwners = (Map) field5.get(null);
     } catch (IllegalAccessException | NoSuchFieldException e) {
       throw new RuntimeException(e);
     }
@@ -461,7 +464,7 @@ public class CodeGeneratorTest {
             "A",
             () -> {
               generator.compile(new CompileUnit(pkg, "A", emptyClassCode(pkg, "A")));
-              ownerAfterNestedCompile.set(compileState(generator, pkg + ".A").owner);
+              ownerAfterNestedCompile.set(compileLockOwner(compileState(generator, pkg + ".A")));
               return emptyClassCode(pkg, "A");
             });
     assertLoads(generator.compile(unit), generator, pkg + ".A");
@@ -478,16 +481,23 @@ public class CodeGeneratorTest {
         ReflectionUtils.getObjectFieldValue(generator, "parallelCompileState");
   }
 
-  /** Compile states must not keep threads once compilation is done. */
-  private static void assertNoCompileLockOwner(CodeGenerator generator) {
-    for (CompileState state : compileStates(generator).values()) {
-      assertNull(state.owner);
-      assertEquals(state.holdCount, 0);
-    }
+  private static Thread compileLockOwner(CompileState state) {
     compileGraphLock.lock();
     try {
-      for (CompileState waited : blockedCompiles.values()) {
-        assertFalse(compileStates(generator).containsValue(waited));
+      Object owner = compileLockOwners.get(state);
+      return owner == null ? null : (Thread) ReflectionUtils.getObjectFieldValue(owner, "thread");
+    } finally {
+      compileGraphLock.unlock();
+    }
+  }
+
+  /** No thread may stay recorded as holding or waiting for a compile lock after compiling. */
+  private static void assertNoCompileLockOwner(CodeGenerator generator) {
+    compileGraphLock.lock();
+    try {
+      for (CompileState state : compileStates(generator).values()) {
+        assertFalse(compileLockOwners.containsKey(state));
+        assertFalse(blockedCompiles.containsValue(state));
       }
     } finally {
       compileGraphLock.unlock();

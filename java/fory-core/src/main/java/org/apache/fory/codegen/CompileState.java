@@ -31,10 +31,6 @@ public class CompileState {
   public final Lock lock;
   public boolean finished;
   public Map<String, byte[]> result;
-  // Thread holding `lock` through `CodeGenerator.compile`, and its hold count. Guarded by
-  // `CodeGenerator.compileGraphLock`.
-  Thread owner;
-  int holdCount;
 
   public CompileState() {
     this.lock = new ReentrantLock();

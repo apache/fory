@@ -23,6 +23,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.StringJoiner;
@@ -81,13 +82,16 @@ public class CodeGenerator {
   private static final MultiKeyWeakMap<DelayedRef<CodeGenerator>> sharedCodeGenerator2 =
       new MultiKeyWeakMap<>();
 
-  // Guards `blockedCompiles` and the owner and hold count of every compile state. The wait-for
-  // graph is JVM-wide: a thread can hold compile locks of generators for different class loaders.
+  // Guards `compileLockOwners` and `blockedCompiles`. The wait-for graph is JVM-wide: a thread can
+  // hold compile locks of generators for different class loaders.
   private static final ReentrantLock compileGraphLock = new ReentrantLock();
   // Signalled whenever a compile state is unlocked.
   private static final Condition compileStateUnlocked = compileGraphLock.newCondition();
+  // Compile states locked through `lock(CompileState)`, mapped to the thread holding them.
+  private static final Map<CompileState, CompileLockOwner> compileLockOwners =
+      new IdentityHashMap<>();
   // Threads waiting for the lock of a compile state, mapped to that state. With
-  // `CompileState.owner`, this is the wait-for graph of the compile locks.
+  // `compileLockOwners`, this is the wait-for graph of the compile locks.
   private static final Map<Thread, CompileState> blockedCompiles = new HashMap<>();
 
   // use this package when bean class name starts with java.
@@ -223,13 +227,13 @@ public class CodeGenerator {
       while (!state.lock.tryLock()) {
         // Follow the owner, the state it waits for, that state's owner, and so on. Every step
         // after the first passes a blocked thread, so a longer walk is a cycle without this thread.
-        Thread owner = state.owner;
+        CompileLockOwner owner = compileLockOwners.get(state);
         for (int i = 0; owner != null && i <= blockedCompiles.size(); i++) {
-          if (owner == current) {
+          if (owner.thread == current) {
             return false;
           }
-          CompileState waitedState = blockedCompiles.get(owner);
-          owner = waitedState == null ? null : waitedState.owner;
+          CompileState waitedState = blockedCompiles.get(owner.thread);
+          owner = waitedState == null ? null : compileLockOwners.get(waitedState);
         }
         blockedCompiles.put(current, state);
         try {
@@ -238,8 +242,12 @@ public class CodeGenerator {
           blockedCompiles.remove(current);
         }
       }
-      state.owner = current;
-      state.holdCount++;
+      CompileLockOwner owner = compileLockOwners.get(state);
+      if (owner == null) {
+        compileLockOwners.put(state, new CompileLockOwner(current));
+      } else {
+        owner.holdCount++;
+      }
       return true;
     } finally {
       compileGraphLock.unlock();
@@ -249,13 +257,22 @@ public class CodeGenerator {
   private static void unlock(CompileState state, CompileCallback callback) {
     compileGraphLock.lock();
     try {
-      if (callback == null && --state.holdCount == 0) {
-        state.owner = null;
+      if (callback == null && --compileLockOwners.get(state).holdCount == 0) {
+        compileLockOwners.remove(state);
       }
       state.lock.unlock();
       compileStateUnlocked.signalAll();
     } finally {
       compileGraphLock.unlock();
+    }
+  }
+
+  private static final class CompileLockOwner {
+    final Thread thread;
+    int holdCount = 1;
+
+    CompileLockOwner(Thread thread) {
+      this.thread = thread;
     }
   }
 
