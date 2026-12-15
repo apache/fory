@@ -19,7 +19,10 @@
 
 #include "fory/serialization/fory.h"
 #include "gtest/gtest.h"
+#include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -191,4 +194,98 @@ TEST(VariantSerializerTest, SkipInCompatibleMode) {
   ASSERT_EQ(read_result.value().id, 42);
   ASSERT_EQ(read_result.value().field1.index(), 1);
   ASSERT_EQ(std::get<1>(read_result.value().field1), "hello");
+}
+
+namespace {
+struct XlangUnionCppStruct {
+  using UnionType = std::variant<std::string, int64_t>;
+  UnionType union_;
+
+  const UnionType &get_union() const { return union_; }
+  void set_union(UnionType value) { union_ = std::move(value); }
+
+  bool operator==(const XlangUnionCppStruct &other) const {
+    return union_ == other.union_;
+  }
+  FORY_STRUCT(XlangUnionCppStruct, FORY_PROPERTY(union, get_union, set_union));
+};
+
+// Simulates Java's StructWithUnion2 where the Union2 field is nullable
+// by default.
+struct XlangUnionNullablePeerStruct {
+  using UnionType = std::optional<std::variant<std::string, int64_t>>;
+  UnionType union_;
+
+  const UnionType &get_union() const { return union_; }
+  void set_union(UnionType value) { union_ = std::move(value); }
+
+  bool operator==(const XlangUnionNullablePeerStruct &other) const {
+    return union_ == other.union_;
+  }
+  FORY_STRUCT(XlangUnionNullablePeerStruct,
+              FORY_PROPERTY(union, get_union, set_union));
+};
+} // namespace
+
+TEST(VariantSerializerTest, XlangCompatibleStructWithUnionProperty) {
+  auto fory_cpp = Fory::builder().xlang(true).compatible(true).build();
+  ASSERT_TRUE(fory_cpp.register_struct<XlangUnionCppStruct>(301).ok());
+
+  auto fory_peer = Fory::builder().xlang(true).compatible(true).build();
+  ASSERT_TRUE(
+      fory_peer.register_struct<XlangUnionNullablePeerStruct>(301).ok());
+
+  XlangUnionCppStruct expected1;
+  expected1.union_ = std::string("hello");
+  XlangUnionCppStruct expected2;
+  expected2.union_ = static_cast<int64_t>(42);
+
+  // 1. Nullable peer (like Java) -> non-nullable C++ struct
+  XlangUnionNullablePeerStruct peer1;
+  peer1.union_ = std::variant<std::string, int64_t>(std::string("hello"));
+  XlangUnionNullablePeerStruct peer2;
+  peer2.union_ = std::variant<std::string, int64_t>(static_cast<int64_t>(42));
+
+  auto bytes1 = fory_peer.serialize(peer1);
+  ASSERT_TRUE(bytes1.ok()) << bytes1.error().to_string();
+  auto decoded1 = fory_cpp.deserialize<XlangUnionCppStruct>(bytes1.value());
+  ASSERT_TRUE(decoded1.ok()) << decoded1.error().to_string();
+  ASSERT_EQ(decoded1.value().union_.index(), 0u);
+  EXPECT_EQ(decoded1.value(), expected1);
+
+  auto bytes2 = fory_peer.serialize(peer2);
+  ASSERT_TRUE(bytes2.ok()) << bytes2.error().to_string();
+  auto decoded2 = fory_cpp.deserialize<XlangUnionCppStruct>(bytes2.value());
+  ASSERT_TRUE(decoded2.ok()) << decoded2.error().to_string();
+  ASSERT_EQ(decoded2.value().union_.index(), 1u);
+  EXPECT_EQ(decoded2.value(), expected2);
+
+  // 2. Nullable peer null value -> non-nullable C++ struct keeps default value
+  XlangUnionNullablePeerStruct peer_null;
+  auto bytes_null = fory_peer.serialize(peer_null);
+  ASSERT_TRUE(bytes_null.ok()) << bytes_null.error().to_string();
+  auto decoded_null =
+      fory_cpp.deserialize<XlangUnionCppStruct>(bytes_null.value());
+  ASSERT_TRUE(decoded_null.ok()) << decoded_null.error().to_string();
+  ASSERT_EQ(decoded_null.value().union_.index(), 0u);
+  EXPECT_EQ(decoded_null.value(), XlangUnionCppStruct{});
+
+  // 3. Non-nullable C++ struct -> nullable peer (like Java)
+  auto back1 = fory_cpp.serialize(decoded1.value());
+  ASSERT_TRUE(back1.ok()) << back1.error().to_string();
+  auto peer_back1 =
+      fory_peer.deserialize<XlangUnionNullablePeerStruct>(back1.value());
+  ASSERT_TRUE(peer_back1.ok()) << peer_back1.error().to_string();
+  ASSERT_TRUE(peer_back1.value().union_.has_value());
+  ASSERT_EQ(peer_back1.value().union_->index(), 0u);
+  EXPECT_EQ(peer_back1.value(), peer1);
+
+  auto back2 = fory_cpp.serialize(decoded2.value());
+  ASSERT_TRUE(back2.ok()) << back2.error().to_string();
+  auto peer_back2 =
+      fory_peer.deserialize<XlangUnionNullablePeerStruct>(back2.value());
+  ASSERT_TRUE(peer_back2.ok()) << peer_back2.error().to_string();
+  ASSERT_TRUE(peer_back2.value().union_.has_value());
+  ASSERT_EQ(peer_back2.value().union_->index(), 1u);
+  EXPECT_EQ(peer_back2.value(), peer2);
 }
