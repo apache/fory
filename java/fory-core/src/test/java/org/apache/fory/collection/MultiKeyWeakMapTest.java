@@ -102,9 +102,9 @@ public class MultiKeyWeakMapTest {
       thread.start();
       work.get();
       thread.join();
-      Class<?> type = loader.loadClass(MultiKeyWeakMap.class.getName());
-      type.getMethod("shutdownCleaner").invoke(null);
-      type.getMethod("shutdownCleaner").invoke(null);
+      Class<?> type = loader.loadClass("org.apache.fory.Fory");
+      type.getMethod("shutdownClassLoaderResources").invoke(null);
+      type.getMethod("shutdownClassLoaderResources").invoke(null);
       return new WeakReference<>(loader, queue);
     }
   }
