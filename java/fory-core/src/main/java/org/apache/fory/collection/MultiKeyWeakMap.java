@@ -28,7 +28,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.fory.platform.GraalvmSupport;
@@ -43,7 +42,8 @@ import org.apache.fory.platform.GraalvmSupport;
  */
 public class MultiKeyWeakMap<T> {
   private static final Set<KeyReference> REFERENCES = ConcurrentHashMap.newKeySet();
-  private static final AtomicBoolean CLEANER_STARTED = new AtomicBoolean(false);
+  private static Thread cleanerThread;
+  private static boolean cleanerShutdown;
   private static volatile ReferenceQueue<Object> referenceQueue;
   private final Map<Object, T> map;
 
@@ -84,19 +84,34 @@ public class MultiKeyWeakMap<T> {
       synchronized (MultiKeyWeakMap.class) {
         queue = referenceQueue;
         if (queue == null) {
+          if (cleanerShutdown) {
+            throw new IllegalStateException("MultiKeyWeakMap cleaner has been shut down");
+          }
           queue = new ReferenceQueue<>();
+          cleanerThread = startCleaner(queue);
           referenceQueue = queue;
-          startCleaner(queue);
         }
       }
     }
     return queue;
   }
 
-  private static void startCleaner(ReferenceQueue<Object> queue) {
-    if (!CLEANER_STARTED.compareAndSet(false, true)) {
-      return;
+  /**
+   * Requests shutdown of the background weak-key cleaner for this copy of Fory.
+   *
+   * <p>A host should call this only after all users of this copy of Fory have stopped, immediately
+   * before releasing its defining class loader. Shutdown is permanent and idempotent.
+   */
+  public static synchronized void shutdownCleaner() {
+    cleanerShutdown = true;
+    referenceQueue = null;
+    if (cleanerThread != null) {
+      cleanerThread.interrupt();
+      cleanerThread = null;
     }
+  }
+
+  private static Thread startCleaner(ReferenceQueue<Object> queue) {
     Thread cleaner =
         new Thread(
             () -> {
@@ -113,6 +128,7 @@ public class MultiKeyWeakMap<T> {
             "fory-multi-key-weak-map-cleaner");
     cleaner.setDaemon(true);
     cleaner.start();
+    return cleaner;
   }
 
   private interface KeyReference {}
