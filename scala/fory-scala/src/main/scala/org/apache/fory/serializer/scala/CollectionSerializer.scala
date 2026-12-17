@@ -19,6 +19,7 @@
 
 package org.apache.fory.serializer.scala
 
+import org.apache.fory.context.CopyContext
 import org.apache.fory.context.ReadContext
 import org.apache.fory.context.WriteContext
 import org.apache.fory.resolver.TypeResolver
@@ -82,6 +83,25 @@ abstract class AbstractScalaCollectionSerializer[A, T <: Iterable[A]](
   override def onCollectionRead(collection: util.Collection[_]): T = {
     collection.asInstanceOf[JavaCollectionBuilder[A, T]].builder.result()
   }
+
+  override def copy(copyContext: CopyContext, value: T): T = {
+    ScalaCollectionCopy.copyIterable(
+      copyContext,
+      value,
+      isImmutable,
+      (collection, _) => newCopyBuilder(collection),
+      (collection, size) => newMutableCopy(collection, size))
+  }
+
+  protected def newCopyBuilder(value: T): mutable.Builder[A, T] =
+    value.iterableFactory.newBuilder[A].asInstanceOf[mutable.Builder[A, T]]
+
+  private def newMutableCopy(value: T, numElements: Int): scala.collection.Iterable[A] = {
+    val builder = newCopyBuilder(value)
+    builder.sizeHint(numElements)
+    builder.result()
+  }
+
 }
 
 /**
@@ -171,6 +191,12 @@ class ScalaSortedSetSerializer[A, T <: scala.collection.SortedSet[A]](
     typeResolver: TypeResolver,
     cls: Class[T])
   extends AbstractScalaCollectionSerializer[A, T](typeResolver, cls) {
+  override protected def newCopyBuilder(value: T): mutable.Builder[A, T] = {
+    val factory = value.sortedIterableFactory.evidenceIterableFactory[Any](
+      value.ordering.asInstanceOf[Ordering[Any]])
+    factory.newBuilder.asInstanceOf[mutable.Builder[A, T]]
+  }
+
   override def onCollectionWrite(
       writeContext: WriteContext,
       value: T): util.Collection[_] = {

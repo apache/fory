@@ -20,6 +20,7 @@
 package org.apache.fory.serializer.scala
 
 import org.apache.fory.Fory
+import org.apache.fory.exception.CopyException
 import org.apache.fory.exception.InsecureException
 import org.apache.fory.scala.ForyScala
 import org.scalatest.matchers.should.Matchers
@@ -127,6 +128,19 @@ class ScalaXlangSerializerTest extends AnyWordSpec with Matchers {
       copiedIntArraySeq.getClass shouldBe intArraySeq.getClass
       copiedCyclic should not be theSameInstanceAs(cyclic)
       copiedCyclic(0) shouldBe theSameInstanceAs(copiedCyclic)
+    }
+
+    "fail clearly for an immutable map at the root of a mixed cycle" in {
+      val runtime = fory
+      val mutableList = scala.collection.mutable.ListBuffer.empty[AnyRef]
+      val immutableMap =
+        scala.collection.immutable.HashMap[String, AnyRef]("list" -> mutableList)
+      mutableList += immutableMap
+      val failure = intercept[CopyException] {
+        runtime.copy(immutableMap)
+      }
+      failure.getMessage should include("constructor-owned immutable value")
+      failure.getMessage should include(immutableMap.getClass.getName)
     }
 
     "rebuild declared Scala collection fields" in {
