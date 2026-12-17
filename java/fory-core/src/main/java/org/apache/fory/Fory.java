@@ -28,6 +28,7 @@ import java.util.function.Function;
 import javax.annotation.concurrent.NotThreadSafe;
 import org.apache.fory.annotation.Internal;
 import org.apache.fory.builder.JITContext;
+import org.apache.fory.collection.MultiKeyWeakMap;
 import org.apache.fory.config.Config;
 import org.apache.fory.config.ForyBuilder;
 import org.apache.fory.context.CopyContext;
@@ -869,6 +870,16 @@ public final class Fory implements BaseFory {
 
   public Config getConfig() {
     return config;
+  }
+
+  /**
+   * Requests shutdown of the shared weak-key cache cleaner for this defining class loader.
+   *
+   * <p>Call this only when retiring the class loader, after all its Fory users have stopped. This
+   * operation is permanent and idempotent and does not wait for the cleaner to exit.
+   */
+  public static void shutdownClassLoaderResources() {
+    MultiKeyWeakMap.shutdownCleaner();
   }
 
   public static ForyBuilder builder() {

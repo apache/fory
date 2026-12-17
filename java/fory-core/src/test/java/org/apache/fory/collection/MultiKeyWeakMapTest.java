@@ -20,11 +20,17 @@
 package org.apache.fory.collection;
 
 import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.util.Set;
+import java.util.concurrent.FutureTask;
 import org.apache.fory.logging.Logger;
 import org.apache.fory.logging.LoggerFactory;
 import org.apache.fory.platform.internal._JDKAccess;
+import org.testng.Assert;
 import org.testng.SkipException;
 import org.testng.annotations.Test;
 
@@ -58,6 +64,48 @@ public class MultiKeyWeakMapTest {
       Thread.sleep(10);
       System.gc();
       LOG.info("wait object gc, references: {}", references);
+    }
+  }
+
+  @Test(timeOut = 15000)
+  public void testReleasedClassLoaderCanBeCollected() throws Exception {
+    if (_JDKAccess.IS_OPEN_J9) {
+      throw new SkipException("OpenJ9 unsupported");
+    }
+    ReferenceQueue<ClassLoader> queue = new ReferenceQueue<>();
+    WeakReference<ClassLoader> loader = useMapFromIsolatedLoader(queue);
+    for (int i = 0; i < 50; i++) {
+      System.gc();
+      if (queue.remove(100) == loader) {
+        return;
+      }
+    }
+    Assert.fail("A released loader remains reachable after using MultiKeyWeakMap");
+  }
+
+  private static WeakReference<ClassLoader> useMapFromIsolatedLoader(
+      ReferenceQueue<ClassLoader> queue) throws Exception {
+    URL location = MultiKeyWeakMap.class.getProtectionDomain().getCodeSource().getLocation();
+    ClassLoader parent = ClassLoader.getSystemClassLoader().getParent();
+    try (URLClassLoader loader = new URLClassLoader(new URL[] {location}, parent)) {
+      FutureTask<Void> work =
+          new FutureTask<>(
+              () -> {
+                Class<?> type = loader.loadClass(MultiKeyWeakMap.class.getName());
+                Object map = type.getConstructor().newInstance();
+                type.getMethod("put", Object[].class, Object.class)
+                    .invoke(map, new Object[] {new Object[] {new Object()}, true});
+                return null;
+              });
+      Thread thread = new Thread(work);
+      thread.setContextClassLoader(loader);
+      thread.start();
+      work.get();
+      thread.join();
+      Class<?> type = loader.loadClass("org.apache.fory.Fory");
+      type.getMethod("shutdownClassLoaderResources").invoke(null);
+      type.getMethod("shutdownClassLoaderResources").invoke(null);
+      return new WeakReference<>(loader, queue);
     }
   }
 }
