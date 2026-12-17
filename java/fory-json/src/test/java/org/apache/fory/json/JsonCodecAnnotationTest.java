@@ -20,9 +20,12 @@
 package org.apache.fory.json;
 
 import static org.testng.Assert.assertEquals;
+import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.expectThrows;
 import static org.testng.Assert.fail;
 
+import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -42,6 +45,7 @@ import org.apache.fory.json.annotation.JsonCodec;
 import org.apache.fory.json.annotation.JsonCreator;
 import org.apache.fory.json.annotation.JsonIgnore;
 import org.apache.fory.json.annotation.JsonProperty;
+import org.apache.fory.json.codec.AbstractJsonValueCodec;
 import org.apache.fory.json.codec.JsonValueCodec;
 import org.apache.fory.json.codec.MapKeyCodec;
 import org.apache.fory.json.reader.JsonReader;
@@ -52,6 +56,8 @@ import org.apache.fory.json.writer.JsonWriter;
 import org.apache.fory.json.writer.StringJsonWriter;
 import org.apache.fory.json.writer.Utf8JsonWriter;
 import org.apache.fory.platform.JdkVersion;
+import org.apache.fory.reflect.TypeRef;
+import org.testng.Assert.ThrowingRunnable;
 import org.testng.SkipException;
 import org.testng.annotations.Factory;
 import org.testng.annotations.Test;
@@ -78,6 +84,76 @@ public class JsonCodecAnnotationTest extends ForyJsonTestModels {
     assertEquals(
         json.fromJson(expected.getBytes(StandardCharsets.UTF_8), RepresentationModel.class).value,
         "utf8:x");
+  }
+
+  @Test
+  public void codecFailure() {
+    ForyJson json = newJson();
+    assertCodecFailure(json, Amount.class, "\"x\"");
+    assertCodecFailure(json, Amount.class, "\"é\"");
+    assertCodecFailure(json, Amount.class, "\"你\"");
+    assertCodecFailure(json, AmountHolder.class, "{\"amount\":\"x\"}");
+    assertCodecFailure(json, AmountHolder.class, "{\"amount\":\"你\"}");
+    assertGeneratedWhenSupported(json, AmountHolder.class);
+    for (String text :
+        new String[] {"{\"amount\":\"fory\"}", "{\"amount\":\"fory\",\"x\":\"你\"}"}) {
+      for (ThrowingRunnable read : reads(json, AmountHolder.class, text)) {
+        assertSame(expectThrows(ForyJsonException.class, read), AmountCodec.FORY_FAILURE);
+      }
+    }
+    for (String text :
+        new String[] {"{\"amount\":\"error\"}", "{\"amount\":\"error\",\"x\":\"你\"}"}) {
+      for (ThrowingRunnable read : reads(json, AmountHolder.class, text)) {
+        assertSame(expectThrows(AmountCodecError.class, read), AmountCodec.ERROR);
+      }
+    }
+    for (String text :
+        new String[] {
+          "{\"amount\":\"undescribable\"}", "{\"amount\":\"undescribable\",\"x\":\"你\"}"
+        }) {
+      for (ThrowingRunnable read : reads(json, AmountHolder.class, text)) {
+        ForyJsonException e = expectThrows(ForyJsonException.class, read);
+        assertSame(e.getCause(), AmountCodec.UNDESCRIBABLE);
+        assertTrue(e.getMessage().contains("JSON position"), e.getMessage());
+        assertTrue(e.getMessage().contains(UndescribableFailure.class.getName()), e.getMessage());
+      }
+    }
+    assertEquals(json.fromJson("{\"amount\":\"12\"}", AmountHolder.class).amount.cents, 12L);
+  }
+
+  private static void assertCodecFailure(ForyJson json, Class<?> type, String text) {
+    for (ThrowingRunnable read : reads(json, type, text)) {
+      ForyJsonException e = expectThrows(ForyJsonException.class, read);
+      assertTrue(e.getCause() instanceof NumberFormatException, String.valueOf(e.getCause()));
+      assertTrue(e.getMessage().contains("JSON position"), e.getMessage());
+    }
+  }
+
+  private static ThrowingRunnable[] reads(ForyJson json, Class<?> type, String text) {
+    byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+    return new ThrowingRunnable[] {
+      () -> json.fromJson(text, type),
+      () -> json.fromJson(text, TypeRef.of(type)),
+      () -> json.fromJson(bytes, type),
+      () -> json.fromJson(bytes, TypeRef.of(type)),
+      () -> json.fromJson(bytes, 0, bytes.length, type),
+      () -> json.fromJson(new ByteArrayInputStream(bytes), type)
+    };
+  }
+
+  @Test
+  public void creatorAndAnySetterWrapForyFailures() {
+    ForyJson json = newJson();
+    String text = "{\"amount\":\"fory\"}";
+    assertGeneratedWhenSupported(json, FailingCreator.class);
+    assertGeneratedWhenSupported(json, FailingAnySetter.class);
+    for (Class<?> type : new Class<?>[] {FailingCreator.class, FailingAnySetter.class}) {
+      for (ThrowingRunnable read : reads(json, type, text)) {
+        ForyJsonException e = expectThrows(ForyJsonException.class, read);
+        assertTrue(e != AmountCodec.FORY_FAILURE, type.getName());
+        assertSame(e.getCause(), AmountCodec.FORY_FAILURE);
+      }
+    }
   }
 
   @Test
@@ -1487,4 +1563,78 @@ public class JsonCodecAnnotationTest extends ForyJsonTestModels {
 
   @JsonCodec(elementCodec = AStringCodec.class)
   public static class InvalidTypeDeclaration {}
+
+  @JsonCodec(AmountCodec.class)
+  public static final class Amount {
+    final long cents;
+
+    Amount(long cents) {
+      this.cents = cents;
+    }
+  }
+
+  public static class AmountHolder {
+    public Amount amount;
+  }
+
+  public static final class AmountCodecError extends Error {}
+
+  public static final class UndescribableFailure extends RuntimeException {
+    @Override
+    public String getMessage() {
+      throw new IllegalStateException("getMessage must not be called");
+    }
+
+    @Override
+    public String toString() {
+      throw new IllegalStateException("toString must not be called");
+    }
+  }
+
+  public static class FailingCreator {
+    public final String amount;
+
+    @JsonCreator
+    public FailingCreator(@JsonProperty("amount") String amount) {
+      if (amount.equals("fory")) {
+        throw AmountCodec.FORY_FAILURE;
+      }
+      this.amount = amount;
+    }
+  }
+
+  public static class FailingAnySetter {
+    @JsonAnySetter
+    public void put(String key, String value) {
+      if (value.equals("fory")) {
+        throw AmountCodec.FORY_FAILURE;
+      }
+    }
+  }
+
+  public static class AmountCodec extends AbstractJsonValueCodec<Amount> {
+    static final ForyJsonException FORY_FAILURE = new ForyJsonException("invalid amount");
+    static final AmountCodecError ERROR = new AmountCodecError();
+    static final UndescribableFailure UNDESCRIBABLE = new UndescribableFailure();
+
+    @Override
+    public void write(JsonWriter writer, Amount value) {
+      writer.writeString(Long.toString(value.cents));
+    }
+
+    @Override
+    public Amount read(JsonReader reader) {
+      String text = reader.readString();
+      if (text.equals("fory")) {
+        throw FORY_FAILURE;
+      }
+      if (text.equals("error")) {
+        throw ERROR;
+      }
+      if (text.equals("undescribable")) {
+        throw UNDESCRIBABLE;
+      }
+      return new Amount(Long.parseLong(text));
+    }
+  }
 }

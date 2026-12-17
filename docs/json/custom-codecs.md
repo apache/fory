@@ -148,6 +148,15 @@ representation, such as `MoneyCodec` above, does not reserve graph memory. Compl
 perform their own application validation; Fory JSON does not wrap a complete custom representation
 with the target type's `JsonValidator` methods.
 
+A codec can reject a malformed value by throwing any unchecked exception. When that exception
+reaches the root value read of `fromJson`, Fory JSON reports it as a `ForyJsonException` that keeps
+it as the cause and names the JSON position, so callers can handle the failure through
+`ForyException`. A `ForyException` or an `Error` that reaches that boundary propagates unchanged.
+Fory JSON can wrap an exception before it reaches the root value read, for example when a
+`@JsonCreator` or `@JsonAnySetter` method throws it; that wrapper is also a `ForyJsonException`
+with the original exception as its cause. Exceptions thrown while writing, or inside an operation
+passed to `ForyJson.readUtf8`, keep their own type.
+
 Registering a custom codec for a `JsonSubTypes` base replaces that base's subtype annotation.
 Registering one for a listed subtype is supported by the two wrapper inclusions but not by inline
 property inclusion.
