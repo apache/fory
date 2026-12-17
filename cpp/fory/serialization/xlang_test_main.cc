@@ -38,6 +38,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 using ::fory::Buffer;
@@ -235,6 +236,19 @@ struct StructWithList {
     return items == other.items;
   }
   FORY_STRUCT(StructWithList, items);
+};
+
+struct StructWithUnion2 {
+  using UnionType = std::variant<std::string, int64_t>;
+  UnionType union_;
+
+  const UnionType &get_union() const { return union_; }
+  void set_union(UnionType value) { union_ = std::move(value); }
+
+  bool operator==(const StructWithUnion2 &other) const {
+    return union_ == other.union_;
+  }
+  FORY_STRUCT(StructWithUnion2, FORY_PROPERTY(union, get_union, set_union));
 };
 
 struct StructWithMap {
@@ -962,6 +976,7 @@ void run_test_integer(const std::string &data_file);
 void run_test_item(const std::string &data_file);
 void run_test_color(const std::string &data_file);
 void run_test_struct_with_list(const std::string &data_file);
+void run_test_union_xlang(const std::string &data_file);
 void run_test_struct_with_map(const std::string &data_file);
 void run_test_skip_id_custom(const std::string &data_file);
 void run_test_skip_name_custom(const std::string &data_file);
@@ -1066,6 +1081,8 @@ int main(int argc, char **argv) {
       run_test_color(data_file);
     } else if (case_name == "test_struct_with_list") {
       run_test_struct_with_list(data_file);
+    } else if (case_name == "test_union_xlang") {
+      run_test_union_xlang(data_file);
     } else if (case_name == "test_struct_with_map") {
       run_test_struct_with_map(data_file);
     } else if (case_name == "test_skip_id_custom") {
@@ -1902,6 +1919,36 @@ void run_test_struct_with_list(const std::string &data_file) {
   std::vector<uint8_t> out;
   append_serialized(fory, expected1, out);
   append_serialized(fory, expected2, out);
+  write_file(data_file, out);
+}
+
+void run_test_union_xlang(const std::string &data_file) {
+  auto bytes = read_file(data_file);
+  auto fory = build_fory(true, true);
+  ensure_ok(fory.register_struct<StructWithUnion2>(301),
+            "register StructWithUnion2");
+
+  Buffer buffer = make_buffer(bytes);
+
+  StructWithUnion2 expected1;
+  expected1.union_ = std::string("hello");
+
+  StructWithUnion2 expected2;
+  expected2.union_ = static_cast<int64_t>(42);
+
+  StructWithUnion2 struct1 = read_next<StructWithUnion2>(fory, buffer);
+  if (!(struct1 == expected1)) {
+    fail("StructWithUnion2 1 mismatch");
+  }
+
+  StructWithUnion2 struct2 = read_next<StructWithUnion2>(fory, buffer);
+  if (!(struct2 == expected2)) {
+    fail("StructWithUnion2 2 mismatch");
+  }
+
+  std::vector<uint8_t> out;
+  append_serialized(fory, struct1, out);
+  append_serialized(fory, struct2, out);
   write_file(data_file, out);
 }
 
