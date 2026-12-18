@@ -19,7 +19,6 @@
 
 package org.apache.fory.builder;
 
-import java.util.Collections;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ConcurrentHashMap;
 import org.apache.fory.Fory;
@@ -134,9 +133,7 @@ public class CodecUtils {
     }
     TypeResolver typeResolver = fory.getTypeResolver();
     codeGenerator = getCodeGenerator(beanClassClassLoader, typeResolver);
-    ClassLoader classLoader =
-        codeGenerator.compile(
-            Collections.singletonList(compileUnit), compileState -> compileState.lock.lock());
+    ClassLoader classLoader = codeGenerator.compile(compileUnit);
     String className = codecBuilder.codecQualifiedClassName(beanClass);
     try {
       return (Class<? extends Serializer>) classLoader.loadClass(className);
