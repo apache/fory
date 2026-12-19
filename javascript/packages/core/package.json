@@ -16,7 +16,7 @@
   "devDependencies": {
     "@types/node": "^18.7.21",
     "benchmark": "^2.1.4",
-    "protobufjs": "^7.6.5"
+    "protobufjs": "^7.6.6"
   },
   "dependencies": {
     "node-gyp": "^12.1.0",
