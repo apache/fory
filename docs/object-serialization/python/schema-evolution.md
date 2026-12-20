@@ -116,6 +116,9 @@ registration carry no wire identity and raise `TypeUnregisteredError` on untyped
 reads unless a `target_type` is supplied. Pass `target_type` (or register the
 matching class) on a reader that should materialize the application type instead.
 
+To inspect compatible xlang data without application classes, see
+[Inspecting Serialized Data](inspection.md).
+
 ## Same-Schema Class Optimization
 
 Use `compatible=False` only when the class schema used to deserialize every payload is always the same
