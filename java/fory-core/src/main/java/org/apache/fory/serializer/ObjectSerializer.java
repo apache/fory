@@ -33,6 +33,7 @@ import org.apache.fory.logging.Logger;
 import org.apache.fory.logging.LoggerFactory;
 import org.apache.fory.memory.MemoryBuffer;
 import org.apache.fory.meta.TypeDef;
+import org.apache.fory.platform.GraalvmSupport;
 import org.apache.fory.reflect.ObjectInstantiator;
 import org.apache.fory.resolver.TypeResolver;
 import org.apache.fory.serializer.FieldGroups.SerializationFieldInfo;
@@ -136,6 +137,9 @@ public final class ObjectSerializer<T> extends AbstractObjectSerializer<T> {
     }
     FieldGroups fieldGroups = FieldGroups.buildFieldInfos(typeResolver, grouper);
     allFields = fieldGroups.allFields;
+    if (GraalvmSupport.isGraalBuildTime()) {
+      setFieldInfos(allFields);
+    }
   }
 
   @Override
