@@ -1407,6 +1407,31 @@ def test_local_class_classmethod_policy():
     assert policy.methods[0][1] is True
 
 
+def test_staticmethod_descriptor_policy():
+    class LocalWithStatic:
+        @staticmethod
+        def run(x):
+            return x + 1
+
+    class StaticMethodPolicy(DeserializationPolicy):
+        def __init__(self):
+            self.blocked = []
+
+        def authorize_instantiation(self, cls, **kwargs):
+            if cls is staticmethod:
+                self.blocked.append(cls)
+                raise ValueError("staticmethod blocked")
+
+    writer = Fory(xlang=False, ref=True, strict=False, compatible=False)
+    policy = StaticMethodPolicy()
+    reader = Fory(xlang=False, ref=True, strict=False, policy=policy, compatible=False)
+    data = writer.serialize(LocalWithStatic)
+
+    with pytest.raises(ValueError, match="staticmethod blocked"):
+        reader.deserialize(data)
+    assert policy.blocked == [staticmethod]
+
+
 def test_function_bound_method_reports_receiver_locality_to_policy():
     class LocalReceiver:
         def run(self):

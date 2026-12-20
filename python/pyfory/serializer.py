@@ -25,6 +25,7 @@ import marshal
 import os
 import pickle
 import struct
+import sys
 import types
 from typing import Tuple
 
@@ -399,6 +400,21 @@ _MAX_DECIMAL_MAGNITUDE_BYTES = 10_000
 _MAX_DECIMAL_MAGNITUDE_DIGITS = 24_083
 _MAX_DECIMAL_SCALE = 10_000
 _UINT64_MOD = 1 << 64
+_DECIMAL_DIGIT_CHUNK_WIDTH = 1000
+_DECIMAL_DIGIT_CHUNK_BASE = 10**_DECIMAL_DIGIT_CHUNK_WIDTH
+
+
+def _int_to_decimal_digits(magnitude: int):
+    # Pure-Python _pydecimal converts ints via str(), which hits Python's
+    # int_max_str_digits limit (default 4300) for valid Decimals up to
+    # 10,000 bytes (~24,083 digits). Convert in 1,000-digit chunks instead.
+    chunks = []
+    while magnitude >= _DECIMAL_DIGIT_CHUNK_BASE:
+        magnitude, rem = divmod(magnitude, _DECIMAL_DIGIT_CHUNK_BASE)
+        chunks.append(f"{rem:0{_DECIMAL_DIGIT_CHUNK_WIDTH}d}")
+    chunks.append(str(magnitude))
+    chunks.reverse()
+    return tuple(int(ch) for ch in "".join(chunks))
 
 
 def _encode_zigzag64(value: int) -> int:
@@ -448,7 +464,10 @@ def _decimal_from_parts(scale: int, unscaled: int) -> decimal.Decimal:
         if magnitude.bit_length() <= 63:
             digits = tuple(int(ch) for ch in str(magnitude))
         else:
-            digits = decimal.Decimal(magnitude).as_tuple().digits
+            try:
+                digits = decimal.Decimal(magnitude).as_tuple().digits
+            except ValueError:
+                digits = _int_to_decimal_digits(magnitude)
     return decimal.Decimal((sign, digits, -scale))
 
 
@@ -1363,7 +1382,15 @@ class ReduceSerializer(Serializer):
 
         # Handle different __reduce__ return formats
         if isinstance(reduce_result, str):
-            # Case 1: Just a global name (simple case)
+            # Case 1: Just a global name (simple case).
+            # Standard __reduce__ string results (such as Python 3.15 sentinels like
+            # dataclasses.MISSING) are relative to the object's module.
+            if "." not in reduce_result:
+                module_name = getattr(value, "__module__", None)
+                if isinstance(module_name, str) and module_name:
+                    module = sys.modules.get(module_name)
+                    if module is not None and getattr(module, reduce_result, None) is value:
+                        reduce_result = f"{module_name}.{reduce_result}"
             reduce_data = (0, reduce_result)
         elif isinstance(reduce_result, tuple):
             if len(reduce_result) == 2:
@@ -1943,6 +1970,21 @@ class MethodSerializer(Serializer):
         )
         read_context.reserve_graph_memory(_PY_OBJECT_OWNER_BYTES)
         return method
+
+
+class _StaticOrClassMethodSerializer(Serializer):
+    """Serializer for built-in staticmethod and classmethod descriptors."""
+
+    def write(self, write_context, value):
+        write_context.write_ref(value.__func__)
+
+    def read(self, read_context):
+        # Python 3.15 requires the wrapped callable at construction time because
+        # staticmethod.__new__ and classmethod.__new__ no longer accept zero args.
+        _authorize_callable_materialization(read_context.policy, self.type_)
+        func = read_context.read_ref()
+        read_context.reserve_graph_memory(_PY_OBJECT_OWNER_BYTES)
+        return self.type_(func)
 
 
 class ObjectSerializer(Serializer):

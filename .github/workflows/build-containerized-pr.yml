@@ -32,7 +32,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, ubuntu-24.04-arm]
-        python: [cp314-cp314]
+        python: [cp315-cp315]
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Set up Bazel
