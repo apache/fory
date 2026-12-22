@@ -1064,17 +1064,8 @@ function choose_encoding(str):
 
 ### Meta String Header Format
 
-Meta strings are written with a header that includes the encoding type:
-
-```
-| 3 bits encoding | 5+ bits length | encoded bytes |
-```
-
-Or for larger strings:
-
-```
-| varuint: (length << 3) | encoding | encoded bytes |
-```
+Namespace and type name meta strings written outside TypeDef start with a varuint header whose bit 0
+marks a new string or a reference. The full frame is described in [Deduplication](#deduplication).
 
 ### Special Character Sets by Context
 
@@ -1091,12 +1082,20 @@ Different contexts use different special characters:
 Meta strings are deduplicated within a serialization session:
 
 ```
-First occurrence:  | (length << 1) | [hash if large] | encoding | bytes |
-Reference:         | ((id + 1) << 1) | 1 |
+First occurrence, small (<= 16 bytes): | varuint: length << 1 | encoding: uint8 | bytes |
+First occurrence, large (> 16 bytes):  | varuint: length << 1 | hash: int64     | bytes |
+Reference:                             | varuint: ((id + 1) << 1) + 1 |
 ```
 
 - Bit 0 of the header indicates: 0 = new string, 1 = reference to previous
-- Large strings (> 16 bytes) include 64-bit hash for content-based deduplication
+- `length` is the number of encoded bytes. A new empty string writes neither an encoding byte nor a
+  hash.
+- Large strings (> 16 bytes) write a 64-bit hash instead of the encoding byte. The low byte of the
+  hash holds the encoding, so no separate encoding byte follows it.
+- The hash is computed from the encoded bytes: take lane 0 of MurmurHash3 x64_128 with seed 47 as a
+  signed int64, take its absolute value with 64-bit wraparound (the minimum int64 stays unchanged),
+  replace 0 with 256, clear the low 8 bits, then OR in the encoding id. It is written as a
+  little-endian int64.
 - That 64-bit wire hash alone is the checked cache identity for a large string. On a known-hash
   hit, readers verify that the current frame length is readable and skip it without comparing the
   length or body; only a cache miss reads the body and validates the hash.
