@@ -19,6 +19,7 @@
 
 package org.apache.fory.integration_tests;
 
+import static org.apache.fory.integration_tests.TestUtils.serDe;
 import static org.apache.fory.integration_tests.TestUtils.serDeCheck;
 
 import java.util.Collections;
@@ -26,6 +27,7 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Stream;
 import lombok.Data;
 import org.apache.fory.Fory;
 import org.apache.fory.ThreadSafeFory;
@@ -75,6 +77,29 @@ public class ImmutableCollectionSerializersTest {
     mapFields.emptyMap = Map.of();
     mapFields.singletonMap = Map.of(1, 2);
     serDeCheck(fory, mapFields);
+  }
+
+  @Test(dataProvider = "refTrackingAndCodegen")
+  public void testStreamToListWithNulls(boolean refTracking, boolean codegen) {
+    Fory fory =
+        Fory.builder()
+            .withXlang(false)
+            .withRefTracking(refTracking)
+            .withCodegen(codegen)
+            .withCompatible(false)
+            .build();
+    fory.register(CollectionFields.class);
+    List<Object> list = Stream.<Object>of("A", null, 1).toList();
+    List<Object> nullOnly = Stream.<Object>of((Object) null).toList();
+    for (List<Object> value : List.of(list, list.subList(0, 2), nullOnly)) {
+      for (List<Object> result : List.of(serDe(fory, value), fory.copy(value))) {
+        Assert.assertEquals(result, value);
+        Assert.assertThrows(UnsupportedOperationException.class, () -> result.add("B"));
+      }
+    }
+    CollectionFields collectionFields = new CollectionFields();
+    collectionFields.collection3 = Stream.of(1, null).toList();
+    serDeCheck(fory, collectionFields);
   }
 
   @Test
