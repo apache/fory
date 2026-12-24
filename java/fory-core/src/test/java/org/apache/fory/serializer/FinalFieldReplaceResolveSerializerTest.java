@@ -75,6 +75,16 @@ public class FinalFieldReplaceResolveSerializerTest extends ForyTestBase {
     private final List<ResolvedKey> keys;
   }
 
+  @Data
+  public static final class PlainKey implements Serializable {
+    private final int value;
+  }
+
+  @Data
+  public static class PlainKeyHolder {
+    private final PlainKey key;
+  }
+
   public interface KeyValue {
     String getCode();
   }
@@ -201,6 +211,27 @@ public class FinalFieldReplaceResolveSerializerTest extends ForyTestBase {
           registered.getSerializer(ResolvedKeyHolder.class).getClass(),
           unregistered.getSerializer(ResolvedKeyHolder.class).getClass());
     }
+  }
+
+  @Test
+  public void testExplicitReplacementSerializer() {
+    ForyBuilder builder =
+        builder()
+            .withAsyncCompilation(false)
+            .withModule(
+                fory -> {
+                  fory.register(PlainKey.class, 100);
+                  fory.registerSerializer(PlainKey.class, ReplaceResolveSerializer.class);
+                });
+    Fory generated = builder.withCodegen(true).build();
+    Fory interpreted = builder.withCodegen(false).build();
+    PlainKeyHolder holder = new PlainKeyHolder(new PlainKey(7));
+    byte[] generatedBytes = generated.serialize(holder);
+    byte[] interpretedBytes = interpreted.serialize(holder);
+    assertTrue(generated.getSerializer(PlainKeyHolder.class) instanceof Generated);
+    assertEquals(interpretedBytes, generatedBytes);
+    assertEquals(interpreted.deserialize(generatedBytes), holder);
+    assertEquals(generated.deserialize(interpretedBytes), holder);
   }
 
   @Test(dataProvider = "twoBoolOptions")

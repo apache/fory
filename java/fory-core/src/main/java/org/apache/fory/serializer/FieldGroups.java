@@ -204,15 +204,23 @@ public class FieldGroups {
     }
 
     @Internal
+    public static boolean isFinalReplacementField(TypeResolver resolver, Class<?> type) {
+      return !resolver.isCrossLanguage()
+          && !resolver.isShareMeta()
+          && !resolver.isCompatible()
+          && Modifier.isFinal(type.getModifiers())
+          && !Enum.class.isAssignableFrom(type)
+          && ClassResolver.useReplaceResolveSerializer(type);
+    }
+
+    @Internal
     @CodegenInvoke
     public static Serializer<?> getFieldSerializer(TypeResolver resolver, TypeInfo info) {
       Serializer<?> serializer = info.getSerializer();
       // Only the declared field can omit the class token. Registration does not change its body.
       if (serializer != null
           && serializer.getClass() == ReplaceResolveSerializer.class
-          && Modifier.isFinal(info.getType().getModifiers())
-          && !resolver.isShareMeta()
-          && !resolver.isCompatible()) {
+          && isFinalReplacementField(resolver, info.getType())) {
         return new FinalFieldReplaceResolveSerializer(resolver, info.getType());
       }
       return serializer;

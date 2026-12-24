@@ -742,12 +742,7 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
   }
 
   private Expression getSerializerForField(Class<?> cls) {
-    if (typeResolver.isCrossLanguage()
-        || typeResolver.isShareMeta()
-        || typeResolver.isCompatible()
-        || isEnumType(cls)
-        || !Modifier.isFinal(cls.getModifiers())
-        || !ClassResolver.useReplaceResolveSerializer(cls)) {
+    if (!SerializationFieldInfo.isFinalReplacementField(typeResolver, cls)) {
       return getOrCreateSerializer(cls);
     }
     // A container element of the same class still needs the resolver's serializer. Generated
