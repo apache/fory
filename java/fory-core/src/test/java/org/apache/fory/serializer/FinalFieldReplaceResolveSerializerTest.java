@@ -30,6 +30,8 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.primitives.ImmutableIntArray;
 import java.io.Serializable;
+import java.util.ArrayList;
+import java.util.List;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
@@ -40,6 +42,7 @@ import org.apache.fory.builder.Generated;
 import org.apache.fory.config.ForyBuilder;
 import org.apache.fory.context.ReadContext;
 import org.apache.fory.context.WriteContext;
+import org.apache.fory.type.Types;
 import org.testng.annotations.Ignore;
 import org.testng.annotations.Test;
 
@@ -63,6 +66,13 @@ public class FinalFieldReplaceResolveSerializerTest extends ForyTestBase {
   @AllArgsConstructor
   public static class ResolvedKeyHolder implements Serializable {
     private final ResolvedKey key;
+  }
+
+  @Data
+  @AllArgsConstructor
+  public static class KeyGroup {
+    private final ResolvedKey fixed;
+    private final List<ResolvedKey> keys;
   }
 
   public interface KeyValue {
@@ -140,6 +150,57 @@ public class FinalFieldReplaceResolveSerializerTest extends ForyTestBase {
     assertEquals(generated.deserialize(afterCompilation), holder);
     ResolvedKey key = new ResolvedKey("standalone");
     assertEquals(async.serialize(key), generated.serialize(key));
+  }
+
+  @Test(dataProvider = "twoBoolOptions")
+  public void testFieldAndListElements(boolean referenceTracking, boolean custom) {
+    Fory generated = replacementFory(true, referenceTracking, false);
+    Fory interpreted = replacementFory(false, referenceTracking, false);
+    if (custom) {
+      generated.registerSerializer(KeyValue.class, keyValueSerializer(generated));
+      interpreted.registerSerializer(KeyValue.class, keyValueSerializer(interpreted));
+    }
+    List<ResolvedKey> keys = new ArrayList<>();
+    keys.add(new ResolvedKey("element"));
+    KeyGroup group = new KeyGroup(new ResolvedKey("field"), keys);
+    byte[] generatedBytes = generated.serialize(group);
+    byte[] interpretedBytes = interpreted.serialize(group);
+    assertTrue(generated.getSerializer(KeyGroup.class) instanceof Generated);
+    assertEquals(generatedBytes, interpretedBytes);
+    assertEquals(interpreted.deserialize(generatedBytes), group);
+    assertEquals(generated.deserialize(interpretedBytes), group);
+  }
+
+  @Test(dataProvider = "enableCodegen")
+  public void testRegisteredFieldEncoding(boolean codegen) {
+    ForyBuilder builder =
+        builder().withCodegen(codegen).withAsyncCompilation(false).withRefTracking(false);
+    Fory unregistered = builder.build();
+    unregistered.register(ResolvedKeyHolder.class, 101);
+    Fory registered = builder.build();
+    registered.register(ResolvedKeyHolder.class, 101);
+    registered.register(ResolvedKey.class, 100);
+
+    ResolvedKeyHolder holder = new ResolvedKeyHolder(new ResolvedKey(null));
+    // Native holder 101, non-null field, ORIGINAL, null code. No inner class token.
+    byte[] compact = {
+      0x40,
+      Fory.NOT_NULL_VALUE_FLAG,
+      Types.TYPED_STRUCT,
+      101,
+      Fory.NOT_NULL_VALUE_FLAG,
+      0,
+      Fory.NULL_FLAG
+    };
+    assertEquals(unregistered.serialize(holder), compact);
+    assertEquals(registered.deserialize(compact), holder);
+    assertEquals(registered.serialize(holder), compact);
+    if (codegen) {
+      assertTrue(registered.getSerializer(ResolvedKeyHolder.class) instanceof Generated);
+      assertSame(
+          registered.getSerializer(ResolvedKeyHolder.class).getClass(),
+          unregistered.getSerializer(ResolvedKeyHolder.class).getClass());
+    }
   }
 
   @Test(dataProvider = "twoBoolOptions")

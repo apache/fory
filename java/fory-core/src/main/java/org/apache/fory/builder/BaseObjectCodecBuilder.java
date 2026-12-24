@@ -135,7 +135,6 @@ import org.apache.fory.serializer.CompatibleSerializer;
 import org.apache.fory.serializer.DeferedLazySerializer.DeferredLazyObjectSerializer;
 import org.apache.fory.serializer.EnumSerializer;
 import org.apache.fory.serializer.FieldGroups.SerializationFieldInfo;
-import org.apache.fory.serializer.FinalFieldReplaceResolveSerializer;
 import org.apache.fory.serializer.ObjectSerializer;
 import org.apache.fory.serializer.PrimitiveSerializers.LongSerializer;
 import org.apache.fory.serializer.ReplaceResolveSerializer;
@@ -183,8 +182,6 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
   private static final TypeRef<?> GENERIC_TYPE = TypeRef.of(GenericType.class);
   private static final TypeRef<?> GENERICS_TYPE = TypeRef.of(Generics.class);
   private static final TypeRef<?> FIELD_INFO_TYPE = TypeRef.of(SerializationFieldInfo.class);
-  private static final TypeRef<?> FINAL_FIELD_SERIALIZER_TYPE =
-      TypeRef.of(FinalFieldReplaceResolveSerializer.class);
 
   protected final Fory fory;
   protected final TypeRef<?> concreteTypeResolverType;
@@ -745,7 +742,36 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
   }
 
   private Expression getSerializerForField(Class<?> cls) {
-    return getOrCreateSerializer(cls, true);
+    if (typeResolver.isCrossLanguage()
+        || typeResolver.isShareMeta()
+        || typeResolver.isCompatible()
+        || isEnumType(cls)
+        || !Modifier.isFinal(cls.getModifiers())
+        || !ClassResolver.useReplaceResolveSerializer(cls)) {
+      return getOrCreateSerializer(cls);
+    }
+    // A container element of the same class still needs the resolver's serializer. Generated
+    // classes are shared across registries, so select the field codec in the constructor.
+    String key = "replacementField:" + cls.getName();
+    Reference field = fieldMap.get(key);
+    if (field == null) {
+      String name = ctx.newName("replacementFieldSerializer");
+      Expression info =
+          inlineInvoke(typeResolverRef, "getTypeInfo", classInfoTypeRef, getClassExpr(cls));
+      ctx.addField(
+          true,
+          ctx.type(Serializer.class),
+          name,
+          new StaticInvoke(
+              SerializationFieldInfo.class,
+              "getFieldSerializer",
+              SERIALIZER_TYPE,
+              typeResolverRef,
+              info));
+      field = fieldRef(name, SERIALIZER_TYPE);
+      fieldMap.put(key, field);
+    }
+    return field;
   }
 
   private static boolean isEnumType(Class<?> cls) {
@@ -998,10 +1024,6 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
    * methods calls in most situations.
    */
   protected Expression getOrCreateSerializer(Class<?> cls) {
-    return getOrCreateSerializer(cls, false);
-  }
-
-  private Expression getOrCreateSerializer(Class<?> cls, boolean isField) {
     // Not need to check cls final, take collection writeSameTypeElements as an example.
     // Preconditions.checkArgument(isMonomorphic(cls), cls);
     Reference serializerRef = serializerMap.get(cls);
@@ -1009,17 +1031,10 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
       // potential recursive call for seq codec generation is handled in `getSerializerClass`.
       Class<? extends Serializer> serializerClass = typeResolver(r -> r.getSerializerClass(cls));
       TypeInfo typeInfo = typeResolver(r -> r.getTypeInfo(cls, false));
-      if (typeInfo != null && Types.isExtType(typeInfo.getTypeId())) {
+      // Another registry using this generated class may supply a custom serializer for the hook.
+      if (serializerClass == ReplaceResolveSerializer.class
+          || (typeInfo != null && Types.isExtType(typeInfo.getTypeId()))) {
         serializerClass = Serializer.class;
-      }
-      boolean finalClassAsFieldCondition =
-          !typeResolver.isShareMeta()
-              && !typeResolver.isCompatible()
-              && isField
-              && Modifier.isFinal(cls.getModifiers())
-              && serializerClass == ReplaceResolveSerializer.class;
-      if (finalClassAsFieldCondition) {
-        serializerClass = FinalFieldReplaceResolveSerializer.class;
       }
 
       Preconditions.checkNotNull(serializerClass, "Unsupported for class " + cls);
@@ -1065,15 +1080,8 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
       Expression fieldTypeExpr = getClassExpr(cls);
       // Don't invoke `Serializer.newSerializer` here, since it(ex. ObjectSerializer) may set itself
       // as global serializer, which overwrite serializer updates in jit callback.
-      Expression newSerializerExpr;
-      if (finalClassAsFieldCondition) {
-        // Create serializer directly without going through resolver registration.
-        newSerializerExpr =
-            new Expression.NewInstance(FINAL_FIELD_SERIALIZER_TYPE, typeResolverRef, fieldTypeExpr);
-      } else {
-        newSerializerExpr =
-            inlineInvoke(typeResolverRef, "getRawSerializer", SERIALIZER_TYPE, fieldTypeExpr);
-      }
+      Expression newSerializerExpr =
+          inlineInvoke(typeResolverRef, "getRawSerializer", SERIALIZER_TYPE, fieldTypeExpr);
       String name = ctx.newName(StringUtils.uncapitalize(serializerClass.getSimpleName()));
       // It's ok it jit already finished and this method return false, in such cases
       // `serializerClass` is already jit generated class.
