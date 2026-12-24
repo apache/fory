@@ -207,7 +207,7 @@ public sealed class LocalRecord : ThirdParty.VendorRecord
 }
 ```
 
-Register `LocalRecord`. Do not register `ThirdParty.VendorRecord`; a `BaseOnly`
+Serialize and deserialize `LocalRecord` directly (or register `LocalRecord` if used in dynamic `object?` payloads). Do not register `ThirdParty.VendorRecord`; a `BaseOnly`
 declaration exists only to support annotated derived classes.
 
 The provider declaration may list exact fields from every third-party ancestor
@@ -264,16 +264,22 @@ enum tags, such as Java's `@ForyEnumId`.
 
 ## Registration and Root Values
 
-Register the target through the normal APIs:
+Declared-type serialization works directly on the target type without calling `Register`:
+
+```csharp
+Fory fory = Fory.Builder().Build();
+
+ThirdParty.User user = new() { Name = "Alice", Age = 30 };
+byte[] bytes = fory.Serialize(user);
+ThirdParty.User decoded = fory.Deserialize<ThirdParty.User>(bytes);
+```
+
+When an external target is used inside dynamic `object?` payloads or untyped cross-peer reads, register the target type—not the local serializer declaration—through the normal registration APIs before the first root operation:
 
 ```csharp
 Fory fory = Fory.Builder().Build();
 fory.Register<ThirdParty.User>(100);
 fory.Register<ThirdParty.Status>("example.Status");
-
-ThirdParty.User user = new() { Name = "Alice", Age = 30 };
-byte[] bytes = fory.Serialize(user);
-ThirdParty.User decoded = fory.Deserialize<ThirdParty.User>(bytes);
 ```
 
 The split namespace/name overloads and `ThreadSafeFory` registration work the

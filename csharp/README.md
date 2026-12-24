@@ -29,7 +29,7 @@ The C# implementation provides high-performance object graph serialization for .
 
 - High-performance binary serialization for .NET 8+
 - Cross-language compatibility with Java, Python, C++, Go, Rust, and JavaScript
-- Source-generator-based serializers for `[ForyStruct]` types, plus `[ForyEnum]` and `[ForyUnion]` registration
+- Source-generator-based serializers for `[ForyStruct]`, `[ForyEnum]`, and `[ForyUnion]` types with declared-type serialization out of the box
 - Flattened class inheritance schemas, including explicitly selected private base state
 - Field-level schema descriptors with `[ForyField(Type = typeof(...))]`
 - Optional shared/circular reference tracking (`TrackRef(true)`)
@@ -81,7 +81,6 @@ public sealed class User
 }
 
 Fory fory = Fory.Builder().Build();
-fory.Register<User>(1);
 
 User user = new()
 {
@@ -117,8 +116,16 @@ public sealed class Person
 }
 
 Fory fory = Fory.Builder().Build();
-fory.Register<Address>(100);
-fory.Register<Person>(101);
+
+Person person = new()
+{
+    Id = 1,
+    Name = "Alice",
+    Addresses = [new Address { Street = "Main", Zip = 94107 }],
+};
+
+byte[] payload = fory.Serialize(person);
+Person decoded = fory.Deserialize<Person>(payload);
 ```
 
 ### 2. Class Inheritance
@@ -161,7 +168,6 @@ public sealed class Node
 }
 
 Fory fory = Fory.Builder().TrackRef(true).Build();
-fory.Register<Node>(200);
 
 Node node = new() { Value = 7 };
 node.Next = node;
@@ -189,17 +195,15 @@ public sealed class TwoFields
 }
 
 Fory fory1 = Fory.Builder().Build();
-fory1.Register<OneField>(300);
-
 Fory fory2 = Fory.Builder().Build();
-fory2.Register<TwoFields>(300);
 
 TwoFields decoded = fory2.Deserialize<TwoFields>(fory1.Serialize(new OneField { F1 = "hello" }));
 ```
 
 ### 5. Dynamic Object Serialization
 
-Use dynamic APIs for unknown/heterogeneous payloads.
+Use dynamic APIs for unknown/heterogeneous payloads. Register any user-defined
+types that appear inside `object?` values before the first root operation.
 
 ```csharp
 Fory fory = Fory.Builder().Build();
@@ -222,11 +226,10 @@ object? decoded = fory.Deserialize<object?>(payload);
 ```csharp
 using ThreadSafeFory fory = Fory.Builder().BuildThreadSafe();
 
-fory.Register<User>(1);
 Parallel.For(0, 128, i =>
 {
-    byte[] payload = fory.Serialize(i);
-    int decoded = fory.Deserialize<int>(payload);
+    byte[] payload = fory.Serialize(new User { Id = i, Name = $"User{i}" });
+    User decoded = fory.Deserialize<User>(payload);
 });
 ```
 
@@ -247,14 +250,13 @@ internal abstract class UserSerializer
 }
 
 Fory fory = Fory.Builder().Build();
-fory.Register<ThirdParty.User>(300);
 
 ThirdParty.User user = new() { Name = "Alice" };
 byte[] payload = fory.Serialize(user);
 ThirdParty.User decoded = fory.Deserialize<ThirdParty.User>(payload);
 ```
 
-The target is the runtime and registration type. See the
+The target is the runtime type (and the type to register if used dynamically). See the
 [external-types guide](https://fory.apache.org/docs/object-serialization/csharp/external-types/).
 
 ### 8. Custom Serializers
@@ -288,12 +290,12 @@ fory.Register<Point, PointSerializer>(400);
 
 ## Cross-Language Serialization
 
-Use consistent registration mappings across languages.
+Declared-type serialization interoperates across languages directly without wire-identity registration when each peer reads into its declared target type. Register matching numeric IDs or names across peers when any peer deserializes dynamically or without a declared target type.
 
 ```csharp
-Fory fory = Fory.Builder()
-    .Build();
+Fory fory = Fory.Builder().Build();
 
+// Required only for dynamic/untyped cross-peer reads or custom serializers:
 fory.Register<Person>(100); // same ID on other language peers
 ```
 

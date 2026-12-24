@@ -772,9 +772,15 @@ public sealed class TypeInfo
         return _typeMeta;
     }
 
+    internal bool HasWireTypeMeta =>
+        UserTypeKind.HasValue &&
+        (UserTypeKind.Value == Apache.Fory.UserTypeKind.Struct
+            ? (Evolving || (IsRegistered && RegisterByName))
+            : (IsRegistered && RegisterByName));
+
     public ulong GetTypeMetaHeaderHash(bool trackRef)
     {
-        return GetTypeMetaCacheEntry(trackRef).HeaderHash;
+        return HasWireTypeMeta ? GetTypeMetaCacheEntry(trackRef).HeaderHash : 0UL;
     }
 
     internal bool IsRegistered { get; }
@@ -874,7 +880,7 @@ public sealed class TypeInfo
     {
         bool readDataAlwaysAdvances =
             typeMeta is not null &&
-            wireTypeId is TypeId.CompatibleStruct or TypeId.NamedCompatibleStruct
+            wireTypeId == TypeId.CompatibleStruct
                 ? typeMeta.ReadDataAlwaysAdvances
                 : ReadDataAlwaysAdvances;
         return new TypeInfo(
@@ -972,19 +978,27 @@ public sealed class TypeInfo
             throw new InvalidDataException($"type meta is only available for user types, got {Type}");
         }
 
-        if (!IsRegistered)
-        {
-            throw new TypeNotRegisteredException($"{Type} is not registered");
-        }
-
         TypeId wireTypeId = TypeResolver.ResolveWireTypeId(
             UserTypeKind.Value,
+            IsRegistered,
             RegisterByName,
             compatible: true,
             Evolving);
-        IReadOnlyList<TypeMetaFieldInfo> fields = TypeMetaFields(trackRef);
+        IReadOnlyList<TypeMetaFieldInfo> fields = wireTypeId == TypeId.CompatibleStruct
+            ? TypeMetaFields(trackRef)
+            : EmptyTypeMetaFields;
         TypeMeta typeMeta;
-        if (RegisterByName)
+        if (!IsRegistered)
+        {
+            typeMeta = new TypeMeta(
+                (uint)wireTypeId,
+                null,
+                MetaString.Empty('.', '_'),
+                MetaString.Empty('$', '_'),
+                IdentityKind.Unbound,
+                fields);
+        }
+        else if (RegisterByName)
         {
             if (!NamespaceName.HasValue || !TypeName.HasValue)
             {
@@ -996,7 +1010,7 @@ public sealed class TypeInfo
                 null,
                 NamespaceName.Value,
                 TypeName.Value,
-                true,
+                IdentityKind.ByName,
                 fields);
         }
         else
@@ -1011,7 +1025,7 @@ public sealed class TypeInfo
                 UserTypeId.Value,
                 MetaString.Empty('.', '_'),
                 MetaString.Empty('$', '_'),
-                false,
+                IdentityKind.ById,
                 fields);
         }
 
@@ -1023,15 +1037,20 @@ public sealed class TypeInfo
             typeMeta.UserTypeId,
             typeMeta.NamespaceName,
             typeMeta.TypeName,
-            typeMeta.RegisterByName,
+            typeMeta.IdentityKind,
             typeMeta.Fields,
             typeMeta.Compressed,
             headerHash);
-        TypeInfo owner = WithWireTypeInfo(wireTypeId, typeMeta);
+        TypeInfo? owner = IsRegistered ? WithWireTypeInfo(wireTypeId, typeMeta) : null;
         return new TypeMetaCacheEntry(
             typeMeta,
             encoded,
             headerHash,
-            new CheckedTypeMeta(typeMeta, owner));
+            new CheckedTypeMeta(
+                typeMeta,
+                owner,
+                initialTargetType: Type,
+                initialAdaptedTypeMeta: typeMeta,
+                isSharedLocal: true));
     }
 }

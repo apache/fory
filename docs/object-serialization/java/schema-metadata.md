@@ -474,11 +474,8 @@ public class Document {
 public class Main {
     public static void main(String[] args) {
         Fory fory = Fory.builder()
-            .withXlang(true)
             .withRefTracking(true)
             .build();
-
-        fory.register(Document.class, 100);
 
         Document doc = new Document();
         doc.setTitle("My Document");
@@ -488,8 +485,8 @@ public class Main {
         // Serialize
         byte[] data = fory.serialize(doc);
 
-        // Deserialize
-        Document decoded = (Document) fory.deserialize(data);
+        // Deserialize with declared target type (no registration required)
+        Document decoded = fory.deserialize(data, Document.class);
     }
 }
 ```

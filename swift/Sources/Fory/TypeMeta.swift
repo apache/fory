@@ -18,9 +18,9 @@
 import Foundation
 
 private let smallNumFieldsThreshold = 0b1_1111
-private let registerByNameFlag: UInt8 = 0b10_0000
-private let compatibleTypeMetaFlag: UInt8 = 0b0100_0000
-private let structTypeMetaFlag: UInt8 = 0b1000_0000
+private let fieldBearingTypeMetaFlag: UInt8 = 0b1000_0000
+private let identityKindShift: UInt8 = 5
+private let identityKindMask: UInt8 = 0b0110_0000
 private let fieldNameSizeThreshold = 0b1111
 private let bigNameThreshold = 0b11_1111
 
@@ -59,6 +59,11 @@ public let fieldNameMetaStringEncodings: [MetaStringEncoding] = [
 ]
 
 public final class TypeMeta: Equatable, @unchecked Sendable {
+    public enum IdentityKind: UInt8, Equatable, Sendable {
+        case unbound = 0
+        case byID = 1
+        case byName = 2
+    }
 
     public struct FieldType: Equatable, Sendable {
         public var typeID: UInt32
@@ -83,13 +88,29 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
                 || TypeId(rawValue: typeID)?.readDataAlwaysAdvances == true
         }
 
+        fileprivate static func stripUserTypeIdentity(_ typeID: UInt32) -> UInt32 {
+            switch typeID {
+            case TypeId.typedEnum.rawValue, TypeId.namedEnum.rawValue:
+                return TypeId.enumType.rawValue
+            case TypeId.typedStruct.rawValue, TypeId.namedStruct.rawValue:
+                return TypeId.structType.rawValue
+            case TypeId.typedExt.rawValue, TypeId.namedExt.rawValue:
+                return TypeId.ext.rawValue
+            case TypeId.typedUnion.rawValue, TypeId.namedUnion.rawValue:
+                return TypeId.union.rawValue
+            default:
+                return typeID
+            }
+        }
+
         fileprivate func write(
             _ buffer: ByteBuffer,
             writeFlags: Bool,
             nullableOverride: Bool? = nil
         ) {
+            let wireTypeID = Self.stripUserTypeIdentity(typeID)
             if writeFlags {
-                var header = typeID << 2
+                var header = wireTypeID << 2
                 if nullableOverride ?? nullable {
                     header |= 0b10
                 }
@@ -98,13 +119,13 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
                 }
                 buffer.writeVarUInt32(header)
             } else {
-                buffer.writeUInt8(UInt8(truncatingIfNeeded: typeID))
+                buffer.writeUInt8(UInt8(truncatingIfNeeded: wireTypeID))
             }
 
-            if typeID == TypeId.list.rawValue || typeID == TypeId.set.rawValue {
+            if wireTypeID == TypeId.list.rawValue || wireTypeID == TypeId.set.rawValue {
                 let element = generics.first ?? FieldType(typeID: TypeId.unknown.rawValue, nullable: true)
                 element.write(buffer, writeFlags: true, nullableOverride: element.nullable)
-            } else if typeID == TypeId.map.rawValue {
+            } else if wireTypeID == TypeId.map.rawValue {
                 let key = generics.first ?? FieldType(typeID: TypeId.unknown.rawValue, nullable: true)
                 let value =
                     generics.dropFirst().first ?? FieldType(typeID: TypeId.unknown.rawValue, nullable: true)
@@ -343,7 +364,8 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
     public let userTypeID: UInt32?
     public let namespace: MetaString
     public let typeName: MetaString
-    public let registerByName: Bool
+    public let identityKind: IdentityKind
+    public var registerByName: Bool { identityKind == .byName }
     public let fields: [FieldInfo]
     public let compressed: Bool
     /// The protocol-defined 52-bit schema identity. Equal values identify the same schema,
@@ -362,38 +384,92 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
         userTypeID: UInt32?,
         namespace: MetaString,
         typeName: MetaString,
-        registerByName: Bool,
+        identityKind: IdentityKind,
         fields: [FieldInfo],
         compressed: Bool = false,
         headerHash: UInt64 = 0
     ) throws {
-        guard typeID != nil else {
+        guard let rawTypeID = typeID, let resolvedTypeID = TypeId(rawValue: rawTypeID) else {
             throw ForyError.encodingError("type id is required in type metadata")
         }
-        if registerByName {
+        let resolvedUserTypeID: UInt32?
+        let resolvedNamespace: MetaString
+        let resolvedTypeName: MetaString
+        if resolvedTypeID == .compatibleStruct {
+            switch identityKind {
+            case .unbound:
+                resolvedUserTypeID = nil
+                resolvedNamespace = MetaString.empty(specialChar1: ".", specialChar2: "_")
+                resolvedTypeName = MetaString.empty(specialChar1: "$", specialChar2: "_")
+            case .byID:
+                guard let userTypeID, userTypeID != noUserTypeID else {
+                    throw ForyError.encodingError("user type id is required in register-by-id mode")
+                }
+                resolvedUserTypeID = userTypeID
+                resolvedNamespace = MetaString.empty(specialChar1: ".", specialChar2: "_")
+                resolvedTypeName = MetaString.empty(specialChar1: "$", specialChar2: "_")
+            case .byName:
+                if typeName.value.isEmpty {
+                    throw ForyError.encodingError("type name is required in register-by-name mode")
+                }
+                resolvedUserTypeID = nil
+                resolvedNamespace = namespace
+                resolvedTypeName = typeName
+            }
+        } else {
+            guard Self.isIdentityOnlyTypeMetaKind(resolvedTypeID) else {
+                throw ForyError.encodingError("unsupported TypeMeta kind \(resolvedTypeID)")
+            }
+            guard identityKind == .byName else {
+                throw ForyError.encodingError("identity-only TypeMeta kind \(resolvedTypeID) requires BY_NAME identity")
+            }
             if typeName.value.isEmpty {
                 throw ForyError.encodingError("type name is required in register-by-name mode")
             }
-        } else {
-            guard let userTypeID, userTypeID != noUserTypeID else {
-                throw ForyError.encodingError("user type id is required in register-by-id mode")
+            guard fields.isEmpty else {
+                throw ForyError.encodingError("identity-only TypeMeta cannot carry field metadata")
             }
+            resolvedUserTypeID = nil
+            resolvedNamespace = namespace
+            resolvedTypeName = typeName
         }
         try Self.validateFieldTags(fields)
 
         self.typeID = typeID
-        self.userTypeID = userTypeID
-        self.namespace = namespace
-        self.typeName = typeName
-        self.registerByName = registerByName
+        self.userTypeID = resolvedUserTypeID
+        self.namespace = resolvedNamespace
+        self.typeName = resolvedTypeName
+        self.identityKind = identityKind
         self.fields = fields
         self.compressed = compressed
         self.headerHash = headerHash
     }
 
+    public convenience init(
+        typeID: UInt32?,
+        userTypeID: UInt32?,
+        namespace: MetaString,
+        typeName: MetaString,
+        registerByName: Bool,
+        fields: [FieldInfo],
+        compressed: Bool = false,
+        headerHash: UInt64 = 0
+    ) throws {
+        try self.init(
+            typeID: typeID,
+            userTypeID: userTypeID,
+            namespace: namespace,
+            typeName: typeName,
+            identityKind: registerByName ? .byName : .byID,
+            fields: fields,
+            compressed: compressed,
+            headerHash: headerHash
+        )
+    }
+
     public static func == (lhs: TypeMeta, rhs: TypeMeta) -> Bool {
         lhs.typeID == rhs.typeID && lhs.userTypeID == rhs.userTypeID && lhs.namespace == rhs.namespace
-            && lhs.typeName == rhs.typeName && lhs.registerByName == rhs.registerByName
+            && lhs.typeName == rhs.typeName && lhs.identityKind == rhs.identityKind
             && lhs.fields == rhs.fields && lhs.compressed == rhs.compressed
             && lhs.headerHash == rhs.headerHash
     }
@@ -468,17 +544,20 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
         let bodyReader = ByteBuffer(bytes: encodedBody)
         let metaHeader = try bodyReader.readUInt8()
 
-        let isStruct = (metaHeader & structTypeMetaFlag) != 0
+        let isFieldBearing = (metaHeader & fieldBearingTypeMetaFlag) != 0
         var numFields = 0
-        let registerByName: Bool
+        let identityKind: IdentityKind
         let typeID: UInt32
         let userTypeID: UInt32?
         let namespace: MetaString
         let typeName: MetaString
 
-        if isStruct {
-            registerByName = (metaHeader & registerByNameFlag) != 0
-            let compatible = (metaHeader & compatibleTypeMetaFlag) != 0
+        if isFieldBearing {
+            let rawIdentityKind = (metaHeader & identityKindMask) >> identityKindShift
+            guard let resolvedIdentityKind = IdentityKind(rawValue: rawIdentityKind) else {
+                throw ForyError.invalidData("invalid TypeMeta identity kind \(rawIdentityKind)")
+            }
+            identityKind = resolvedIdentityKind
             numFields = Int(metaHeader & UInt8(smallNumFieldsThreshold))
             if numFields == smallNumFieldsThreshold {
                 numFields += Int(try bodyReader.readVarUInt32())
@@ -489,30 +568,31 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
                         + "The data may be malicious. If the data is not malicious, please increase maxTypeFields."
                 )
             }
-            if registerByName {
-                typeID = compatible ? TypeId.namedCompatibleStruct.rawValue : TypeId.namedStruct.rawValue
-            } else {
-                typeID = compatible ? TypeId.compatibleStruct.rawValue : TypeId.structType.rawValue
-            }
+            typeID = TypeId.compatibleStruct.rawValue
         } else {
             if (metaHeader & 0b0111_0000) != 0 {
-                throw ForyError.invalidData("invalid non-struct TypeMeta kind header")
+                throw ForyError.invalidData("invalid identity-only TypeMeta kind header")
             }
-            let kind = try Self.typeID(forNonStructKindCode: metaHeader & 0b1111)
-            registerByName = Self.isNamedTypeMetaKind(kind)
+            let kind = try Self.typeID(forIdentityOnlyKindCode: metaHeader & 0b1111)
+            identityKind = .byName
             typeID = kind.rawValue
         }
 
-        if registerByName {
+        switch identityKind {
+        case .unbound:
+            userTypeID = nil
+            namespace = MetaString.empty(specialChar1: ".", specialChar2: "_")
+            typeName = MetaString.empty(specialChar1: "$", specialChar2: "_")
+        case .byID:
+            userTypeID = try bodyReader.readVarUInt32()
+            namespace = MetaString.empty(specialChar1: ".", specialChar2: "_")
+            typeName = MetaString.empty(specialChar1: "$", specialChar2: "_")
+        case .byName:
             namespace = try readName(
                 bodyReader, decoder: .namespace, encodings: namespaceMetaStringEncodings)
             typeName = try readName(
                 bodyReader, decoder: .typeName, encodings: typeNameMetaStringEncodings)
             userTypeID = nil
-        } else {
-            userTypeID = try bodyReader.readVarUInt32()
-            namespace = MetaString.empty(specialChar1: ".", specialChar2: "_")
-            typeName = MetaString.empty(specialChar1: "$", specialChar2: "_")
         }
 
         var fieldInfos: [FieldInfo] = []
@@ -526,8 +606,8 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
             fieldInfos.append(try FieldInfo.read(bodyReader))
         }
 
-        if !isStruct && !fieldInfos.isEmpty {
-            throw ForyError.invalidData("non-struct TypeMeta cannot carry field metadata")
+        if !isFieldBearing && !fieldInfos.isEmpty {
+            throw ForyError.invalidData("identity-only TypeMeta cannot carry field metadata")
         }
         if bodyReader.remaining != 0 {
             throw ForyError.invalidData("unexpected trailing bytes in TypeMeta body")
@@ -543,7 +623,7 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
             userTypeID: userTypeID,
             namespace: namespace,
             typeName: typeName,
-            registerByName: registerByName,
+            identityKind: identityKind,
             fields: fieldInfos,
             compressed: compressed,
             headerHash: typeMetaHashFromHeader(header)
@@ -556,38 +636,43 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
             throw ForyError.encodingError("unsupported TypeMeta kind \(String(describing: typeID))")
         }
 
-        if Self.isStructTypeMetaKind(resolvedTypeID) {
-            var metaHeader = structTypeMetaFlag | UInt8(min(fields.count, smallNumFieldsThreshold))
-            if resolvedTypeID == .compatibleStruct || resolvedTypeID == .namedCompatibleStruct {
-                metaHeader |= compatibleTypeMetaFlag
-            }
-            if registerByName {
-                metaHeader |= registerByNameFlag
-            }
+        if resolvedTypeID == .compatibleStruct {
+            let metaHeader =
+                fieldBearingTypeMetaFlag
+                | (identityKind.rawValue << identityKindShift)
+                | UInt8(min(fields.count, smallNumFieldsThreshold))
             buffer.writeUInt8(metaHeader)
 
             if fields.count >= smallNumFieldsThreshold {
                 buffer.writeVarUInt32(UInt32(fields.count - smallNumFieldsThreshold))
             }
+
+            switch identityKind {
+            case .unbound:
+                break
+            case .byID:
+                guard let userTypeID, userTypeID != noUserTypeID else {
+                    throw ForyError.encodingError("user type id is required in register-by-id mode")
+                }
+                buffer.writeVarUInt32(userTypeID)
+            case .byName:
+                try Self.writeName(buffer, name: namespace, encodings: namespaceMetaStringEncodings)
+                try Self.writeName(buffer, name: typeName, encodings: typeNameMetaStringEncodings)
+            }
+
+            for field in fields {
+                try field.write(buffer)
+            }
         } else {
             if !fields.isEmpty {
-                throw ForyError.encodingError("non-struct TypeMeta cannot carry field metadata")
+                throw ForyError.encodingError("identity-only TypeMeta cannot carry field metadata")
             }
-            buffer.writeUInt8(try Self.nonStructKindCode(resolvedTypeID))
-        }
-
-        if registerByName {
+            guard identityKind == .byName else {
+                throw ForyError.encodingError("identity-only TypeMeta requires BY_NAME identity")
+            }
+            buffer.writeUInt8(try Self.identityOnlyKindCode(resolvedTypeID))
             try Self.writeName(buffer, name: namespace, encodings: namespaceMetaStringEncodings)
             try Self.writeName(buffer, name: typeName, encodings: typeNameMetaStringEncodings)
-        } else {
-            guard let userTypeID, userTypeID != noUserTypeID else {
-                throw ForyError.encodingError("user type id is required in register-by-id mode")
-            }
-            buffer.writeVarUInt32(userTypeID)
-        }
-
-        for field in fields {
-            try field.write(buffer)
         }
 
         return Array(buffer.storage.prefix(buffer.count))
@@ -608,59 +693,42 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
         return UInt64(bitPattern: absSigned) & hashMask()
     }
 
-    private static func isStructTypeMetaKind(_ typeID: TypeId) -> Bool {
+    private static func isIdentityOnlyTypeMetaKind(_ typeID: TypeId) -> Bool {
         switch typeID {
-        case .structType, .compatibleStruct, .namedStruct, .namedCompatibleStruct:
+        case .namedEnum, .namedStruct, .namedExt, .namedUnion:
             return true
         default:
             return false
         }
     }
 
-    private static func isNamedTypeMetaKind(_ typeID: TypeId) -> Bool {
+    private static func identityOnlyKindCode(_ typeID: TypeId) throws -> UInt8 {
         switch typeID {
-        case .namedStruct, .namedCompatibleStruct, .namedEnum, .namedExt, .namedUnion:
-            return true
-        default:
-            return false
-        }
-    }
-
-    private static func nonStructKindCode(_ typeID: TypeId) throws -> UInt8 {
-        switch typeID {
-        case .enumType:
-            return 0
         case .namedEnum:
+            return 0
+        case .namedStruct:
             return 1
-        case .ext:
-            return 2
         case .namedExt:
-            return 3
-        case .typedUnion:
-            return 4
+            return 2
         case .namedUnion:
-            return 5
+            return 3
         default:
-            throw ForyError.encodingError("unsupported TypeMeta kind \(typeID)")
+            throw ForyError.encodingError("unsupported identity-only TypeMeta kind \(typeID)")
         }
     }
 
-    private static func typeID(forNonStructKindCode code: UInt8) throws -> TypeId {
+    private static func typeID(forIdentityOnlyKindCode code: UInt8) throws -> TypeId {
         switch code {
         case 0:
-            return .enumType
-        case 1:
             return .namedEnum
+        case 1:
+            return .namedStruct
         case 2:
-            return .ext
-        case 3:
             return .namedExt
-        case 4:
-            return .typedUnion
-        case 5:
+        case 3:
             return .namedUnion
         default:
-            throw ForyError.invalidData("unsupported TypeMeta kind code \(code)")
+            throw ForyError.invalidData("unsupported identity-only TypeMeta kind code \(code)")
         }
     }
 
@@ -716,13 +784,17 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
         let bytes = try buffer.readBytes(count: length)
         return try decoder.decode(bytes: bytes, encoding: encodings[encodingIndex])
     }
+}
 
-    func assigningFieldIDs(from localTypeMeta: TypeMeta) throws -> TypeMeta {
-        guard !fields.isEmpty else {
-            return self
-        }
-
+extension TypeMeta {
+    func assigningFieldIDs(
+        from localTypeMeta: TypeMeta,
+        promoteIfIsomorphic: Bool = false
+    ) throws -> TypeMeta {
         let localFields = localTypeMeta.fields
+        if fields.isEmpty {
+            return (promoteIfIsomorphic && localFields.isEmpty) ? localTypeMeta : self
+        }
         guard !localFields.isEmpty else {
             var resolvedFields = fields
             var changed = false
@@ -738,7 +810,7 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
                 userTypeID: userTypeID,
                 namespace: namespace,
                 typeName: typeName,
-                registerByName: registerByName,
+                identityKind: identityKind,
                 fields: resolvedFields,
                 compressed: compressed,
                 headerHash: headerHash
@@ -760,6 +832,7 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
 
         var resolvedFields = fields
         var changed = false
+        var isomorphic = fields.count == localFields.count
         var usedLocalFields = Array(repeating: false, count: localFields.count)
 
         for index in resolvedFields.indices {
@@ -805,6 +878,7 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
             }
 
             guard let (sortedIndex, _) = localMatch else {
+                isomorphic = false
                 if field.matchedFieldID != -1 {
                     resolvedFields[index].matchedFieldID = -1
                     changed = true
@@ -825,11 +899,21 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
             let localField = localFields[sortedIndex]
             let exactField = field.fieldType == localField.fieldType
             let resolvedFieldID = Int16(sortedIndex * 2 + (exactField ? 0 : 1))
+            if sortedIndex != index || !exactField {
+                isomorphic = false
+            }
             if field.matchedFieldID != resolvedFieldID {
                 resolvedFields[index].matchedFieldID = resolvedFieldID
                 changed = true
             }
             usedLocalFields[sortedIndex] = true
+        }
+
+        // Isomorphic Fast-Path Promotion: when remote fields match local fields in
+        // exact order and type (differing only by wire identity such as UNBOUND vs BY_ID),
+        // promote directly to localTypeMeta so generated exact-layout readers execute.
+        if promoteIfIsomorphic && isomorphic {
+            return localTypeMeta
         }
 
         guard changed else {
@@ -841,7 +925,7 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
             userTypeID: userTypeID,
             namespace: namespace,
             typeName: typeName,
-            registerByName: registerByName,
+            identityKind: identityKind,
             fields: resolvedFields,
             compressed: compressed,
             headerHash: headerHash
@@ -1055,15 +1139,17 @@ public final class TypeMeta: Equatable, @unchecked Sendable {
     private static func normalizeUserTypeIDForComparison(_ typeID: UInt32) -> UInt32 {
         switch typeID {
         case TypeId.structType.rawValue,
-            TypeId.compatibleStruct.rawValue,
+            TypeId.typedStruct.rawValue,
             TypeId.namedStruct.rawValue,
-            TypeId.namedCompatibleStruct.rawValue,
+            TypeId.compatibleStruct.rawValue,
             TypeId.unknown.rawValue:
             return TypeId.structType.rawValue
         case TypeId.enumType.rawValue,
+            TypeId.typedEnum.rawValue,
             TypeId.namedEnum.rawValue:
             return TypeId.enumType.rawValue
         case TypeId.ext.rawValue,
+            TypeId.typedExt.rawValue,
             TypeId.namedExt.rawValue:
             return TypeId.ext.rawValue
         case TypeId.union.rawValue,

@@ -25,7 +25,7 @@ use crate::context::WriteContext;
 use crate::error::Error;
 use crate::meta::FieldType;
 use crate::resolver::{RefFlag, RefMode};
-use crate::serializer::{core::read_group_type_info, core::read_value_type_info, Serializer};
+use crate::serializer::{core::read_value_type_info, Serializer};
 use crate::type_id::{self, need_to_write_type_for_field, PRIMITIVE_ARRAY_TYPES};
 
 pub const TRACKING_REF: u8 = 0b1;
@@ -729,17 +729,34 @@ where
                     C::read_field_with_type(context, &element_type)
                 );
             }
-            let type_info = read_group_type_info::<C, true>(context)?;
+            let type_info = C::read_group_type_info(context)?;
             let element_read_always_advances = ref_mode != RefMode::None
-                || (C::READ_DATA_ALWAYS_ADVANCES && type_info.has_exact_local_schema());
+                || (C::READ_DATA_ALWAYS_ADVANCES
+                    && type_info
+                        .as_ref()
+                        .map_or(true, |info| info.has_exact_local_schema()));
             check_collection_len::<T, COUNT_ALLOCATES, ZST_NO_BACKING>(
                 context,
                 len,
                 element_read_always_advances,
             )?;
+            if let Some(type_info) = type_info {
+                if element_read_always_advances {
+                    return (0..len)
+                        .map(|_| C::read_with_type_info(context, ref_mode, &type_info))
+                        .collect::<Result<R, Error>>();
+                }
+                return collect_with_unbacked_budget!(
+                    R,
+                    T,
+                    len,
+                    context,
+                    C::read_with_type_info(context, ref_mode, &type_info)
+                );
+            }
             if element_read_always_advances {
                 return (0..len)
-                    .map(|_| C::read_with_type_info(context, ref_mode, &type_info))
+                    .map(|_| C::read(context, ref_mode, false))
                     .collect::<Result<R, Error>>();
             }
             return collect_with_unbacked_budget!(
@@ -747,7 +764,7 @@ where
                 T,
                 len,
                 context,
-                C::read_with_type_info(context, ref_mode, &type_info)
+                C::read(context, ref_mode, false)
             );
         }
         check_collection_len::<T, COUNT_ALLOCATES, ZST_NO_BACKING>(context, len, true)?;
@@ -909,17 +926,34 @@ where
                 )
             }
         } else {
-            let type_info = read_group_type_info::<C, false>(context)?;
+            let type_info = C::read_group_type_info(context)?;
             let element_read_always_advances = elem_ref_mode != RefMode::None
-                || (C::READ_DATA_ALWAYS_ADVANCES && type_info.has_exact_local_schema());
+                || (C::READ_DATA_ALWAYS_ADVANCES
+                    && type_info
+                        .as_ref()
+                        .map_or(true, |info| info.has_exact_local_schema()));
             check_collection_len::<T, COUNT_ALLOCATES, ZST_NO_BACKING>(
                 context,
                 len,
                 element_read_always_advances,
             )?;
-            if element_read_always_advances {
+            if let Some(type_info) = type_info {
+                if element_read_always_advances {
+                    (0..len)
+                        .map(|_| C::read_with_type_info(context, elem_ref_mode, &type_info))
+                        .collect::<Result<R, Error>>()
+                } else {
+                    collect_with_unbacked_budget!(
+                        R,
+                        T,
+                        len,
+                        context,
+                        C::read_with_type_info(context, elem_ref_mode, &type_info)
+                    )
+                }
+            } else if element_read_always_advances {
                 (0..len)
-                    .map(|_| C::read_with_type_info(context, elem_ref_mode, &type_info))
+                    .map(|_| C::read(context, elem_ref_mode, false))
                     .collect::<Result<R, Error>>()
             } else {
                 collect_with_unbacked_budget!(
@@ -927,7 +961,7 @@ where
                     T,
                     len,
                     context,
-                    C::read_with_type_info(context, elem_ref_mode, &type_info)
+                    C::read(context, elem_ref_mode, false)
                 )
             }
         }

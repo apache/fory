@@ -63,16 +63,16 @@ def test_regular_functions_serialization():
         """A more complex function with default arguments."""
         return a * b + c
 
-    # Test regular function
+    # Register all types before the first root serialize/deserialize operation.
     fory.register_type(type(add_one))
-    serialized = fory.serialize(add_one)
-    deserialized = fory.deserialize(serialized)
-    assert add_one(test_input) == deserialized(test_input)
-
-    # Register the necessary types for complex functions
     fory.register_type(tuple)
     fory.register_type(list)
     # dict is already registered by default with MapSerializer
+
+    # Test regular function
+    serialized = fory.serialize(add_one)
+    deserialized = fory.deserialize(serialized)
+    assert add_one(test_input) == deserialized(test_input)
 
     # Test complex function
     serialized = fory.serialize(complex_function)

@@ -42,7 +42,9 @@ from pyfory.types import (
     get_primitive_type_size,
     is_polymorphic_type,
     is_primitive_type,
+    is_struct_type,
     is_union_type,
+    is_user_type,
 )
 from pyfory.type_util import (
     _SEQUENCE_TYPES,
@@ -198,6 +200,7 @@ class FieldInfo:
     field_type: object = None  # Recursive TypeDef schema node for this field
     assign: bool = True  # Whether a remote field value may be assigned locally
     validation_field_type: object = None  # Local schema used for compatible-read validation
+    expected_typeinfo: object = None  # Expected target TypeInfo for dynamic field reads
 
 
 class UnknownStructSerializer(Serializer):
@@ -212,6 +215,7 @@ class UnknownStructSerializer(Serializer):
         "_dynamic_fields",
         "_serializers_by_type_def",
         "_graph_memory_bytes",
+        "_unknown_struct_typeinfo",
     )
 
     def __init__(self, type_resolver, type_def=None):
@@ -224,12 +228,13 @@ class UnknownStructSerializer(Serializer):
         self._dynamic_fields = ()
         self._serializers_by_type_def = {} if type_def is None else None
         self._graph_memory_bytes = 0
+        self._unknown_struct_typeinfo = type_resolver.get_type_info(UnknownStruct, create=False)
         if type_def is None:
             return
         self._validate_type_def(type_def)
         self._field_names = tuple(field.name for field in type_def.fields)
         self._field_types = tuple(field.field_type for field in type_def.fields)
-        serializers = tuple(field_type.create_serializer(type_resolver, None) for field_type in self._field_types)
+        serializers = tuple(field_type.create_serializer(type_resolver, None, for_skip=True) for field_type in self._field_types)
         for field_type, serializer in zip(self._field_types, serializers):
             if serializer is None and not is_polymorphic_type(field_type.type_id):
                 raise TypeNotCompatibleError(f"Missing compatible field codec for type id {field_type.type_id}")
@@ -249,11 +254,11 @@ class UnknownStructSerializer(Serializer):
 
     @staticmethod
     def _validate_type_def(type_def):
-        from pyfory.meta.typedef import TypeDef, is_struct_typedef_kind
+        from pyfory.meta.typedef import TypeDef
 
         if type(type_def) is not TypeDef:
             raise TypeError("UnknownStruct requires a framework TypeDef")
-        if not is_struct_typedef_kind(type_def.type_id) or not TypeId.is_type_share_meta(type_def.type_id):
+        if type_def.type_id != TypeId.COMPATIBLE_STRUCT:
             raise TypeError("UnknownStruct requires a shared Struct TypeDef")
         if type(type_def.encoded) is not bytes or len(type_def.encoded) < 8:
             raise TypeError("UnknownStruct requires an encoded TypeDef")
@@ -324,6 +329,7 @@ class UnknownStructSerializer(Serializer):
         # RefFlag values then resolve cycles without alternate reference state.
         read_context.reference(owner)
         values = owner._values
+        skip_target = self._unknown_struct_typeinfo
         for index, name in enumerate(self._field_names):
             field_type = self._field_types[index]
             serializer = self._field_serializers[index]
@@ -334,11 +340,17 @@ class UnknownStructSerializer(Serializer):
                 else:
                     value = serializer.read(read_context)
             elif field_type.is_tracking_ref:
-                value = read_context.read_ref(serializer=None if dynamic else serializer)
+                if dynamic:
+                    value = read_context.read_ref_expected(skip_target)
+                else:
+                    value = read_context.read_ref(serializer=serializer)
             elif field_type.is_nullable and read_context.read_int8() == NULL_FLAG:
                 value = None
             else:
-                value = read_context.read_no_ref(serializer=None if dynamic else serializer)
+                if dynamic:
+                    value = read_context.read_no_ref_expected(skip_target)
+                else:
+                    value = read_context.read_no_ref(serializer=serializer)
             values[name] = value
         return owner
 
@@ -454,7 +466,7 @@ def _extract_field_infos(
     from pyfory.meta.typedef import build_field_type_with_ref
 
     visitor = StructTypeIdVisitor(fory, clz)
-    field_types = infer_field_types(clz, field_nullable=global_field_nullable)
+    field_types = infer_field_types(clz, field_nullable=global_field_nullable, type_hints_override=type_hints)
     global_ref_tracking = fory.track_ref
 
     for index, (field_name, dc_field) in enumerate(active_fields):
@@ -493,7 +505,9 @@ def _extract_field_infos(
         # - Compatible ref-tracked struct fields carry type info for xlang
         #   parity with other runtimes
         # - If explicitly set (not None): use that value for non-ref fields
-        # - Otherwise: write type info for polymorphic types that are not registered by id
+        # - Otherwise: concrete schema-consistent struct fields omit type info
+        #   (matching Fory 2.0 declared-type framing across ID/name/UNBOUND);
+        #   evolving/polymorphic fields write type info.
         is_abstract = _is_abstract_type(unwrapped_type)
         if fory.compatible and runtime_ref and is_polymorphic_type(type_id):
             effective_dynamic = True
@@ -504,9 +518,17 @@ def _extract_field_infos(
         elif meta.dynamic is not None:
             # Explicit configuration takes precedence
             effective_dynamic = meta.dynamic
+        elif type_id == TypeId.COMPATIBLE_STRUCT:
+            effective_dynamic = True
+        elif not fory.compatible and is_struct_type(type_id) and serializer is not None:
+            effective_dynamic = False
         else:
             # Registered-by-id types have stable serializers, so no per-field type info is needed.
             effective_dynamic = is_polymorphic_type(type_id) and not fory.is_registered_by_id(unwrapped_type)
+
+        expected_typeinfo = None
+        if effective_dynamic and not is_abstract and unwrapped_type is not typing.Any and unwrapped_type is not object:
+            expected_typeinfo = fory.resolve_field_target_type_info(unwrapped_type)
 
         field_info = FieldInfo(
             name=field_name,
@@ -521,6 +543,7 @@ def _extract_field_infos(
             serializer=serializer,
             unwrapped_type=unwrapped_type,
             field_type=field_type,
+            expected_typeinfo=expected_typeinfo,
         )
         field_infos.append(field_info)
 
@@ -598,10 +621,11 @@ class DataClassSerializer(Serializer):
         ref_fields: Dict[str, bool] = None,
         field_infos: List[FieldInfo] = None,
         fields_from_typedef: bool = False,
+        type_hints_override: dict = None,
     ):
         super().__init__(type_resolver, clz)
 
-        self._type_hints = get_type_hints(clz)
+        self._type_hints = type_hints_override if type_hints_override is not None else get_type_hints(clz)
         self._has_slots = hasattr(clz, "__slots__")
 
         self._fields_from_typedef = fields_from_typedef or (field_names is not None and serializers is not None)
@@ -665,13 +689,24 @@ class DataClassSerializer(Serializer):
 
         self._field_name_interned = {name: sys.intern(name) for name in self._field_names}
         self._current_class_field_names = set(self._get_field_names(self.type_))
+        field_info_by_name = {fi.name: fi for fi in self._field_infos}
         self._assign_fields = [
-            bool(getattr(self._field_infos[index], "assign", True)) if index < len(self._field_infos) else True
-            for index in range(len(self._field_names))
+            bool(getattr(self._field_infos[index], "assign", True))
+            if (self._fields_from_typedef and index < len(self._field_infos))
+            else bool(getattr(field_info_by_name.get(field_name), "assign", True))
+            for index, field_name in enumerate(self._field_names)
         ]
         self._validation_field_types = [
-            getattr(self._field_infos[index], "validation_field_type", None) if index < len(self._field_infos) else None
-            for index in range(len(self._field_names))
+            getattr(self._field_infos[index], "validation_field_type", None)
+            if (self._fields_from_typedef and index < len(self._field_infos))
+            else getattr(field_info_by_name.get(field_name), "validation_field_type", None)
+            for index, field_name in enumerate(self._field_names)
+        ]
+        self._expected_typeinfos = [
+            getattr(self._field_infos[index], "expected_typeinfo", None)
+            if (self._fields_from_typedef and index < len(self._field_infos))
+            else getattr(field_info_by_name.get(field_name), "expected_typeinfo", None)
+            for index, field_name in enumerate(self._field_names)
         ]
         self._has_validation_fields = any(field_type is not None for field_type in self._validation_field_types)
         self._assigned_field_names = {
@@ -767,6 +802,7 @@ class DataClassSerializer(Serializer):
         is_basic,
         is_tracking_ref,
         is_compatible_scalar_field,
+        expected_typeinfo=None,
     ):
         if is_nullable and is_basic:
             if read_context.read_int8() == NULL_FLAG:
@@ -775,7 +811,11 @@ class DataClassSerializer(Serializer):
         if is_basic:
             return serializer.read(read_context)
         if is_tracking_ref:
-            return read_context.read_ref(serializer=None if is_dynamic else serializer)
+            if is_dynamic:
+                if expected_typeinfo is not None:
+                    return read_context.read_ref_expected(expected_typeinfo)
+                return read_context.read_ref()
+            return read_context.read_ref(serializer=serializer)
         if is_nullable:
             flag = read_context.read_int8()
             if flag == NULL_FLAG:
@@ -785,6 +825,8 @@ class DataClassSerializer(Serializer):
 
                 raise ForyInvalidDataError(f"Invalid compatible scalar null flag: {flag}")
         if is_dynamic:
+            if expected_typeinfo is not None:
+                return read_context.read_no_ref_expected(expected_typeinfo)
             return read_context.read_no_ref()
         return read_context.read_no_ref(serializer=serializer)
 
@@ -877,6 +919,7 @@ class DataClassSerializer(Serializer):
                 is_tracking_ref = self._ref_fields.get(field_name, False)
                 is_basic = self._basic_field_flags[index]
                 is_compatible_scalar_field = self._compatible_scalar_field_flags[index]
+                expected_typeinfo = self._expected_typeinfos[index]
                 if field_name not in self._current_class_field_names or not self._assign_fields[index]:
                     self._read_field_value(
                         read_context,
@@ -886,6 +929,7 @@ class DataClassSerializer(Serializer):
                         is_basic,
                         is_tracking_ref,
                         is_compatible_scalar_field,
+                        expected_typeinfo,
                     )
                     continue
                 field_value = self._read_field_value(
@@ -896,6 +940,7 @@ class DataClassSerializer(Serializer):
                     is_basic,
                     is_tracking_ref,
                     is_compatible_scalar_field,
+                    expected_typeinfo,
                 )
                 validation_field_type = self._validation_field_types[index]
                 if validation_field_type is None:
@@ -923,6 +968,7 @@ class DataClassSerializer(Serializer):
                         is_basic,
                         is_tracking_ref,
                         is_compatible_scalar_field,
+                        self._expected_typeinfos[index],
                     )
                     interned_name = self._field_name_interned[field_name]
                     if obj_dict is not None:
@@ -945,6 +991,7 @@ class DataClassSerializer(Serializer):
                         is_basic,
                         is_tracking_ref,
                         is_compatible_scalar_field,
+                        self._expected_typeinfos[index],
                     )
                     validation_field_type = self._validation_field_types[index]
                     if validation_field_type is None:
@@ -1104,12 +1151,13 @@ class StructFieldSerializerVisitor(TypeVisitor):
         # Infer type recursively for type such as List[Dict[str, str]]
         elem_type, elem_ref_override = unwrap_ref(elem_type)
         elem_serializer = infer_field("item", elem_type, self, types_path=types_path)
+        elem_type_info = self.type_resolver.resolve_field_target_type_info(elem_type)
         origin = _get_origin(types_path[-1]) or types_path[-1]
         if origin in (abc.Sequence, abc.MutableSequence):
             from pyfory.collection import SequenceSerializer
 
-            return SequenceSerializer(self.type_resolver, list, elem_serializer, elem_ref_override)
-        return ListSerializer(self.type_resolver, list, elem_serializer, elem_ref_override)
+            return SequenceSerializer(self.type_resolver, list, elem_serializer, elem_ref_override, elem_type_info=elem_type_info)
+        return ListSerializer(self.type_resolver, list, elem_serializer, elem_ref_override, elem_type_info=elem_type_info)
 
     def visit_set(self, field_name, elem_type, types_path=None):
         from pyfory.serializer import SetSerializer  # Local import
@@ -1118,12 +1166,13 @@ class StructFieldSerializerVisitor(TypeVisitor):
         # Infer type recursively for type such as Set[Dict[str, str]]
         elem_type, elem_ref_override = unwrap_ref(elem_type)
         elem_serializer = infer_field("item", elem_type, self, types_path=types_path)
+        elem_type_info = self.type_resolver.resolve_field_target_type_info(elem_type)
         origin = _get_origin(types_path[-1]) or types_path[-1]
         if origin in (abc.Set, abc.MutableSet):
             from pyfory.collection import SetCollectionSerializer
 
-            return SetCollectionSerializer(self.type_resolver, set, elem_serializer, elem_ref_override)
-        return SetSerializer(self.type_resolver, set, elem_serializer, elem_ref_override)
+            return SetCollectionSerializer(self.type_resolver, set, elem_serializer, elem_ref_override, elem_type_info=elem_type_info)
+        return SetSerializer(self.type_resolver, set, elem_serializer, elem_ref_override, elem_type_info=elem_type_info)
 
     def visit_tuple(self, field_name, elem_types, types_path=None):
         from pyfory.serializer import TupleSerializer  # Local import
@@ -1133,7 +1182,8 @@ class StructFieldSerializerVisitor(TypeVisitor):
         if elem_type is not None:
             elem_type, elem_ref_override = unwrap_ref(elem_type)
             elem_serializer = infer_field("item", elem_type, self, types_path=types_path)
-            return TupleSerializer(self.type_resolver, tuple, elem_serializer, elem_ref_override)
+            elem_type_info = self.type_resolver.resolve_field_target_type_info(elem_type)
+            return TupleSerializer(self.type_resolver, tuple, elem_serializer, elem_ref_override, elem_type_info=elem_type_info)
         return TupleSerializer(self.type_resolver, tuple)
 
     def visit_dict(self, field_name, key_type, value_type, types_path=None):
@@ -1145,6 +1195,8 @@ class StructFieldSerializerVisitor(TypeVisitor):
         value_type, value_ref_override = unwrap_ref(value_type)
         key_serializer = infer_field("key", key_type, self, types_path=types_path)
         value_serializer = infer_field("value", value_type, self, types_path=types_path)
+        key_type_info = self.type_resolver.resolve_field_target_type_info(key_type)
+        value_type_info = self.type_resolver.resolve_field_target_type_info(value_type)
         origin = _get_origin(types_path[-1]) or types_path[-1]
         if origin in (abc.Mapping, abc.MutableMapping):
             from pyfory.collection import MappingSerializer
@@ -1157,14 +1209,14 @@ class StructFieldSerializerVisitor(TypeVisitor):
             value_serializer,
             key_ref_override,
             value_ref_override,
+            key_type_info=key_type_info,
+            value_type_info=value_type_info,
         )
 
     def visit_customized(self, field_name, type_, types_path=None):
-        if issubclass(type_, enum.Enum):
+        if isinstance(type_, type) and issubclass(type_, enum.Enum):
             return self.type_resolver.get_serializer(type_)
-        # For custom types (dataclasses, etc.), try to get or create serializer
-        # This enables field-level serializer resolution for types like inner structs
-        typeinfo = self.type_resolver.get_type_info(type_, create=False)
+        typeinfo = self.type_resolver.resolve_field_target_type_info(type_)
         if typeinfo is not None:
             return typeinfo.serializer
         return None
@@ -1344,20 +1396,7 @@ def compute_struct_fingerprint(type_resolver, field_names, serializers, nullable
 
 
 def _normalize_schema_fingerprint_type_id(type_id):
-    if type_id in {
-        TypeId.UNKNOWN,
-        TypeId.ENUM,
-        TypeId.NAMED_ENUM,
-        TypeId.STRUCT,
-        TypeId.COMPATIBLE_STRUCT,
-        TypeId.NAMED_STRUCT,
-        TypeId.NAMED_COMPATIBLE_STRUCT,
-        TypeId.EXT,
-        TypeId.NAMED_EXT,
-        TypeId.UNION,
-        TypeId.TYPED_UNION,
-        TypeId.NAMED_UNION,
-    }:
+    if type_id == TypeId.UNKNOWN or is_user_type(type_id):
         return TypeId.UNKNOWN
     return type_id
 
@@ -1371,7 +1410,9 @@ def _leaf_schema_fingerprint_type_id(type_resolver, type_hint):
     if is_primitive_array_type(type_hint):
         return type_resolver.get_type_info(type_hint).type_id
     if is_subclass(type_hint, enum.Enum):
-        return _normalize_schema_fingerprint_type_id(type_resolver.get_type_info(type_hint).type_id)
+        return TypeId.UNKNOWN
+    if isinstance(type_hint, type) and dataclasses.is_dataclass(type_hint):
+        return TypeId.UNKNOWN
     if type_hint in basic_types:
         return _normalize_schema_fingerprint_type_id(type_resolver.get_type_info(type_hint).type_id)
     typeinfo = type_resolver.get_type_info(type_hint, create=False)
@@ -1545,7 +1586,7 @@ class StructTypeIdVisitor(TypeVisitor):
         return TypeId.MAP, key_ids, value_ids
 
     def visit_customized(self, field_name, type_, types_path=None):
-        typeinfo = self.type_resolver.get_type_info(type_, create=False)
+        typeinfo = self.type_resolver.resolve_field_target_type_info(type_)
         if typeinfo is None:
             return [TypeId.UNKNOWN]
         return [typeinfo.type_id]

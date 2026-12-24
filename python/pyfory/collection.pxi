@@ -136,10 +136,11 @@ cdef class ListSerializer
 cdef inline bint needs_element_type_info(uint8_t type_id):
     return (
         type_id == <uint8_t>TypeId.STRUCT
-        or type_id == <uint8_t>TypeId.COMPATIBLE_STRUCT
+        or type_id == <uint8_t>TypeId.TYPED_STRUCT
         or type_id == <uint8_t>TypeId.NAMED_STRUCT
-        or type_id == <uint8_t>TypeId.NAMED_COMPATIBLE_STRUCT
+        or type_id == <uint8_t>TypeId.COMPATIBLE_STRUCT
         or type_id == <uint8_t>TypeId.EXT
+        or type_id == <uint8_t>TypeId.TYPED_EXT
         or type_id == <uint8_t>TypeId.NAMED_EXT
     )
 
@@ -150,8 +151,9 @@ cdef class CollectionSerializer(Serializer):
     cdef int8_t elem_tracking_ref
     cdef object elem_type
     cdef TypeInfo elem_type_info
+    cdef TypeInfo _expected_elem_type_info
 
-    def __init__(self, type_resolver, type_, elem_serializer=None, elem_tracking_ref=None):
+    def __init__(self, type_resolver, type_, elem_serializer=None, elem_tracking_ref=None, elem_type_info=None):
         super().__init__(type_resolver, type_)
         self.read_data_always_advances = True
         self.elem_serializer = elem_serializer
@@ -162,9 +164,13 @@ cdef class CollectionSerializer(Serializer):
         if elem_serializer is None:
             self.elem_type = None
             self.elem_type_info = self.type_resolver.get_type_info(None)
+            self._expected_elem_type_info = elem_type_info
         else:
             self.elem_type = elem_serializer.type_
-            self.elem_type_info = self.type_resolver.get_type_info(self.elem_type)
+            self.elem_type_info = (
+                elem_type_info if elem_type_info is not None else self.type_resolver.get_type_info(self.elem_type)
+            )
+            self._expected_elem_type_info = self.elem_type_info
             if elem_tracking_ref is None:
                 self.elem_tracking_ref = <int8_t>elem_serializer.need_to_write_ref
 
@@ -593,13 +599,14 @@ cdef inline object get_next_element(
     Buffer buffer,
     RefReader ref_reader,
     TypeResolver type_resolver,
+    TypeInfo expected_typeinfo=None,
 ):
     cdef int32_t ref_id = ref_reader.try_preserve_ref_id(buffer)
     cdef TypeInfo typeinfo
     cdef object obj
     if ref_id < NOT_NULL_VALUE_FLAG:
         return ref_reader.get_read_ref()
-    typeinfo = type_resolver.read_type_info(read_context)
+    typeinfo = type_resolver.read_type_info(read_context, expected_typeinfo)
     obj = typeinfo.serializer.read(read_context)
     ref_reader.set_read_ref(ref_id, obj)
     return obj
@@ -661,7 +668,7 @@ cdef class ListSerializer(CollectionSerializer):
             if (collect_flag & COLL_IS_DECL_ELEMENT_TYPE) == 0:
                 typeinfo = type_resolver.read_type_info(
                     read_context,
-                    self.elem_type_info if elem_serializer is not None else None,
+                    self._expected_elem_type_info,
                 )
                 elem_serializer = typeinfo.serializer
             else:
@@ -706,7 +713,7 @@ cdef class ListSerializer(CollectionSerializer):
         has_null = (collect_flag & COLL_HAS_NULL) != 0
         if tracking_ref:
             for i in range(len_):
-                elem = get_next_element(read_context, buffer, ref_reader, type_resolver)
+                elem = get_next_element(read_context, buffer, ref_reader, type_resolver, self._expected_elem_type_info)
                 if published_list:
                     append_reserved_list_item(list_, i, elem)
                 else:
@@ -716,7 +723,7 @@ cdef class ListSerializer(CollectionSerializer):
             return list_
         if not has_null:
             for i in range(len_):
-                typeinfo = type_resolver.read_type_info(read_context)
+                typeinfo = type_resolver.read_type_info(read_context, self._expected_elem_type_info)
                 type_id = typeinfo.type_id
                 if type_id == <uint8_t>TypeId.STRING:
                     elem = buffer.read_string()
@@ -744,7 +751,7 @@ cdef class ListSerializer(CollectionSerializer):
             if head_flag == NULL_FLAG:
                 elem = None
             else:
-                typeinfo = type_resolver.read_type_info(read_context)
+                typeinfo = type_resolver.read_type_info(read_context, self._expected_elem_type_info)
                 type_id = typeinfo.type_id
                 if type_id == <uint8_t>TypeId.STRING:
                     elem = buffer.read_string()
@@ -820,7 +827,7 @@ cdef class TupleSerializer(CollectionSerializer):
             if (collect_flag & COLL_IS_DECL_ELEMENT_TYPE) == 0:
                 typeinfo = type_resolver.read_type_info(
                     read_context,
-                    self.elem_type_info if elem_serializer is not None else None,
+                    self._expected_elem_type_info,
                 )
                 elem_serializer = typeinfo.serializer
             else:
@@ -861,14 +868,14 @@ cdef class TupleSerializer(CollectionSerializer):
         has_null = (collect_flag & COLL_HAS_NULL) != 0
         if tracking_ref:
             for i in range(len_):
-                elem = get_next_element(read_context, buffer, ref_reader, type_resolver)
+                elem = get_next_element(read_context, buffer, ref_reader, type_resolver, self._expected_elem_type_info)
                 Py_INCREF(elem)
                 PyTuple_SET_ITEM(tuple_, i, elem)
             read_context.decrease_depth()
             return tuple_
         if not has_null:
             for i in range(len_):
-                typeinfo = type_resolver.read_type_info(read_context)
+                typeinfo = type_resolver.read_type_info(read_context, self._expected_elem_type_info)
                 type_id = typeinfo.type_id
                 if type_id == <uint8_t>TypeId.STRING:
                     elem = buffer.read_string()
@@ -893,7 +900,7 @@ cdef class TupleSerializer(CollectionSerializer):
             if head_flag == NULL_FLAG:
                 elem = None
             else:
-                typeinfo = type_resolver.read_type_info(read_context)
+                typeinfo = type_resolver.read_type_info(read_context, self._expected_elem_type_info)
                 type_id = typeinfo.type_id
                 if type_id == <uint8_t>TypeId.STRING:
                     elem = buffer.read_string()
@@ -974,7 +981,7 @@ cdef class SetSerializer(CollectionSerializer):
             return instance
         if (collect_flag & COLL_IS_SAME_TYPE) != 0:
             if (collect_flag & COLL_IS_DECL_ELEMENT_TYPE) == 0:
-                typeinfo = type_resolver.read_type_info(read_context)
+                typeinfo = type_resolver.read_type_info(read_context, self._expected_elem_type_info)
                 elem_serializer = typeinfo.serializer
             else:
                 if elem_serializer is None:
@@ -1015,12 +1022,12 @@ cdef class SetSerializer(CollectionSerializer):
         has_null = (collect_flag & COLL_HAS_NULL) != 0
         if tracking_ref:
             for _ in range(len_):
-                instance.add(get_next_element(read_context, buffer, ref_reader, type_resolver))
+                instance.add(get_next_element(read_context, buffer, ref_reader, type_resolver, self._expected_elem_type_info))
             read_context.decrease_depth()
             return instance
         if not has_null:
             for _ in range(len_):
-                typeinfo = type_resolver.read_type_info(read_context)
+                typeinfo = type_resolver.read_type_info(read_context, self._expected_elem_type_info)
                 type_id = typeinfo.type_id
                 if type_id == <uint8_t>TypeId.STRING:
                     instance.add(buffer.read_string())
@@ -1043,7 +1050,7 @@ cdef class SetSerializer(CollectionSerializer):
             if head_flag == NULL_FLAG:
                 instance.add(None)
             else:
-                typeinfo = type_resolver.read_type_info(read_context)
+                typeinfo = type_resolver.read_type_info(read_context, self._expected_elem_type_info)
                 type_id = typeinfo.type_id
                 if type_id == <uint8_t>TypeId.STRING:
                     instance.add(buffer.read_string())
@@ -1073,6 +1080,8 @@ cdef class MapSerializer(Serializer):
     cdef Serializer value_serializer
     cdef Serializer key_write_serializer
     cdef Serializer value_write_serializer
+    cdef TypeInfo key_type_info
+    cdef TypeInfo value_type_info
     cdef bint key_tracking_ref
     cdef bint value_tracking_ref
     cdef FlatIntMap[uint64_t, PyObjectPtr] _key_typeinfo_cache
@@ -1088,6 +1097,8 @@ cdef class MapSerializer(Serializer):
         value_tracking_ref=None,
         key_write_type_info=False,
         value_write_type_info=False,
+        key_type_info=None,
+        value_type_info=None,
     ):
         super().__init__(type_resolver, type_)
         self.read_data_always_advances = True
@@ -1097,6 +1108,18 @@ cdef class MapSerializer(Serializer):
         # reader must still accept declared chunks from an exact peer.
         self.key_write_serializer = None if key_write_type_info else key_serializer
         self.value_write_serializer = None if value_write_type_info else value_serializer
+        if key_type_info is not None:
+            self.key_type_info = key_type_info
+        elif key_serializer is not None:
+            self.key_type_info = type_resolver.get_type_info(key_serializer.type_, create=False)
+        else:
+            self.key_type_info = None
+        if value_type_info is not None:
+            self.value_type_info = value_type_info
+        elif value_serializer is not None:
+            self.value_type_info = type_resolver.get_type_info(value_serializer.type_, create=False)
+        else:
+            self.value_type_info = None
         self._key_typeinfo_cache = FlatIntMap[uint64_t, PyObjectPtr](4)
         self._value_typeinfo_cache = FlatIntMap[uint64_t, PyObjectPtr](4)
         self.key_tracking_ref = False
@@ -1403,7 +1426,10 @@ cdef class MapSerializer(Serializer):
                         else:
                             key = self._read_obj_no_ref(key_serializer, read_context)
                     else:
-                        key = read_context.read_ref()
+                        if self.key_type_info is not None:
+                            key = read_context.read_ref_expected(self.key_type_info)
+                        else:
+                            key = read_context.read_ref()
                     map_[key] = None
                 elif not value_has_null:
                     track_value_ref = (chunk_header & TRACKING_VALUE_REF) != 0
@@ -1421,7 +1447,10 @@ cdef class MapSerializer(Serializer):
                         else:
                             value = self._read_obj_no_ref(value_serializer, read_context)
                     else:
-                        value = read_context.read_ref()
+                        if self.value_type_info is not None:
+                            value = read_context.read_ref_expected(self.value_type_info)
+                        else:
+                            value = read_context.read_ref()
                     map_[None] = value
                 else:
                     map_[None] = None
@@ -1447,13 +1476,13 @@ cdef class MapSerializer(Serializer):
                 if key_serializer is None:
                     raise_missing_declared_serializer(1)
             else:
-                key_serializer = self.type_resolver.read_type_info(read_context).serializer
+                key_serializer = self.type_resolver.read_type_info(read_context, self.key_type_info).serializer
             if value_is_declared_type:
                 value_serializer = self.value_serializer
                 if value_serializer is None:
                     raise_missing_declared_serializer(2)
             else:
-                value_serializer = self.type_resolver.read_type_info(read_context).serializer
+                value_serializer = self.type_resolver.read_type_info(read_context, self.value_type_info).serializer
             entry_read_always_advances = (
                 track_key_ref
                 or track_value_ref

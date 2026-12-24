@@ -26,8 +26,11 @@ Android artifact is required for core object serialization.
 
 Use core object serialization on Android:
 
-- `Fory#serialize(Object)` and `Fory#deserialize(byte[])`.
-- `BaseFory#deserialize(ByteBuffer)` for heap, direct, and read-only `ByteBuffer` inputs.
+- `Fory#serialize(Object)` with declared-type `Fory#deserialize(byte[], Class<T>)` or
+  `Fory#deserialize(byte[], TypeRef<T>)` (no registration required for plain data classes).
+- Untyped `Fory#deserialize(byte[])` and `BaseFory#deserialize(ByteBuffer)` for heap, direct, and
+  read-only `ByteBuffer` inputs (requires registration for custom classes under
+  `requireClassRegistration(true)`).
 - Stream, channel, and out-of-band buffer APIs through byte-array, heap-buffer, or `ByteBuffer` copy
   paths.
 - Java collections/maps and xlang collections/maps.
@@ -141,7 +144,7 @@ the existing Fory Java implementation plus Kotlin serializers from
 build time.
 
 Use this page for Android setup and release-build constraints. Use
-[Static Generated Serializers](static-generated-serializers.md) for the Kotlin
+[Static Generated Serializers](../kotlin/static-generated-serializers.md) for the Kotlin
 KSP serializer model itself. If your Android project also contains Java
 `@ForyStruct` classes, use the Java annotation processor documented in
 [Java Static Generated Serializers](../java/static-generated-serializers.md).
@@ -171,24 +174,29 @@ rules must be packaged with that library artifact.
 
 ## Fory Setup
 
-Create the Fory instance with `ForyKotlin.builder().withXlang(true)`, then register application classes
-through the Kotlin `register<T>` extension or the normal Fory Java registration
-APIs.
+Create the Fory instance with `ForyKotlin.builder().withXlang(true)` and deserialize `@ForyStruct`
+models directly with the Kotlin `deserialize<T>` extension:
 
 ```kotlin
 import org.apache.fory.kotlin.ForyKotlin
-import org.apache.fory.kotlin.register
+import org.apache.fory.kotlin.deserialize
 
 val fory = ForyKotlin.builder()
     .withXlang(true)
-    .requireClassRegistration(true)
     .build()
 
-fory.register<User>("example.User")
+val bytes = fory.serialize(user)
+val decoded = fory.deserialize<User>(bytes)
 ```
 
-Do not reference generated serializer classes from application code. Fory
-resolves generated serializers from the registered target class.
+Fory auto-discovers KSP-generated `<Target>_ForySerializer` classes from the target class even
+without registration on declared-type reads. Register classes with `fory.register<User>("example.User")`
+only when using polymorphic fields (`Any`, interfaces, sealed/abstract types), untyped reads
+(`fory.deserialize(bytes)` or `deserialize(ByteBuffer)`), explicit ID/name wire contracts, or
+`@ForyUnion` sealed classes (`KotlinSerializers.registerUnion(...)`).
+
+Do not reference generated serializer classes from application code. Fory resolves generated
+serializers from the target class.
 
 ## Xlang Schema Mode
 

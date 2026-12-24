@@ -21,6 +21,7 @@ package org.apache.fory.serializer.collection;
 
 import java.io.Externalizable;
 import java.lang.invoke.MethodHandle;
+import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -48,6 +49,7 @@ import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.LinkedBlockingQueue;
+import org.apache.fory.Fory;
 import org.apache.fory.collection.CollectionSnapshot;
 import org.apache.fory.context.CopyContext;
 import org.apache.fory.context.ReadContext;
@@ -69,6 +71,7 @@ import org.apache.fory.serializer.GraphMemoryEstimates;
 import org.apache.fory.serializer.ReplaceResolveSerializer;
 import org.apache.fory.serializer.Serializer;
 import org.apache.fory.serializer.Serializers;
+import org.apache.fory.type.GenericType;
 import org.apache.fory.util.Preconditions;
 
 /**
@@ -207,7 +210,16 @@ public class CollectionSerializers {
       if (config.isXlang()) {
         return super.read(readContext);
       } else {
-        Object[] array = (Object[]) readContext.readRef();
+        GenericType genericType = readContext.getGenerics().nextGenericType(readContext.getDepth());
+        GenericType elemGenericType = genericType == null ? null : genericType.getTypeParameter0();
+        Class<?> elemClass = elemGenericType == null ? null : elemGenericType.getCls();
+        Object[] array;
+        if (elemClass != null && elemClass != Object.class) {
+          Class<?> arrayClass = Array.newInstance(elemClass, 0).getClass();
+          array = (Object[]) readRefWithTarget(readContext, typeResolver, arrayClass, null);
+        } else {
+          array = (Object[]) readContext.readRef();
+        }
         Preconditions.checkNotNull(array);
         readContext.reserveGraphMemory(listViewOwnerBytes);
         return Arrays.asList(array);
@@ -511,7 +523,7 @@ public class CollectionSerializers {
       if (config.isXlang()) {
         throw new UnsupportedOperationException();
       } else {
-        Object value = readContext.readRef();
+        Object value = readSingleElementRef(readContext, typeResolver);
         readContext.reserveGraphMemory(SINGLETON_LIST_OWNER_BYTES);
         return Collections.singletonList(value);
       }
@@ -543,11 +555,45 @@ public class CollectionSerializers {
       if (config.isXlang()) {
         throw new UnsupportedOperationException();
       } else {
-        Object value = readContext.readRef();
+        Object value = readSingleElementRef(readContext, typeResolver);
         readContext.reserveGraphMemory(SINGLETON_SET_OWNER_BYTES);
         return Collections.singleton(value);
       }
     }
+  }
+
+  private static Object readSingleElementRef(ReadContext readContext, TypeResolver typeResolver) {
+    GenericType genericType = readContext.getGenerics().nextGenericType(readContext.getDepth());
+    GenericType elemGenericType = genericType == null ? null : genericType.getTypeParameter0();
+    Class<?> elemClass = elemGenericType == null ? null : elemGenericType.getCls();
+    if (elemClass != null && elemClass != Object.class) {
+      return readRefWithTarget(readContext, typeResolver, elemClass, elemGenericType);
+    }
+    return readContext.readRef();
+  }
+
+  private static Object readRefWithTarget(
+      ReadContext readContext,
+      TypeResolver typeResolver,
+      Class<?> targetClass,
+      GenericType pushGenericType) {
+    boolean push = pushGenericType != null && pushGenericType.hasGenericParameters();
+    if (push) {
+      readContext.getGenerics().pushGenericType(pushGenericType, readContext.getDepth());
+    }
+    Object v;
+    int nextReadRefId = readContext.tryPreserveRefId();
+    if (nextReadRefId >= Fory.NOT_NULL_VALUE_FLAG) {
+      TypeInfo typeInfo = typeResolver.readTypeInfo(readContext, targetClass);
+      v = readContext.readNonRef(typeInfo);
+      readContext.setReadRef(nextReadRefId, v);
+    } else {
+      v = readContext.getReadRef();
+    }
+    if (push) {
+      readContext.getGenerics().popGenericType(readContext.getDepth());
+    }
+    return v;
   }
 
   public static final class ConcurrentSkipListSetSerializer

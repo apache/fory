@@ -1118,9 +1118,9 @@ func dynamicReferenceEnvelopeBytes() throws {
     #expect(
         Array(bytes.prefix(5))
             == [
-                ForyHeaderFlag.isXlang,
+                ForyHeaderFlag.xlangV2,
                 UInt8(bitPattern: RefFlag.notNullValue.rawValue),
-                UInt8(truncatingIfNeeded: TypeId.structType.rawValue),
+                UInt8(truncatingIfNeeded: TypeId.typedStruct.rawValue),
                 77,
                 UInt8(bitPattern: RefFlag.refValue.rawValue)
             ]

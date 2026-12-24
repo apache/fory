@@ -38,7 +38,7 @@ class ChildWithShadow(Parent):
 
 def test_shadowed_fields_serialization():
     """Serialization with shadowed and inherited fields."""
-    fory = Fory(xlang=True, compatible=False)
+    fory = Fory(xlang=True, compatible=True)
     fory.register(Parent, name="test.Parent")
     fory.register(ChildWithShadow, name="test.ChildWithShadow")
 

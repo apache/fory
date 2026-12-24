@@ -877,6 +877,51 @@ void run_fory_deserialize_benchmark(benchmark::State &state, Factory factory) {
   }
 }
 
+template <typename WriteT, typename ReadT, typename Factory>
+void run_fory_unregistered_deserialize_benchmark(benchmark::State &state,
+                                                 Factory factory) {
+  auto writer = new_benchmark_fory();
+  auto reader = new_benchmark_fory();
+  const bool mismatch = schema_mismatch_enabled();
+  WriteT obj = factory();
+  auto serialized = writer.serialize(obj);
+  if (!serialized.ok()) {
+    state.SkipWithError("Unregistered serialization failed");
+    return;
+  }
+  auto &bytes = serialized.value();
+
+  if (mismatch) {
+    auto test_result = reader.deserialize<ReadT>(bytes.data(), bytes.size());
+    if (!test_result.ok()) {
+      state.SkipWithError(
+          "Unregistered schema-mismatch deserialization test failed");
+      return;
+    }
+    try {
+      verify_schema_mismatch_read(test_result.value(), obj);
+    } catch (const std::exception &e) {
+      state.SkipWithError(e.what());
+      return;
+    }
+    for (auto _ : state) {
+      auto result = reader.deserialize<ReadT>(bytes.data(), bytes.size());
+      benchmark::DoNotOptimize(result);
+    }
+    return;
+  }
+
+  auto test_result = reader.deserialize<WriteT>(bytes.data(), bytes.size());
+  if (!test_result.ok()) {
+    state.SkipWithError("Unregistered deserialization test failed");
+    return;
+  }
+  for (auto _ : state) {
+    auto result = reader.deserialize<WriteT>(bytes.data(), bytes.size());
+    benchmark::DoNotOptimize(result);
+  }
+}
+
 template <typename T, typename Factory>
 void run_msgpack_serialize_benchmark(benchmark::State &state, Factory factory) {
   if (reject_non_fory_schema_mismatch(state)) {
@@ -1113,6 +1158,30 @@ static void BM_Fory_MediaContent_Deserialize(benchmark::State &state) {
 }
 BENCHMARK(BM_Fory_MediaContent_Deserialize);
 
+static void
+BM_Fory_MediaContent_Unregistered_Serialize(benchmark::State &state) {
+  auto fory = new_benchmark_fory();
+  MediaContent obj = create_media_content();
+
+  fory::Buffer buffer;
+  buffer.reserve(4096);
+
+  for (auto _ : state) {
+    buffer.writer_index(0);
+    auto result = fory.serialize_to(buffer, obj);
+    benchmark::DoNotOptimize(result);
+    benchmark::DoNotOptimize(buffer.data());
+  }
+}
+BENCHMARK(BM_Fory_MediaContent_Unregistered_Serialize);
+
+static void
+BM_Fory_MediaContent_Unregistered_Deserialize(benchmark::State &state) {
+  run_fory_unregistered_deserialize_benchmark<MediaContent, MediaContentV2>(
+      state, create_media_content);
+}
+BENCHMARK(BM_Fory_MediaContent_Unregistered_Deserialize);
+
 static void BM_Protobuf_MediaContent_Deserialize(benchmark::State &state) {
   if (reject_non_fory_schema_mismatch(state)) {
     return;
@@ -1299,6 +1368,31 @@ static void BM_Fory_MediaContentList_Deserialize(benchmark::State &state) {
       state, create_media_content_list);
 }
 BENCHMARK(BM_Fory_MediaContentList_Deserialize);
+
+static void
+BM_Fory_MediaContentList_Unregistered_Serialize(benchmark::State &state) {
+  auto fory = new_benchmark_fory();
+  MediaContentList obj = create_media_content_list();
+
+  fory::Buffer buffer;
+  buffer.reserve(131072);
+
+  for (auto _ : state) {
+    buffer.writer_index(0);
+    auto result = fory.serialize_to(buffer, obj);
+    benchmark::DoNotOptimize(result);
+    benchmark::DoNotOptimize(buffer.data());
+  }
+}
+BENCHMARK(BM_Fory_MediaContentList_Unregistered_Serialize);
+
+static void
+BM_Fory_MediaContentList_Unregistered_Deserialize(benchmark::State &state) {
+  run_fory_unregistered_deserialize_benchmark<MediaContentList,
+                                              MediaContentListV2>(
+      state, create_media_content_list);
+}
+BENCHMARK(BM_Fory_MediaContentList_Unregistered_Deserialize);
 
 static void BM_Protobuf_MediaContentList_Deserialize(benchmark::State &state) {
   if (reject_non_fory_schema_mismatch(state)) {

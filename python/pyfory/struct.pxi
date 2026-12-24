@@ -41,6 +41,7 @@ cdef struct FieldRuntimeInfo:
     PyObject *field_name
     PyObject *serializer
     PyObject *validation_field_type
+    PyObject *expected_typeinfo
 
 
 @cython.final
@@ -64,6 +65,7 @@ cdef class DataClassSerializer(Serializer):
     cdef public tuple _field_name_interned
     cdef tuple _serializer_owner
     cdef tuple _validation_field_type_owner
+    cdef tuple _expected_typeinfo_owner
     cdef public dict _default_values_factory
     cdef public int64_t _graph_memory_bytes
     cdef tuple _missing_field_defaults
@@ -84,6 +86,7 @@ cdef class DataClassSerializer(Serializer):
         ref_fields: dict = None,
         field_infos: list = None,
         fields_from_typedef: bint = False,
+        type_hints_override: dict = None,
     ):
         super().__init__(type_resolver, clz)
 
@@ -98,7 +101,7 @@ cdef class DataClassSerializer(Serializer):
         from pyfory.type_util import get_type_hints, unwrap_optional, infer_field
         from pyfory.types import TypeId, is_primitive_type
 
-        self._type_hints = get_type_hints(clz)
+        self._type_hints = type_hints_override if type_hints_override is not None else get_type_hints(clz)
         self._has_slots = hasattr(clz, "__slots__")
 
         self._fields_from_typedef = fields_from_typedef or (field_names is not None and serializers is not None)
@@ -284,7 +287,11 @@ cdef class DataClassSerializer(Serializer):
         cdef bint assign
         cdef FieldRuntimeInfo runtime_info
         cdef list validation_field_types
+        cdef list expected_typeinfos
         cdef object validation_field_type
+        cdef object expected_typeinfo
+        cdef dict field_info_by_name
+        cdef object fi_obj
 
         from pyfory.converter import CompatibleScalarFieldSerializer
 
@@ -294,12 +301,16 @@ cdef class DataClassSerializer(Serializer):
         self.read_data_always_advances = not self.type_resolver.compatible
         current_fields = set(self._get_field_names(self.type_))
         self._field_runtime_infos.reserve(len(self._field_names))
+        field_info_by_name = {fi.name: fi for fi in self._field_infos}
         self._assign_fields = [
-            bool(getattr(self._field_infos[i], "assign", True)) if i < len(self._field_infos) else True
+            bool(getattr(self._field_infos[i], "assign", True))
+            if (self._fields_from_typedef and i < len(self._field_infos))
+            else bool(getattr(field_info_by_name.get(self._field_names[i]), "assign", True))
             for i in range(len(self._field_names))
         ]
         self._assigned_field_names = set()
         validation_field_types = []
+        expected_typeinfos = []
 
         for i in range(len(self._field_names)):
             field_name = self._field_names[i]
@@ -308,12 +319,14 @@ cdef class DataClassSerializer(Serializer):
             is_tracking_ref = bool(self._ref_fields.get(field_name, False))
             is_dynamic = bool(self._dynamic_fields.get(field_name, False))
             assign = bool(self._assign_fields[i])
-            validation_field_type = (
-                getattr(self._field_infos[i], "validation_field_type", None)
-                if i < len(self._field_infos)
-                else None
-            )
+            if self._fields_from_typedef and i < len(self._field_infos):
+                fi_obj = self._field_infos[i]
+            else:
+                fi_obj = field_info_by_name.get(field_name)
+            validation_field_type = getattr(fi_obj, "validation_field_type", None) if fi_obj is not None else None
+            expected_typeinfo = getattr(fi_obj, "expected_typeinfo", None) if fi_obj is not None else None
             validation_field_types.append(validation_field_type)
+            expected_typeinfos.append(expected_typeinfo)
             if validation_field_type is not None:
                 self._has_validation_fields = True
             runtime_info.basic_type_id = self._resolve_basic_type_id(serializer, is_dynamic, CompatibleScalarFieldSerializer)
@@ -341,8 +354,10 @@ cdef class DataClassSerializer(Serializer):
             runtime_info.field_name = <PyObject *>self._field_name_interned[i]
             runtime_info.serializer = <PyObject *>serializer
             runtime_info.validation_field_type = <PyObject *>validation_field_type if validation_field_type is not None else NULL
+            runtime_info.expected_typeinfo = <PyObject *>expected_typeinfo if expected_typeinfo is not None else NULL
             self._field_runtime_infos.push_back(runtime_info)
         self._validation_field_type_owner = tuple(validation_field_types)
+        self._expected_typeinfo_owner = tuple(expected_typeinfos)
 
     cdef void _build_missing_field_defaults(self):
         cdef object missing_fields
@@ -588,6 +603,8 @@ cdef class DataClassSerializer(Serializer):
         serializer = <object>field_info.serializer
         if is_tracking_ref:
             if is_dynamic:
+                if field_info.expected_typeinfo != NULL:
+                    return read_context.read_ref_expected(<TypeInfo>field_info.expected_typeinfo)
                 return read_context.read_ref()
             return read_context.read_ref(serializer=serializer)
         if is_nullable:
@@ -599,6 +616,8 @@ cdef class DataClassSerializer(Serializer):
 
                 raise ForyInvalidDataError(f"Invalid compatible scalar null flag: {flag}")
         if is_dynamic:
+            if field_info.expected_typeinfo != NULL:
+                return read_context.read_no_ref_expected(<TypeInfo>field_info.expected_typeinfo)
             return read_context.read_no_ref()
         return read_context.read_non_ref(serializer)
 

@@ -47,7 +47,11 @@ internal static class RefModeExtensions
 
 internal static class ForyHeaderFlag
 {
+    public const int ProtocolGenShift = 6;
+    public const byte ProtocolGenMask = 0xC0;
+    public const byte ProtocolGenV2 = 0x40;
     public const byte IsXlang = 0x01;
     public const byte IsOutOfBand = 0x02;
-    public const byte KnownMask = IsXlang | IsOutOfBand;
+    public const byte XlangV2 = ProtocolGenV2 | IsXlang;
+    public const byte KnownMask = ProtocolGenMask | IsXlang | IsOutOfBand;
 }

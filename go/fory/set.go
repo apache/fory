@@ -342,6 +342,20 @@ func (s setSerializer) writeDifferentTypes(ctx *WriteContext, buf *ByteBuffer, k
 	}
 }
 
+func isStructElemSerializer(ser Serializer) bool {
+	if ser == nil {
+		return false
+	}
+	if _, ok := ser.(*structSerializer); ok {
+		return true
+	}
+	if ptrSer, ok := ser.(*ptrToValueSerializer); ok {
+		_, isStruct := ptrSer.valueSerializer.(*structSerializer)
+		return isStruct
+	}
+	return false
+}
+
 // Read deserializes a set from the buffer into the provided reflect.Value
 func (s setSerializer) ReadData(ctx *ReadContext, value reflect.Value) {
 	if ctx.HasError() || !ctx.enterDepth() {
@@ -394,18 +408,24 @@ func (s setSerializer) ReadData(ctx *ReadContext, value reflect.Value) {
 				Serializer: elemSerializer,
 				ValueBytes: s.declaredElemBytes,
 			}
-		} else if s.elemSerializer != nil {
+		} else if s.elemSerializer != nil && !isStructElemSerializer(s.elemSerializer) {
 			ctx.TypeResolver().consumeTypeInfoForCodec(buf, err)
 		} else {
-			// Element type is not declared, read from buffer
-			elemTypeInfo = ctx.TypeResolver().ReadTypeInfo(buf, err)
+			// Element type is not declared (or struct schema may evolve), read from buffer
+			var expected reflect.Type
+			if s.declaredElemType != nil && s.declaredElemType.Kind() != reflect.Interface {
+				expected = s.declaredElemType
+			} else if value.Type().Key().Kind() != reflect.Interface {
+				expected = value.Type().Key()
+			}
+			elemTypeInfo = ctx.TypeResolver().readTypeInfoWithExpectedType(buf, expected, err)
 		}
 	}
 	if ctx.HasError() {
 		return
 	}
 	bodySerializer := s.elemSerializer
-	if bodySerializer == nil && elemTypeInfo != nil {
+	if (bodySerializer == nil || isStructElemSerializer(bodySerializer)) && elemTypeInfo != nil && elemTypeInfo.Serializer != nil {
 		bodySerializer = elemTypeInfo.Serializer
 	}
 	elementReadAlwaysAdvances := (collectFlag&CollectionIsSameType) == 0 ||
@@ -463,9 +483,9 @@ func (s setSerializer) readSameType(ctx *ReadContext, buf *ByteBuffer, value ref
 	keyType := value.Type().Key()
 	ctxErr := ctx.Err()
 	elemType := s.declaredElemType
-	// An explicitly selected element codec owns the body. The TypeInfo read
-	// from the header supplies wire identity only and must not replace it.
-	if !declaredGenerics && typeInfo != nil && s.elemSerializer == nil {
+	// An explicitly selected non-struct element codec owns the body. Struct elements
+	// use the adapted serializer resolved from wire TypeInfo for schema evolution.
+	if !declaredGenerics && typeInfo != nil && (s.elemSerializer == nil || isStructElemSerializer(s.elemSerializer)) {
 		elemType, serializer = wrapMapSerializerIfNeeded(
 			ctx, keyType, typeInfo.Type, typeInfo.Serializer, typeInfo.ValueBytes)
 		if ctx.HasError() {
@@ -633,7 +653,11 @@ func (s setSerializer) readDifferentTypes(ctx *ReadContext, buf *ByteBuffer, val
 				continue
 			}
 		}
-		typeInfo := ctx.TypeResolver().ReadTypeInfo(buf, ctxErr)
+		var expected reflect.Type
+		if keyType.Kind() != reflect.Interface {
+			expected = keyType
+		}
+		typeInfo := ctx.TypeResolver().readTypeInfoWithExpectedType(buf, expected, ctxErr)
 		if ctxErr.HasError() {
 			return
 		}

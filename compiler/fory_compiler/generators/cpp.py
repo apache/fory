@@ -2090,7 +2090,7 @@ class CppGenerator(CppServiceGeneratorMixin, BaseGenerator):
         lines.append("")
         lines.append("  static inline void write_type_info(WriteContext &ctx) {")
         lines.append(
-            f"    auto result = ctx.write_any_type_info(static_cast<uint32_t>(TypeId::TYPED_UNION), std::type_index(typeid({qualified_name})));"
+            f"    auto result = ctx.template write_union_type_info<{qualified_name}>();"
         )
         lines.append("    if (FORY_PREDICT_FALSE(!result.ok())) {")
         lines.append("      ctx.set_error(std::move(result).error());")
@@ -2099,24 +2099,8 @@ class CppGenerator(CppServiceGeneratorMixin, BaseGenerator):
         lines.append("")
         lines.append("  static inline void read_type_info(ReadContext &ctx) {")
         lines.append(
-            f"    auto type_info_res = ctx.type_resolver().template get_type_info<{qualified_name}>();"
+            f"    ctx.template read_union_type_info_for<{qualified_name}>(ctx.error());"
         )
-        lines.append("    if (FORY_PREDICT_FALSE(!type_info_res.ok())) {")
-        lines.append("      ctx.set_error(std::move(type_info_res).error());")
-        lines.append("      return;")
-        lines.append("    }")
-        lines.append("    const TypeInfo *expected = type_info_res.value();")
-        lines.append(
-            "    const TypeInfo *remote = ctx.read_any_type_info(ctx.error());"
-        )
-        lines.append("    if (FORY_PREDICT_FALSE(ctx.has_error())) {")
-        lines.append("      return;")
-        lines.append("    }")
-        lines.append("    if (!remote || remote->type_id != expected->type_id) {")
-        lines.append(
-            "      ctx.set_error(Error::type_mismatch(remote ? remote->type_id : 0u, expected->type_id));"
-        )
-        lines.append("    }")
         lines.append("  }")
         lines.append("")
         lines.append(

@@ -614,11 +614,7 @@ fn array_type_id_for_vec_name(ty: &str) -> Option<u32> {
 }
 
 fn fingerprint_type_id(type_id: u32) -> u32 {
-    if type_id == TypeId::UNKNOWN as u32
-        || type_id == TypeId::UNION as u32
-        || type_id == TypeId::TYPED_UNION as u32
-        || type_id == TypeId::NAMED_UNION as u32
-    {
+    if type_id == TypeId::UNKNOWN as u32 || fory_core::type_id::is_user_type(type_id) {
         TypeId::UNKNOWN as u32
     } else {
         type_id

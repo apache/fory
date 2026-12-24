@@ -31,8 +31,10 @@ A custom serializer is not limited to external types:
   explicitly everywhere it is needed.
 
 The same selection rules apply to roots, generated fields, optionals, arrays,
-sets, and dictionaries. Register a separate serializer and select it explicitly
-where it is used.
+sets, and dictionaries. Select a separate serializer explicitly where it is used;
+register a custom serializer only when its target appears in dynamic values
+(`Any`, `AnyObject`, application protocols, `DynamicSerializer`) or untyped
+cross-peer reads.
 
 ## When to Use a Custom Serializer
 
@@ -75,11 +77,10 @@ struct AccountID: Serializer, Equatable {
 }
 ```
 
-Register and use the type through the ordinary root APIs:
+Use the type directly through the ordinary root APIs (no registration is required for declared-type reads):
 
 ```swift
 let fory = Fory()
-try fory.register(AccountID.self, id: 300)
 
 let input = AccountID(rawValue: 42)
 let data = try fory.serialize(input)
@@ -134,11 +135,9 @@ extension UUID: @retroactive Serializer {
 }
 ```
 
-Register the external type itself:
+Use the external type directly (register `UUID.self` only when it appears in dynamic values or untyped cross-peer reads):
 
 ```swift
-try fory.register(UUID.self, id: 300)
-
 let input = UUID()
 let data = try fory.serialize(input)
 let output: UUID = try fory.deserialize(data)
@@ -210,11 +209,10 @@ public enum UUIDStringSerializer: Serializer {
 }
 ```
 
-Register the separate serializer and select it explicitly at the root:
+Select the separate serializer explicitly at the root (register it only when `UUID` appears dynamically or in untyped cross-peer reads):
 
 ```swift
 let fory = Fory()
-try fory.register(UUIDStringSerializer.self, id: 300)
 
 let input = UUID()
 let data = try fory.serialize(input, with: UUIDStringSerializer.self)

@@ -25,9 +25,9 @@ import (
 	"reflect"
 	"runtime"
 
-	"github.com/apache/fory/go/fory"
-	"github.com/apache/fory/go/fory/bfloat16"
-	"github.com/apache/fory/go/fory/float16"
+	"github.com/apache/fory/go/fory/v2"
+	"github.com/apache/fory/go/fory/v2/bfloat16"
+	"github.com/apache/fory/go/fory/v2/float16"
 )
 
 // ============================================================================
@@ -232,6 +232,8 @@ func assertEqualFloat64(expected, actual float64, name string) {
 
 type Color int32
 
+func (Color) ForyEnumMarker() {}
+
 const (
 	GREEN Color = 0
 	RED   Color = 1
@@ -263,6 +265,8 @@ type TwoStringFieldStruct struct {
 
 // Enum field structs for testing
 type TestEnum int32
+
+func (TestEnum) ForyEnumMarker() {}
 
 const (
 	VALUE_A TestEnum = 0
@@ -766,6 +770,22 @@ func testSimpleStruct() {
 	serialized, err := f.Serialize(&obj)
 	if err != nil {
 		panic(fmt.Sprintf("Failed to serialize: %v", err))
+	}
+	writeFile(dataFile, serialized)
+}
+
+func testUnregisteredSimpleStruct() {
+	dataFile := getDataFile()
+	data := readFile(dataFile)
+	f := fory.New(fory.WithXlang(true), fory.WithCompatible(true))
+
+	var obj SimpleStruct
+	if err := f.Deserialize(data, &obj); err != nil {
+		panic(fmt.Sprintf("Failed to deserialize unregistered SimpleStruct: %v", err))
+	}
+	serialized, err := f.Serialize(&obj)
+	if err != nil {
+		panic(fmt.Sprintf("Failed to serialize unregistered SimpleStruct: %v", err))
 	}
 	writeFile(dataFile, serialized)
 }
@@ -2932,6 +2952,8 @@ func main() {
 		testExactFieldTags()
 	case "test_named_simple_struct":
 		testNamedSimpleStruct()
+	case "test_unregistered_simple_struct", "test_asymmetric_simple_struct":
+		testUnregisteredSimpleStruct()
 	case "test_struct_evolving_override":
 		testStructEvolvingOverride()
 	case "test_list":

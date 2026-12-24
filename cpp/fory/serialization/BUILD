@@ -206,6 +206,17 @@ cc_test(
     ],
 )
 
+cc_test(
+    name = "fory_2_0_test",
+    srcs = ["fory_2_0_test.cc"],
+    deps = [
+        ":fory_serialization",
+        "//cpp/fory/thirdparty:libmmh3",
+        "@googletest//:gtest",
+        "@googletest//:gtest_main",
+    ],
+)
+
 cc_binary(
     name = "xlang_test_main",
     srcs = ["xlang_test_main.cc"],

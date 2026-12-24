@@ -1379,7 +1379,7 @@ func (s *structSerializer) Read(ctx *ReadContext, refMode RefMode, readType bool
 				ctx.SetError(DeserializationError("unexpected type id for struct"))
 				return
 			}
-			if structSer, ok := serializer.(*structSerializer); ok && len(structSer.fieldDefs) > 0 {
+			if structSer, ok := serializer.(*structSerializer); ok {
 				readStruct = structSer
 			}
 		} else {
@@ -1389,7 +1389,7 @@ func (s *structSerializer) Read(ctx *ReadContext, refMode RefMode, readType bool
 				return
 			}
 			if typeInfo != nil {
-				if structSer, ok := typeInfo.Serializer.(*structSerializer); ok && len(structSer.fieldDefs) > 0 {
+				if structSer, ok := typeInfo.Serializer.(*structSerializer); ok {
 					readStruct = structSer
 				}
 			}

@@ -40,5 +40,9 @@ public enum RefMode: UInt8, Equatable {
 public enum ForyHeaderFlag {
     public static let isXlang: UInt8 = 0x01
     public static let isOutOfBand: UInt8 = 0x02
-    public static let knownMask: UInt8 = isXlang | isOutOfBand
+    public static let protocolGenShift: UInt8 = 6
+    public static let protocolGenMask: UInt8 = 0xC0
+    public static let protocolGenV2: UInt8 = 0x40
+    public static let xlangV2: UInt8 = protocolGenV2 | isXlang
+    public static let knownMask: UInt8 = protocolGenMask | isXlang | isOutOfBand
 }

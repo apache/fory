@@ -254,33 +254,37 @@ fn test_in_macro() {
 
 #[test]
 fn test_unregistered_type_error_message() {
-    #[derive(ForyStruct)]
+    #[derive(ForyStruct, Debug, PartialEq)]
     struct Inner {
         v: i32,
     }
 
-    #[derive(ForyStruct)]
+    #[derive(ForyStruct, Debug, PartialEq)]
     struct Outer {
         v: i32,
         inner: Inner,
     }
 
     let mut fory = Fory::builder().xlang(false).compatible(false).build();
-    // Register only the outer type; inner type is intentionally not registered
+    // Fory 2.0: static fields with unregistered concrete targets serialize/deserialize directly.
     fory.register::<Outer>(200).unwrap();
     let obj = Outer {
         v: 1,
         inner: Inner { v: 2 },
     };
+    let bytes = fory.serialize(&obj).unwrap();
+    let decoded: Outer = fory.deserialize(&bytes).unwrap();
+    assert_eq!(decoded, obj);
+
+    // Dynamic erased Any targets still require registration and report an unregistered error.
+    let any_val: Box<dyn std::any::Any> = Box::new(Inner { v: 2 });
     let err = fory
-        .serialize(&obj)
-        .expect_err("expected serialization to fail due to missing inner registration");
+        .serialize(&any_val)
+        .expect_err("expected Box<dyn Any> serialization to fail for unregistered Inner");
     let err_str = format!("{}", err);
-    // The error should include the concrete Rust type name of the inner type (the generic T)
-    let inner_name = std::any::type_name::<Inner>();
     assert!(
-        err_str.contains(inner_name),
-        "error did not contain inner type name; err='{}'",
+        err_str.contains("not registered"),
+        "expected unregistered error message; err='{}'",
         err_str
     );
 }

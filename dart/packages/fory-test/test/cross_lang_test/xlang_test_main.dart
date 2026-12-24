@@ -501,6 +501,13 @@ void _runCase(String caseName) {
       _registerSimpleByName(fory);
       _roundTripFory(fory);
       return;
+    case 'test_unregistered_simple_struct':
+    case 'test_asymmetric_simple_struct':
+      final fory = _newFory(compatible: true);
+      registerXlangType(fory, SimpleStruct);
+      final value = fory.deserialize<SimpleStruct>(_readFile());
+      _writeFile(fory.serialize(value));
+      return;
     case 'test_struct_evolving_override':
       final fory = _newFory(compatible: true);
       _registerStructEvolvingOverrideByName(fory);

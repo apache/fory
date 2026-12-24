@@ -72,73 +72,75 @@ class TypeId:
     SET = 23
     # a map of key-value pairs. Mutable types such as `list/map/set/array/tensor/arrow` are not allowed as key of map.
     MAP = 24
-    # a data type consisting of a set of named values. Rust enum with non-predefined field values are not supported as
-    # an enum.
+    # a data type consisting of a set of named values without embedded identity.
     ENUM = 25
-    # an enum whose value will be serialized as the registered name.
-    NAMED_ENUM = 26
-    # a morphic(final) type serialized by Fory Struct serializer. i.e., it doesn't have subclasses. Suppose we're
-    # deserializing `List[SomeClass]`, we can save dynamic serializer dispatch since `SomeClass` is morphic(final).
-    STRUCT = 27
-    # a morphic(final) type serialized by Fory compatible Struct serializer.
-    COMPATIBLE_STRUCT = 28
-    # a `struct` whose type mapping will be encoded as a name.
-    NAMED_STRUCT = 29
-    # a `compatible_struct` whose type mapping will be encoded as a name.
-    NAMED_COMPATIBLE_STRUCT = 30
-    # a type which will be serialized by a custom serializer.
-    EXT = 31
-    # an `ext` type whose type mapping will be encoded as a name.
-    NAMED_EXT = 32
+    # an enum identified by a registered numeric user type ID.
+    TYPED_ENUM = 26
+    # an enum identified by a registered namespace and name.
+    NAMED_ENUM = 27
+    # a morphic(final) non-evolving struct without embedded schema identity.
+    STRUCT = 28
+    # a morphic(final) non-evolving struct with registered numeric user type ID.
+    TYPED_STRUCT = 29
+    # a morphic(final) non-evolving struct with registered namespace and name.
+    NAMED_STRUCT = 30
+    # an evolving struct with inline streaming TypeDef/TypeMeta (UNBOUND, BY_ID, or BY_NAME).
+    COMPATIBLE_STRUCT = 31
+    # a custom extension type without embedded schema identity.
+    EXT = 32
+    # a custom extension type with registered numeric user type ID.
+    TYPED_EXT = 33
+    # a custom extension type with registered namespace and name.
+    NAMED_EXT = 34
     # a union value whose schema identity is not embedded.
-    UNION = 33
+    UNION = 35
     # a union value with embedded numeric union type ID.
-    TYPED_UNION = 34
+    TYPED_UNION = 36
     # a union value with embedded union type name/TypeDef.
-    NAMED_UNION = 35
+    NAMED_UNION = 37
     # represents an empty/unit value with no data (e.g., for empty union alternatives).
-    NONE = 36
+    NONE = 38
     # an absolute length of time, independent of any calendar/timezone, as a count of nanoseconds.
-    DURATION = 37
+    DURATION = 39
     # a point in time, independent of any calendar/timezone, as a count of nanoseconds. The count is relative
     # to an epoch at UTC midnight on January 1, 1970.
-    TIMESTAMP = 38
+    TIMESTAMP = 40
     # a naive date without timezone. The count is days relative to an epoch at UTC midnight on Jan 1, 1970.
-    DATE = 39
+    DATE = 41
     # exact decimal value represented as an integer value in two's complement.
-    DECIMAL = 40
+    DECIMAL = 42
     # a variable-length array of bytes.
-    BINARY = 41
+    BINARY = 43
     # generic dense array descriptor, reserved for future shaped-array metadata.
-    ARRAY = 42
+    ARRAY = 44
     # one dimensional bool array.
-    BOOL_ARRAY = 43
+    BOOL_ARRAY = 45
     # one dimensional Int8 array.
-    INT8_ARRAY = 44
+    INT8_ARRAY = 46
     # one dimensional Int16 array.
-    INT16_ARRAY = 45
+    INT16_ARRAY = 47
     # one dimensional Int32 array.
-    INT32_ARRAY = 46
+    INT32_ARRAY = 48
     # one dimensional Int64 array.
-    INT64_ARRAY = 47
+    INT64_ARRAY = 49
     # one dimensional UInt8 array.
-    UINT8_ARRAY = 48
+    UINT8_ARRAY = 50
     # one dimensional UInt16 array.
-    UINT16_ARRAY = 49
+    UINT16_ARRAY = 51
     # one dimensional UInt32 array.
-    UINT32_ARRAY = 50
+    UINT32_ARRAY = 52
     # one dimensional UInt64 array.
-    UINT64_ARRAY = 51
+    UINT64_ARRAY = 53
     # one dimensional float8 array.
-    FLOAT8_ARRAY = 52
+    FLOAT8_ARRAY = 54
     # one dimensional Float16 array.
-    FLOAT16_ARRAY = 53
+    FLOAT16_ARRAY = 55
     # one dimensional BFloat16 array.
-    BFLOAT16_ARRAY = 54
+    BFLOAT16_ARRAY = 56
     # one dimensional Float32 array.
-    FLOAT32_ARRAY = 55
+    FLOAT32_ARRAY = 57
     # one dimensional Float64 array.
-    FLOAT64_ARRAY = 56
+    FLOAT64_ARRAY = 58
 
     # Bound value for range checks (types with id >= BOUND are not internal types).
     BOUND = 64
@@ -152,22 +154,28 @@ class TypeId:
         return type_id in __TYPE_SHARE_META__
 
 
+class IdentityKind:
+    """Wire identity kind carried by Fory 2.0 TypeDef/TypeMeta and TypeInfo."""
+
+    UNBOUND = 0
+    BY_ID = 1
+    BY_NAME = 2
+
+
 __NAMESPACED_TYPES__ = {
     TypeId.NAMED_EXT,
     TypeId.NAMED_ENUM,
     TypeId.NAMED_STRUCT,
-    TypeId.NAMED_COMPATIBLE_STRUCT,
     TypeId.NAMED_UNION,
 }
 
 __TYPE_SHARE_META__ = {
     TypeId.NAMED_ENUM,
     TypeId.NAMED_STRUCT,
-    TypeId.NAMED_EXT,
     TypeId.COMPATIBLE_STRUCT,
-    TypeId.NAMED_COMPATIBLE_STRUCT,
+    TypeId.NAMED_EXT,
     TypeId.NAMED_UNION,
 }
 
 
-__all__ = ["TypeId"]
+__all__ = ["TypeId", "IdentityKind"]

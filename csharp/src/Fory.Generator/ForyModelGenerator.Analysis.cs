@@ -1665,6 +1665,22 @@ public sealed partial class ForyModelGenerator
                 ImmutableArray<TypeMetaFieldTypeModel>.Empty);
         }
 
+        if (classification.TypeId == 28 &&
+            unwrapped is INamedTypeSymbol structSymbol &&
+            !structSymbol.IsAbstract &&
+            structSymbol.TypeKind is TypeKind.Class or TypeKind.Struct)
+        {
+            AttributeData? fieldAttr = GetForyAttribute(structSymbol, out _);
+            bool fieldEvolving = fieldAttr is null || GetEvolving(fieldAttr);
+            return new TypeMetaFieldTypeModel(
+                fieldEvolving
+                    ? "(uint)global::Apache.Fory.TypeId.CompatibleStruct"
+                    : "(uint)global::Apache.Fory.TypeId.Struct",
+                nullable,
+                true,
+                ImmutableArray<TypeMetaFieldTypeModel>.Empty);
+        }
+
         return new TypeMetaFieldTypeModel(
             $"(uint){classification.TypeId}",
             nullable,
@@ -2370,19 +2386,19 @@ public sealed partial class ForyModelGenerator
                 typeId = 21;
                 return true;
             case "Apache.Fory.Schema.Types.Binary":
-                typeId = 41;
+                typeId = 43;
                 return true;
             case "Apache.Fory.Schema.Types.Duration":
-                typeId = 37;
-                return true;
-            case "Apache.Fory.Schema.Types.Timestamp":
-                typeId = 38;
-                return true;
-            case "Apache.Fory.Schema.Types.Date":
                 typeId = 39;
                 return true;
-            case "Apache.Fory.Schema.Types.Decimal":
+            case "Apache.Fory.Schema.Types.Timestamp":
                 typeId = 40;
+                return true;
+            case "Apache.Fory.Schema.Types.Date":
+                typeId = 41;
+                return true;
+            case "Apache.Fory.Schema.Types.Decimal":
+                typeId = 42;
                 return true;
             default:
                 typeId = 0;
@@ -2417,26 +2433,26 @@ public sealed partial class ForyModelGenerator
     {
         return elementTypeId switch
         {
-            1 => 43,
-            2 => 44,
-            3 => 45,
-            4 or 5 => 46,
-            6 or 7 or 8 => 47,
-            9 => 48,
-            10 => 49,
-            11 or 12 => 50,
-            13 or 14 or 15 => 51,
-            17 => 53,
-            18 => 54,
-            19 => 55,
-            20 => 56,
+            1 => 45,
+            2 => 46,
+            3 => 47,
+            4 or 5 => 48,
+            6 or 7 or 8 => 49,
+            9 => 50,
+            10 => 51,
+            11 or 12 => 52,
+            13 or 14 or 15 => 53,
+            17 => 55,
+            18 => 56,
+            19 => 57,
+            20 => 58,
             _ => null,
         };
     }
 
     private static bool IsPackedArrayTypeId(uint typeId)
     {
-        return typeId is 41 or 43 or 44 or 45 or 46 or 47 or 48 or 49 or 50 or 51 or 53 or 54 or 55 or 56;
+        return typeId is 43 or 45 or 46 or 47 or 48 or 49 or 50 or 51 or 52 or 53 or 55 or 56 or 57 or 58;
     }
 
     private static TypeResolution ResolveTypeResolution(ITypeSymbol type, SchemaTypeModel? schemaType)
@@ -2551,23 +2567,23 @@ public sealed partial class ForyModelGenerator
 
         if (IsDateType(type))
         {
-            return new TypeClassification(39, false, true, false, false, false, 0);
+            return new TypeClassification(41, false, true, false, false, false, 0);
         }
 
         if (IsTimestampType(type))
         {
-            return new TypeClassification(38, false, true, false, false, false, 0);
+            return new TypeClassification(40, false, true, false, false, false, 0);
         }
 
         if (IsDurationType(type))
         {
-            return new TypeClassification(37, false, true, false, false, false, 0);
+            return new TypeClassification(39, false, true, false, false, false, 0);
         }
 
         if (type.SpecialType == SpecialType.System_Decimal ||
             string.Equals(type.ToDisplayString(), "Apache.Fory.ForyDecimal", StringComparison.Ordinal))
         {
-            return new TypeClassification(40, false, true, false, false, false, 0);
+            return new TypeClassification(42, false, true, false, false, false, 0);
         }
 
         if (type is IArrayTypeSymbol arrayType)
@@ -2597,10 +2613,10 @@ public sealed partial class ForyModelGenerator
 
         if (IsUnionType(type))
         {
-            return new TypeClassification(33, false, false, false, false, false, 0);
+            return new TypeClassification(35, false, false, false, false, false, 0);
         }
 
-        return new TypeClassification(27, false, false, false, false, false, 0);
+        return new TypeClassification(28, false, false, false, false, false, 0);
     }
 
     private static DynamicAnyKind ResolveDynamicAnyKind(ITypeSymbol type)
@@ -2754,19 +2770,19 @@ public sealed partial class ForyModelGenerator
         uint elementTypeId = ClassifyType(unwrapped).TypeId;
         return elementTypeId switch
         {
-            9 => 41,  // byte -> binary
-            1 => 43,  // bool -> bool array
-            2 => 44,  // sbyte -> int8 array
-            3 => 45,  // short -> int16 array
-            5 => 46,  // int -> int32 array
-            7 => 47,  // long -> int64 array
-            10 => 49, // ushort -> uint16 array
-            12 => 50, // uint -> uint32 array
-            14 => 51, // ulong -> uint64 array
-            17 => 53, // Half -> float16 array
-            18 => 54, // BFloat16 -> bfloat16 array
-            19 => 55, // float -> float32 array
-            20 => 56, // double -> float64 array
+            9 => 43,  // byte -> binary
+            1 => 45,  // bool -> bool array
+            2 => 46,  // sbyte -> int8 array
+            3 => 47,  // short -> int16 array
+            5 => 48,  // int -> int32 array
+            7 => 49,  // long -> int64 array
+            10 => 51, // ushort -> uint16 array
+            12 => 52, // uint -> uint32 array
+            14 => 53, // ulong -> uint64 array
+            17 => 55, // Half -> float16 array
+            18 => 56, // BFloat16 -> bfloat16 array
+            19 => 57, // float -> float32 array
+            20 => 58, // double -> float64 array
             _ => null,
         };
     }

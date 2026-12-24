@@ -155,6 +155,7 @@ public sealed class Fory
     /// <returns>Serialized bytes.</returns>
     public byte[] Serialize<T>(in T value)
     {
+        _typeResolver.Freeze();
         ByteWriter writer = _writeContext.Writer;
         writer.Reset();
         Serializer<T> serializer = _typeResolver.GetSerializer<T>();
@@ -226,19 +227,19 @@ public sealed class Fory
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void WriteHead(ByteWriter writer)
     {
-        writer.WriteUInt8(ForyHeaderFlag.IsXlang);
+        writer.WriteUInt8(ForyHeaderFlag.XlangV2);
     }
 
     /// <summary>
     /// Reads and validates the frame header.
     /// </summary>
     /// <param name="reader">Source reader.</param>
-    /// <exception cref="InvalidDataException">Thrown when the peer xlang bitmap does not match this runtime mode.</exception>
+    /// <exception cref="InvalidDataException">Thrown when the peer protocol generation or xlang bitmap does not match this runtime mode.</exception>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal void ReadHead(ByteReader reader)
     {
         byte bitmap = reader.ReadUInt8();
-        if (bitmap == ForyHeaderFlag.IsXlang)
+        if (bitmap == ForyHeaderFlag.XlangV2)
         {
             return;
         }
@@ -250,14 +251,23 @@ public sealed class Fory
         throw new InvalidDataException($"unexpected trailing bytes after deserializing {typeof(T)}");
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static void ThrowInvalidRootHeader(byte bitmap) =>
+    private static void ThrowInvalidRootHeader(byte bitmap)
+    {
+        byte generation = (byte)(bitmap & ForyHeaderFlag.ProtocolGenMask);
+        if (generation != ForyHeaderFlag.ProtocolGenV2)
+        {
+            throw new InvalidDataException($"unsupported protocol generation in root header bitmap 0x{bitmap:X2}");
+        }
+
         throw new InvalidDataException((bitmap & ForyHeaderFlag.IsXlang) == 0
             ? "xlang bitmap mismatch"
             : $"unsupported root header bitmap 0x{bitmap:X2}");
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal T DeserializeFromReader<T>(ByteReader reader)
     {
+        _typeResolver.Freeze();
         ReadContext readContext = _readContext;
         readContext.ResetFor(reader);
         readContext._remainingGraphMemoryBytes = Config.MaxGraphMemoryBytes;

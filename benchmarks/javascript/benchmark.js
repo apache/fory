@@ -38,9 +38,11 @@ const DATA_ORDER = [
   "struct",
   "sample",
   "mediacontent",
+  "mediacontent_unregistered",
   "structlist",
   "samplelist",
   "mediacontentlist",
+  "mediacontentlist_unregistered",
 ];
 const LIST_SIZE = 5;
 const PLAYER_ENUM = { JAVA: 0, FLASH: 1 };
@@ -98,7 +100,7 @@ function printUsage() {
   console.log(`Usage: node benchmark.js [OPTIONS]
 
 Options:
-  --data <struct|sample|mediacontent|structlist|samplelist|mediacontentlist>
+  --data <struct|sample|mediacontent|mediacontent_unregistered|structlist|samplelist|mediacontentlist|mediacontentlist_unregistered>
                                Filter benchmark by data type
   --serializer <fory|protobuf|json>
                                Filter benchmark by serializer
@@ -315,6 +317,39 @@ function createSchemasV2() {
       media_content_list: listField(1, Type.struct(5)),
     }),
   };
+}
+
+function createUnregisteredMediaSchemas(schemaMismatch) {
+  const widthField = schemaMismatch ? int64Field(3) : int32Field(3);
+  const Media = Type.struct({
+    uri: stringField(1),
+    title: stringField(2),
+    width: widthField,
+    height: int32Field(4),
+    format: stringField(5),
+    duration: int64Field(6),
+    size: int64Field(7),
+    bitrate: int32Field(8),
+    has_bitrate: boolField(9),
+    persons: listField(10, Type.string()),
+    player: Type.enum(PLAYER_ENUM).setId(11),
+    copyright: stringField(12),
+  });
+  const Image = Type.struct({
+    uri: stringField(1),
+    title: stringField(2),
+    width: schemaMismatch ? int64Field(3) : int32Field(3),
+    height: int32Field(4),
+    size: Type.enum(SIZE_ENUM).setId(5),
+  });
+  const MediaContent = Type.struct({
+    media: Media.clone().setId(1),
+    images: listField(2, Image),
+  });
+  const MediaContentList = Type.struct({
+    media_content_list: listField(1, MediaContent),
+  });
+  return { Media, Image, MediaContent, MediaContentList };
 }
 
 function createNumericStruct() {
@@ -617,12 +652,33 @@ function registerForySchemas(fory, schemas) {
   };
 }
 
+function createUnregisteredForyHandle(fory, typeInfo) {
+  return {
+    serialize(value) {
+      return fory.serialize(value, typeInfo);
+    },
+    deserialize(bytes) {
+      return fory.deserialize(bytes, typeInfo);
+    },
+  };
+}
+
 function createForyBenchmarks(schemaMismatch) {
   const fory = new Fory({
     compatible: true,
     ref: false,
   });
   const writerSerializers = registerForySchemas(fory, createSchemas());
+  const unregWriterFory = new Fory({ compatible: true, ref: false });
+  const unregWriterSchemas = createUnregisteredMediaSchemas(false);
+  writerSerializers.mediacontent_unregistered = createUnregisteredForyHandle(
+    unregWriterFory,
+    unregWriterSchemas.MediaContent,
+  );
+  writerSerializers.mediacontentlist_unregistered = createUnregisteredForyHandle(
+    unregWriterFory,
+    unregWriterSchemas.MediaContentList,
+  );
   if (!schemaMismatch) {
     return { writerSerializers, readerSerializers: writerSerializers };
   }
@@ -630,9 +686,20 @@ function createForyBenchmarks(schemaMismatch) {
     compatible: true,
     ref: false,
   });
+  const readerSerializers = registerForySchemas(reader, createSchemasV2());
+  const unregReaderFory = new Fory({ compatible: true, ref: false });
+  const unregReaderSchemas = createUnregisteredMediaSchemas(true);
+  readerSerializers.mediacontent_unregistered = createUnregisteredForyHandle(
+    unregReaderFory,
+    unregReaderSchemas.MediaContent,
+  );
+  readerSerializers.mediacontentlist_unregistered = createUnregisteredForyHandle(
+    unregReaderFory,
+    unregReaderSchemas.MediaContentList,
+  );
   return {
     writerSerializers,
-    readerSerializers: registerForySchemas(reader, createSchemasV2()),
+    readerSerializers,
   };
 }
 
@@ -682,6 +749,15 @@ function createDatasets(root, schemaMismatch) {
       sizeKey: "media",
     },
     {
+      key: "mediacontent_unregistered",
+      label: "MediaContentUnregistered",
+      createValue: createMediaContent,
+      foryOnly: true,
+      foryWriter: writerSerializers.mediacontent_unregistered,
+      foryReader: readerSerializers.mediacontent_unregistered,
+      sizeKey: "media_unregistered",
+    },
+    {
       key: "structlist",
       label: "NumericStructList",
       createValue: createNumericStructList,
@@ -713,6 +789,15 @@ function createDatasets(root, schemaMismatch) {
       foryWriter: writerSerializers.mediacontentlist,
       foryReader: readerSerializers.mediacontentlist,
       sizeKey: "media_list",
+    },
+    {
+      key: "mediacontentlist_unregistered",
+      label: "MediaContentListUnregistered",
+      createValue: createMediaContentList,
+      foryOnly: true,
+      foryWriter: writerSerializers.mediacontentlist_unregistered,
+      foryReader: readerSerializers.mediacontentlist_unregistered,
+      sizeKey: "media_list_unregistered",
     },
   ];
 }
@@ -762,6 +847,7 @@ function normalizeForyValue(datasetKey, value) {
         char_array: Int32Array.from(value.char_array),
       };
     case "mediacontent":
+    case "mediacontent_unregistered":
       return {
         media: {
           ...value.media,
@@ -779,6 +865,7 @@ function normalizeForyValue(datasetKey, value) {
         sample_list: value.sample_list.map((item) => normalizeForyValue("sample", item)),
       };
     case "mediacontentlist":
+    case "mediacontentlist_unregistered":
       return {
         media_content_list: value.media_content_list.map((item) =>
           normalizeForyValue("mediacontent", item)
@@ -836,6 +923,9 @@ function ensureSerializationWorks(dataset) {
     normalizeForyRoundTripValue(dataset.key, foryRoundTrip),
     foryValue
   );
+  if (dataset.foryOnly) {
+    return;
+  }
 
   const protoPayload = dataset.toProto(value);
   const protoBytes = dataset.protoType.encode(dataset.protoType.create(protoPayload)).finish();
@@ -859,6 +949,7 @@ function verifySchemaMismatch(dataset) {
       assert.equal(decoded.int_value, BigInt(value.int_value));
       break;
     case "mediacontent":
+    case "mediacontent_unregistered":
       assert.equal(decoded.media.width, BigInt(value.media.width));
       assert.equal(decoded.images[0].width, BigInt(value.images[0].width));
       break;
@@ -872,6 +963,7 @@ function verifySchemaMismatch(dataset) {
       );
       break;
     case "mediacontentlist":
+    case "mediacontentlist_unregistered":
       assert.equal(
         decoded.media_content_list[0].media.width,
         BigInt(value.media_content_list[0].media.width)
@@ -989,6 +1081,9 @@ function buildResults(datasets, options) {
       continue;
     }
     for (const serializerName of SERIALIZER_ORDER) {
+      if (dataset.foryOnly && serializerName !== "fory") {
+        continue;
+      }
       if (options.serializer && options.serializer !== serializerName) {
         continue;
       }
@@ -1014,6 +1109,9 @@ function buildResults(datasets, options) {
   for (const dataset of datasets) {
     const value = dataset.createValue();
     for (const serializerName of sizeSerializers) {
+      if (dataset.foryOnly && serializerName !== "fory") {
+        continue;
+      }
       const bytes = serializeBytes(serializerName, dataset, value);
       sizeCounters[`${serializerName}_${dataset.sizeKey}_size`] = bytes.length;
     }

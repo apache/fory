@@ -82,7 +82,7 @@ This page summarizes built-in and generated type support in Apache Fory™ C#.
 - Private or protected ordinary base members selected with `[ForyField]`
 - Unmodified third-party base hierarchies described by one explicit external
   declaration
-- `[ForyEnum]` enums and `[ForyUnion]` ADT records
+- Plain C# enums, `[ForyEnum]` enums, and `[ForyUnion]` ADT records
 - External class, struct, and enum targets through serializer declarations
 - Custom serializer types registered through `Register<T, TSerializer>(...)`
 - `Union` / `Union2<...>` typed union support
@@ -102,11 +102,12 @@ Dynamic object payloads via `Serialize<object?>` / `Deserialize<object?>` suppor
 
 - Primitive/object values
 - Dynamic lists/sets/maps
-- Nested dynamic structures
+- Nested dynamic structures (user-defined types appearing dynamically must be registered)
 
 ## Notes
 
-- User-defined types should be registered explicitly.
+- Declared-type `Serialize<T>` / `Deserialize<T>` works without wire-identity registration for `[ForyStruct]`, enums, `[ForyUnion]` / `Union2<...>`, and external structural targets.
+- Register user-defined types explicitly when using dynamic `object?` payloads, custom `Serializer<T>` implementations, `[ForyUnion]` unknown cases with dynamic user payloads, or untyped cross-peer reads.
 - For cross-language usage, follow the [cross-language interoperability guide](../xlang.md).
 
 ## Related Topics

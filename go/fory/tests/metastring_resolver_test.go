@@ -19,11 +19,11 @@ package fory
 
 import (
 	"bytes"
-	"github.com/apache/fory/go/fory"
+	"github.com/apache/fory/go/fory/v2"
 	"strings"
 	"testing"
 
-	"github.com/apache/fory/go/fory/meta"
+	"github.com/apache/fory/go/fory/v2/meta"
 )
 
 func TestMetaStringResolver(t *testing.T) {

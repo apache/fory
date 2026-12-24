@@ -146,7 +146,7 @@ jobs:
           python3 ci/release.py build -v "$VERSION" --rc-tag "$RC_TAG"
 
       - name: Upload source release to ATR
-        uses: apache/tooling-actions/upload-to-atr@43a38c48536aaf8f29c58aed22d7ac9f170eced7
+        uses: apache/tooling-actions/upload-to-atr@d2badc71f7908ccb4ec94fe2f64b2f85f061b5a2
         with:
           project: fory
           version: ${{ needs.validate.outputs.version }}
@@ -184,7 +184,7 @@ jobs:
           server-password: NEXUS_PASSWORD
 
       - name: Set up sbt
-        uses: sbt/setup-sbt@7e114eae4f32ec3f93c851c2793376a77f384409 # v1.5.15
+        uses: sbt/setup-sbt@9491e4c02f17d1c7117b88ca1d882a6eb61c1895 # v1.6.1
 
       - name: Import Infra-managed CI signing key
         shell: bash

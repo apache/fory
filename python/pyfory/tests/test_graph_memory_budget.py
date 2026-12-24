@@ -208,7 +208,7 @@ def object_ndarray_payload(shape, items, length=None, *, limit=DEFAULT_GRAPH_MEM
     try:
         write_context.prepare(buffer)
         if root:
-            buffer.write_int8(0)
+            buffer.write_int8(0x40)
             root_value = np.empty(1, dtype=object)
             assert write_context.write_ref_value_flag(root_value)
             fory.type_resolver.write_type_info(write_context, fory.type_resolver.get_type_info(np.ndarray))

@@ -26,8 +26,7 @@ Apache Fory™ C# is a high-performance, cross-language serialization library fo
 - High performance binary serialization for .NET 8+
 - Xlang compatibility with Fory implementations in Java, Python, C++, Go, Rust,
   JavaScript/TypeScript, Swift, Dart, Scala, and Kotlin
-- Source-generator-based serializers for `[ForyStruct]` types, plus
-  `[ForyEnum]` and `[ForyUnion]` registration
+- Source-generator-based serializers for `[ForyStruct]`, `[ForyEnum]`, and `[ForyUnion]` types with declared-type serialization out of the box
 - Generated serializers for external class, struct, and enum targets
 - Optional reference tracking for shared and circular object graphs
 - Compatible mode for schema evolution
@@ -64,7 +63,6 @@ public sealed class User
 }
 
 Fory fory = Fory.Builder().Build();
-fory.Register<User>(1);
 
 User user = new()
 {
@@ -79,9 +77,9 @@ User decoded = fory.Deserialize<User>(payload);
 
 ## Core API Surface
 
-- `Serialize<T>(in T value)` / `Deserialize<T>(...)`
+- `Serialize<T>(in T value)` / `Deserialize<T>(...)` for declared-type serialization (no wire-identity registration required for `[ForyStruct]`, enums, `[ForyUnion]`, and external structural types)
 - `Serialize<object?>(...)` / `Deserialize<object?>(...)` for dynamic payloads
-- `Register<T>(uint typeId)` and name registration APIs
+- `Register<T>(uint typeId)` and name registration APIs for dynamic payloads, untyped cross-peer reads, and `[ForyUnion]` unknown cases with dynamic user payloads
 - `Register<T, TSerializer>(...)` for custom serializers
 
 ## Documentation

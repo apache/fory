@@ -1757,7 +1757,7 @@ public class ObjectStreamSerializerTest extends ForyTestBase {
     Assert.assertFalse(remoteTypeDefs.containsKey(headerHash));
 
     MemoryBuffer dynamicFrame = MemoryBuffer.newHeapBuffer(typeDef.getEncoded().length + 4);
-    dynamicFrame.writeUInt8(Types.NAMED_COMPATIBLE_STRUCT);
+    dynamicFrame.writeUInt8(Types.COMPATIBLE_STRUCT);
     dynamicFrame.writeVarUInt32(0);
     dynamicFrame.writeBytes(typeDef.getEncoded());
     fory.setMetaReadContext(new MetaReadContext());

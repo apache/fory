@@ -51,13 +51,18 @@ can add and remove fields when their schema metadata remains compatible. Use
 `withCompatible(false)` only when every reader and writer always uses the same schema and you want
 faster serialization and smaller size. Use the `compatible=false` opt-out only after verifying that every language uses the same xlang schema, or when native types are generated from Fory schema IDL.
 
-## Register Custom Types
+## Serialize And Deserialize
 
-Register application classes with the same type identity on every peer. Numeric IDs are compact and
-fast, while name registration is easier to coordinate across independently owned services.
+Plain data classes work without registration when you pass the target type (`Class<T>` or
+`TypeRef<T>`) to `deserialize(...)`—including `MemoryBuffer`, `ForyInputStream`, and
+`ForyReadableChannel` overloads—even with `requireClassRegistration(true)` enabled.
 
 ```java
+import java.util.Arrays;
+import java.util.List;
+import org.apache.fory.Fory;
 import org.apache.fory.annotation.ForyField;
+import org.apache.fory.reflect.TypeRef;
 
 public class User {
   @ForyField(id = 0)
@@ -67,32 +72,61 @@ public class User {
   public int age;
 }
 
-Fory fory = Fory.builder()
+// Reuse Fory instances and TypeRef constants across calls
+static final Fory FORY = Fory.builder()
     .withXlang(true)
-    .requireClassRegistration(true)
     .build();
+static final TypeRef<List<User>> USER_LIST_TYPE = new TypeRef<List<User>>() {};
 
-fory.register(User.class, "example", "User");
+User user = new User();
+user.name = "Alice";
+user.age = 30;
+
+byte[] bytes = FORY.serialize(user);
+User decoded = FORY.deserialize(bytes, User.class);
+
+// Generic root types use a cached TypeRef constant
+byte[] listBytes = FORY.serialize(Arrays.asList(user));
+List<User> decodedList = FORY.deserialize(listBytes, USER_LIST_TYPE);
 ```
 
 Use field IDs for long-lived schemas so field identity is stable even if Java field names change.
 See [Schema Metadata](schema-metadata.md) for Java annotations, nullability, reference tracking, and
 enum metadata.
 
-## Serialize And Deserialize
+## Register Custom Types
+
+Register types explicitly when you use:
+
+- Polymorphic fields or elements (`Object`, interfaces, abstract classes, or
+  `@ForyField(dynamic = ForyField.Dynamic.TRUE)` preserving runtime subtype identity)
+- Untyped root deserialization (`fory.deserialize(bytes)`, `deserialize(bytes, Object.class)`,
+  `deserialize(ByteBuffer)`, or out-of-band `deserialize(bytes, buffers)`)
+- Custom serializers (`registerSerializer` / `registerSerializerAndType`)
+- Native-mode non-plain-data classes (`Throwable`, `Externalizable`, custom JDK serialization hooks,
+  custom `Collection`/`Map` subclasses, or non-allowlisted JDK classes)
+- GraalVM Native Image build-time AOT compilation (`ensureSerializersCompiled()`)
 
 ```java
-User user = new User();
-user.name = "Alice";
-user.age = 30;
+Fory fory = Fory.builder()
+    .withXlang(true)
+    .build();
+
+fory.register(User.class, "example", "User"); // or fory.register(User.class, 1)
 
 byte[] bytes = fory.serialize(user);
-User decoded = fory.deserialize(bytes, User.class);
+// Deserialize directly without passing a target class (Kryo-style untyped read)
+User decoded = (User) fory.deserialize(bytes);
 ```
 
-When xlang bytes cross languages, every peer must register the same type identity and compatible
-field metadata. The shared rules live in [Cross-Language Interoperability](../xlang.md), and the Java-specific
-interoperability requirements are covered below.
+Complete all registrations before the first `serialize`, `deserialize`, or `copy` call; registration
+freezes permanently on first use. Unregistered, ID-registered, and name-registered peers still
+interoperate whenever the reader supplies a concrete target `Class<T>` or `TypeRef<T>`. See
+[Type Registration](type-registration.md) for details.
+
+When xlang bytes cross languages, peers share compatible field metadata; shared rules live in
+[Cross-Language Interoperability](../xlang.md), and Java-specific interoperability details are
+covered below.
 
 ## Use Native Serialization For Java-Only Traffic
 
@@ -109,8 +143,8 @@ object copy, and native-mode zero-copy buffers. See [Native Serialization](nativ
 
 ## Common Options
 
-- `withRefTracking(true)` preserves shared references and circular references.
-- `requireClassRegistration(true)` keeps the default registered-type policy.
+- `withRefTracking(true)` preserves shared references and circular references (defaults to `false`).
+- `requireClassRegistration(true)` (default) blocks untyped or polymorphic deserialization of unregistered classes while allowing declared-type reads (`Class<T>` / `TypeRef<T>`) of plain data classes without registration.
 - Compatible mode is enabled by default for native-mode and xlang payloads. Use
   `withCompatible(false)` only when every reader and writer uses the same schema and you want faster
   serialization and smaller size. For xlang payloads, use the `compatible=false` opt-out only after verifying that every language uses the same schema, or when native types are generated from Fory schema IDL.
@@ -120,7 +154,7 @@ object copy, and native-mode zero-copy buffers. See [Native Serialization](nativ
 
 1. **Reuse Fory instances**: Creating Fory is expensive, always reuse instances
 2. **Use appropriate thread safety**: Choose between single-thread and thread-safe based on your needs
-3. **Register classes**: Keep type identity stable across every xlang peer
+3. **Prefer declared-type deserialization**: Pass `Class<T>` or `TypeRef<T>` for plain data classes, and register types explicitly for polymorphism, untyped reads, custom serializers, or shared ID/name contracts
 4. **Configure reference tracking**: Enable it only when the object graph needs identity or cycles
 
 ## Cross-Language Interoperability
@@ -155,8 +189,12 @@ and the payload should preserve Java-specific object behavior.
 
 ### Register Types
 
-Types must be registered with consistent IDs or names across all languages. Fory supports two
-registration methods.
+Plain structs do not require registration across languages when the reader passes a concrete target
+type (such as `fory.deserialize(bytes, Person.class)` in Java or `fory.deserialize(data, Person)` in
+Python). Register types with consistent IDs or names when peers use polymorphic fields, untyped
+deserialization, or explicit wire identities. Unregistered, ID-registered, and name-registered peers
+interoperate whenever the reader specifies a concrete target type. Fory supports two registration
+methods.
 
 #### Register by ID (Recommended for Performance)
 
@@ -201,9 +239,9 @@ The Java API also supports a single string type name, such as
 #### Java (Serializer)
 
 ```java
-import org.apache.fory.Fory;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import org.apache.fory.Fory;
 
 public record Person(String name, int age) {}
 
@@ -213,9 +251,6 @@ public class Example {
         .withXlang(true)
         .withRefTracking(true)
         .build();
-
-    // Register with the same logical name used by Python.
-    fory.register(Person.class, "example.Person");
 
     Person person = new Person("Bob", 25);
     byte[] bytes = fory.serialize(person);
@@ -227,8 +262,8 @@ public class Example {
 #### Python (Deserializer)
 
 ```python
-import pyfory
 from dataclasses import dataclass
+import pyfory
 
 @dataclass
 class Person:
@@ -237,17 +272,15 @@ class Person:
 
 fory = pyfory.Fory(xlang=True, ref=True)
 
-# Register with the same name as Java.
-fory.register_type(Person, name="example.Person")
-
 with open("person.bin", "rb") as input_file:
-    person = fory.deserialize(input_file.read())
+    person = fory.deserialize(input_file.read(), Person)
 print(f"{person.name}, {person.age}")  # Output: Bob, 25
 ```
 
 ### Handling Circular and Shared References
 
-Xlang mode supports circular and shared references when reference tracking is enabled:
+Xlang mode supports circular and shared references when reference tracking is enabled (or on fields
+annotated with `@Ref`), including for unregistered types read with a target class:
 
 ```java
 public class Node {
@@ -261,8 +294,6 @@ Fory fory = Fory.builder()
     .withRefTracking(true)
     .build();
 
-fory.register(Node.class, "example.Node");
-
 Node node1 = new Node();
 node1.value = "A";
 Node node2 = new Node();
@@ -271,7 +302,8 @@ node1.next = node2;
 node2.parent = node1;
 
 byte[] bytes = fory.serialize(node1);
-// Python/Rust/Go can correctly deserialize this with circular references preserved
+Node decoded = fory.deserialize(bytes, Node.class);
+// Python/Rust/Go can also deserialize this with circular references preserved
 ```
 
 ### Type Mapping Considerations
@@ -371,7 +403,8 @@ Xlang mode has additional overhead compared to Java native mode:
 
 ### Interoperability Best Practices
 
-1. Use explicit type IDs or namespace/type names for every user type.
+1. Pass a concrete target type on each peer for fixed schemas; register explicit type IDs or
+   namespace/type names for polymorphic fields or untyped deserialization.
 2. Keep compatible mode for independently deployed services.
 3. Test payloads through every peer before relying on a schema in production.
 4. Use native serialization for Java-only traffic that needs Java-specific object behavior.
@@ -380,8 +413,8 @@ Xlang mode has additional overhead compared to Java native mode:
 
 #### "Type not registered" errors
 
-- Verify type is registered with same ID/name on both sides
-- Check if type name has typos or case differences
+- Pass a concrete target `Class<T>` or `TypeRef<T>` when deserializing a plain struct
+- For polymorphic fields or untyped reads, verify the type is registered with the same ID/name on both sides and check for typos or case differences
 
 #### "Type mismatch" errors
 
@@ -410,15 +443,16 @@ Xlang mode has additional overhead compared to Java native mode:
 ### Built-in values
 
 ```java
-import org.apache.fory.*;
-import org.apache.fory.config.*;
-
-import java.util.*;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import org.apache.fory.Fory;
 
 public class Example1 {
   public static void main(String[] args) {
     Fory fory = Fory.builder().withXlang(true).build();
-    List<Object> list = ofArrayList(true, false, "str", -1.1, 1, new int[100], new double[20]);
+    List<Object> list = Arrays.asList(true, false, "str", -1.1, 1, new int[100], new double[20]);
     byte[] bytes = fory.serialize(list);
     // bytes can be deserialized by other languages
     fory.deserialize(bytes);
@@ -435,10 +469,17 @@ public class Example1 {
 
 ### Custom values
 
+When a class contains a polymorphic `Object` field such as `SomeClass2.f1`, register any custom
+concrete class that can be stored in that field (`SomeClass1`). The root type `SomeClass2` itself
+does not need registration when deserialized with `SomeClass2.class`:
+
 ```java
-import org.apache.fory.*;
-import org.apache.fory.config.*;
-import java.util.*;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import org.apache.fory.Fory;
 
 public class Example2 {
   public static class SomeClass1 {
@@ -461,34 +502,35 @@ public class Example2 {
     List<Short> f12;
   }
 
-  public static Object createObject() {
+  public static SomeClass2 createObject() {
     SomeClass1 obj1 = new SomeClass1();
     obj1.f1 = true;
-    obj1.f2 = ofHashMap((byte) -1, 2);
+    obj1.f2 = new HashMap<>(Collections.singletonMap((byte) -1, 2));
     SomeClass2 obj = new SomeClass2();
     obj.f1 = obj1;
     obj.f2 = "abc";
-    obj.f3 = ofArrayList("abc", "abc");
-    obj.f4 = ofHashMap((byte) 1, 2);
+    obj.f3 = Arrays.asList("abc", "abc");
+    obj.f4 = new HashMap<>(Collections.singletonMap((byte) 1, 2));
     obj.f5 = Byte.MAX_VALUE;
     obj.f6 = Short.MAX_VALUE;
     obj.f7 = Integer.MAX_VALUE;
     obj.f8 = Long.MAX_VALUE;
     obj.f9 = 1.0f / 2;
     obj.f10 = 1 / 3.0;
-    obj.f11 = new short[]{(short) 1, (short) 2};
-    obj.f12 = ofArrayList((short) -1, (short) 4);
+    obj.f11 = new short[] {(short) 1, (short) 2};
+    obj.f12 = Arrays.asList((short) -1, (short) 4);
     return obj;
   }
 
-  // mvn exec:java -Dexec.mainClass="org.apache.fory.examples.Example2"
   public static void main(String[] args) {
     Fory fory = Fory.builder().withXlang(true).build();
+    // Register SomeClass1 because SomeClass2.f1 is declared as Object (polymorphic).
+    // SomeClass2 does not need registration when read with SomeClass2.class.
     fory.register(SomeClass1.class, "example.SomeClass1");
-    fory.register(SomeClass2.class, "example.SomeClass2");
     byte[] bytes = fory.serialize(createObject());
     // bytes can be deserialized by other languages
-    System.out.println(fory.deserialize(bytes));
+    SomeClass2 decoded = fory.deserialize(bytes, SomeClass2.class);
+    System.out.println(decoded);
   }
 }
 ```

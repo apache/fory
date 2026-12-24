@@ -20,7 +20,7 @@ module github.com/apache/fory/integration_tests/grpc_tests/go
 go 1.25.0
 
 require (
-	github.com/apache/fory/go/fory v0.0.0
+	github.com/apache/fory/go/fory/v2 v2.0.0-alpha.0
 	google.golang.org/grpc v1.83.2
 )
 
@@ -32,4 +32,4 @@ require (
 	google.golang.org/protobuf v1.36.11 // indirect
 )
 
-replace github.com/apache/fory/go/fory => ../../../go/fory
+replace github.com/apache/fory/go/fory/v2 => ../../../go/fory

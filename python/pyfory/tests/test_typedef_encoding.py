@@ -43,8 +43,8 @@ from pyfory.meta.typedef import (
     FIELD_NAME_ENCODINGS,
     COMPRESS_META_FLAG,
     RESERVED_META_FLAGS,
-    REGISTER_BY_NAME_FLAG,
-    STRUCT_TYPEDEF_FLAG,
+    TYPE_DEF_FIELD_BEARING_FLAG,
+    TYPE_DEF_IDENTITY_SHIFT,
     META_SIZE_MASKS,
     TYPEDEF_HASH_MASK,
     TYPEDEF_HASH_SHIFT,
@@ -373,7 +373,7 @@ def test_unknown_typedef_binds_fixed_owner(monkeypatch):
 
 
 def test_decode_typedef_rejects_parsed_body_with_mismatched_hash():
-    fory = Fory(xlang=True, compatible=False)
+    fory = Fory(xlang=True, compatible=True)
     fory.register(SimpleTypeDef, name="example.SimpleTypeDef")
     typedef = encode_typedef(fory.type_resolver, SimpleTypeDef)
     malformed = _corrupt_encoded_field_name(typedef, "value")
@@ -405,7 +405,7 @@ def test_remote_tag_identity_domain():
 
     def encoded_tag_fields(tag_ids):
         body = Buffer.allocate(128)
-        body.write_uint8(STRUCT_TYPEDEF_FLAG | REGISTER_BY_NAME_FLAG | typedef_module.COMPATIBLE_TYPEDEF_FLAG | len(tag_ids))
+        body.write_uint8(TYPE_DEF_FIELD_BEARING_FLAG | (pyfory.types.IdentityKind.BY_NAME << TYPE_DEF_IDENTITY_SHIFT) | len(tag_ids))
         write_namespace(body, "example")
         write_typename(body, "TaggedRemote")
         for tag_id in tag_ids:
@@ -435,7 +435,7 @@ def test_remote_tag_identity_domain():
 
 def test_namespace_encoding():
     fory = Fory(xlang=True, compatible=False)
-    body = bytes([STRUCT_TYPEDEF_FLAG | REGISTER_BY_NAME_FLAG, 0b11])
+    body = bytes([TYPE_DEF_FIELD_BEARING_FLAG | (pyfory.types.IdentityKind.BY_NAME << TYPE_DEF_IDENTITY_SHIFT), 0b11])
     encoded = prepend_header(body, False)
 
     with pytest.raises(ValueError, match="Invalid TypeDef namespace encoding"):
@@ -504,13 +504,13 @@ def test_skip_typedef_rejects_oversized_extended_body():
 
 def test_id_registered_typedef_extended_field_count_header():
     many_fields_type = make_dataclass("ManyTypeDefFields", [(f"field_{i}", int) for i in range(32)])
-    fory = Fory(xlang=True, compatible=False)
+    fory = Fory(xlang=True, compatible=True)
     fory.register(many_fields_type, type_id=701)
     typedef = encode_typedef(fory.type_resolver, many_fields_type)
     body_offset = _typedef_body_offset(typedef.encoded)
 
     assert typedef.encoded[body_offset] & 0x1F == 0x1F
-    assert typedef.encoded[body_offset] & 0x20 == 0
+    assert ((typedef.encoded[body_offset] >> TYPE_DEF_IDENTITY_SHIFT) & 0b11) == pyfory.types.IdentityKind.BY_ID
     decoded_typedef = decode_typedef(Buffer(typedef.encoded), fory.type_resolver)
     assert len(decoded_typedef.fields) == 32
 
@@ -1026,7 +1026,7 @@ def _body_only_typedef_hash_bits(encoded_body):
 
 
 def test_nested_container_typedef_preserves_declared_encoding():
-    fory = Fory(xlang=True, compatible=False)
+    fory = Fory(xlang=True, compatible=True)
     fory.register(NestedEncodingTypeDef, name="example.NestedEncodingTypeDef")
 
     typedef = encode_typedef(fory.type_resolver, NestedEncodingTypeDef)
@@ -1051,11 +1051,11 @@ def test_typedef_uses_late_registered_field_type():
 
     typedef = encode_typedef(fory.type_resolver, LateTypeDefHolder)
     field = next(field for field in typedef.fields if field.name == "value")
-    assert field.field_type.type_id == TypeId.NAMED_COMPATIBLE_STRUCT
+    assert field.field_type.type_id == TypeId.COMPATIBLE_STRUCT
 
 
 def test_python_array_typehint_lowering_keeps_list_schema_distinct():
-    fory = Fory(xlang=True, compatible=False)
+    fory = Fory(xlang=True, compatible=True)
     fory.register(PythonArrayTypeHints, name="example.PythonArrayTypeHints")
 
     typedef = encode_typedef(fory.type_resolver, PythonArrayTypeHints)
@@ -1076,7 +1076,7 @@ def test_python_array_typehint_lowering_keeps_list_schema_distinct():
 
 
 def test_python_array_typehint_rejects_scalar_encoding_modifier():
-    fory = Fory(xlang=True, compatible=False)
+    fory = Fory(xlang=True, compatible=True)
     fory.register(
         InvalidArrayModifierTypeDef,
         name="example.InvalidArrayModifierTypeDef",

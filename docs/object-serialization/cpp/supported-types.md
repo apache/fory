@@ -19,29 +19,30 @@ license: |
   limitations under the License.
 ---
 
-This page documents all types supported by Fory C++ serialization.
+This page documents all types supported by Fory C++ serialization. All built-in types and concrete user-defined types (`FORY_STRUCT`, enums, `std::variant`, `FORY_UNION`, containers, and non-polymorphic smart pointers) serialize and deserialize by declared type without explicit registration.
 
 ## Primitive Types
 
 All C++ primitive types are supported with efficient binary encoding:
 
-| Type               | Size   | Fory TypeId | Notes                 |
-| ------------------ | ------ | ----------- | --------------------- |
-| `bool`             | 1 byte | BOOL        | True/false            |
-| `int8_t`           | 1 byte | INT8        | Signed byte           |
-| `uint8_t`          | 1 byte | INT8        | Unsigned byte         |
-| `int16_t`          | 2 byte | INT16       | Signed short          |
-| `uint16_t`         | 2 byte | INT16       | Unsigned short        |
-| `int32_t`          | 4 byte | INT32       | Signed integer        |
-| `uint32_t`         | 4 byte | INT32       | Unsigned integer      |
-| `int64_t`          | 8 byte | INT64       | Signed long           |
-| `uint64_t`         | 8 byte | INT64       | Unsigned long         |
-| `float`            | 4 byte | FLOAT32     | IEEE 754 single       |
-| `double`           | 8 byte | FLOAT64     | IEEE 754 double       |
-| `fory::bfloat16_t` | 2 byte | BFLOAT16    | IEEE 754 bfloat16     |
-| `char`             | 1 byte | INT8        | Character (as signed) |
-| `char16_t`         | 2 byte | INT16       | 16-bits characters    |
-| `char32_t`         | 4 byte | INT32       | 32-bits characters    |
+| Type               | Size   | Fory TypeId | Notes                     |
+| ------------------ | ------ | ----------- | ------------------------- |
+| `bool`             | 1 byte | BOOL        | True/false                |
+| `int8_t`           | 1 byte | INT8        | Signed byte               |
+| `uint8_t`          | 1 byte | UINT8       | Unsigned byte             |
+| `int16_t`          | 2 byte | INT16       | Signed short              |
+| `uint16_t`         | 2 byte | UINT16      | Unsigned short            |
+| `int32_t`          | 4 byte | VARINT32    | Signed integer (varint)   |
+| `uint32_t`         | 4 byte | VAR_UINT32  | Unsigned integer (varint) |
+| `int64_t`          | 8 byte | VARINT64    | Signed long (varint)      |
+| `uint64_t`         | 8 byte | VAR_UINT64  | Unsigned long (varint)    |
+| `float`            | 4 byte | FLOAT32     | IEEE 754 single           |
+| `double`           | 8 byte | FLOAT64     | IEEE 754 double           |
+| `fory::float16_t`  | 2 byte | FLOAT16     | IEEE 754 binary16         |
+| `fory::bfloat16_t` | 2 byte | BFLOAT16    | Brain float16             |
+| `char`             | 1 byte | CHAR        | Native 8-bit character    |
+| `char16_t`         | 2 byte | CHAR16      | Native 16-bit character   |
+| `char32_t`         | 4 byte | CHAR32      | Native 32-bit character   |
 
 ```cpp
 int32_t value = 42;
@@ -132,7 +133,7 @@ auto decoded = fory.deserialize<std::optional<int32_t>>(bytes).value();
 assert(decoded.has_value() && *decoded == 42);
 ```
 
-### std::shared_ptr
+### std::shared_ptr and SharedWeak
 
 Shared ownership with reference tracking:
 
@@ -143,11 +144,13 @@ auto bytes = fory.serialize(shared).value();
 auto decoded = fory.deserialize<std::shared_ptr<Person>>(bytes).value();
 ```
 
+Non-polymorphic `std::shared_ptr<T>` and `fory::serialization::SharedWeak<T>` work without registration. Polymorphic base pointers (`std::shared_ptr<Base>` where `Base` has virtual methods) require registering concrete derived types; see [Polymorphic Serialization](polymorphism.md).
+
 **With reference tracking enabled (default, `track_ref(true)`):**
 
 - Shared objects are serialized once
 - References to the same object are preserved
-- Circular references are handled automatically
+- Circular references are handled via `SharedWeak<T>`
 
 ### std::unique_ptr
 
@@ -158,6 +161,34 @@ auto unique = std::make_unique<Person>("Bob", 25);
 
 auto bytes = fory.serialize(unique).value();
 auto decoded = fory.deserialize<std::unique_ptr<Person>>(bytes).value();
+```
+
+### Fixed Arrays and Tuples
+
+`std::array<T, N>` and `std::tuple<Ts...>` are supported for serializable element types without registration:
+
+```cpp
+std::array<int32_t, 3> coords{1, 2, 3};
+auto arr_bytes = fory.serialize(coords).value();
+auto arr_decoded = fory.deserialize<std::array<int32_t, 3>>(arr_bytes).value();
+
+std::tuple<int32_t, std::string, double> record{7, "ok", 3.14};
+auto tup_bytes = fory.serialize(record).value();
+auto tup_decoded = fory.deserialize<std::tuple<int32_t, std::string, double>>(tup_bytes).value();
+```
+
+### std::any
+
+`std::any` supports dynamic values whose concrete types are explicitly registered. For user-defined types, register the type on `fory` and call `register_any_type<T>(fory.type_resolver())` before the first root `serialize` or `deserialize` call:
+
+```cpp
+auto fory = Fory::builder().xlang(true).build();
+fory.register_struct<Person>(100);
+register_any_type<Person>(fory.type_resolver());
+
+std::any value = Person{"Alice", 30};
+auto bytes = fory.serialize(value).value();
+auto decoded = fory.deserialize<std::any>(bytes).value();
 ```
 
 ## Variant Type
@@ -246,7 +277,7 @@ auto decoded = fory.deserialize<fory::Date>(bytes).value();
 
 ## User-Defined Structs
 
-Any struct can be made serializable with `FORY_STRUCT`:
+Any struct can be made serializable with `FORY_STRUCT` and works without registration for concrete declared-type serialization and deserialization:
 
 ```cpp
 struct Point {
@@ -266,18 +297,18 @@ FORY_STRUCT(Line, start, end, label);
 
 ## Enum Types
 
-Both scoped and unscoped enums are supported with `FORY_ENUM`:
+Contiguous zero-based enums work automatically without macros or registration. For sparse or non-zero-based enums, declare `FORY_ENUM` at namespace scope:
 
 ```cpp
 // Scoped enum (C++11 enum class)
 enum class Color { RED = 0, GREEN = 1, BLUE = 2 };
 
-// Unscoped enum with incontinuous values
+// Unscoped enum with non-contiguous values
 enum Priority : int32_t { LOW = -10, NORMAL = 0, HIGH = 10 };
 FORY_ENUM(Priority, LOW, NORMAL, HIGH);
 // FORY_ENUM must be defined at namespace scope.
 
-// Usage
+// Usage (no registration required for declared-type reads)
 Color c = Color::GREEN;
 auto bytes = fory.serialize(c).value();
 auto decoded = fory.deserialize<Color>(bytes).value();
@@ -288,8 +319,6 @@ auto decoded = fory.deserialize<Color>(bytes).value();
 Currently not supported:
 
 - Raw pointers (`T*`) - use smart pointers instead
-- `std::tuple<Ts...>` - use structs instead
-- `std::array<T, N>` - use `std::vector<T>` instead
 - Function pointers
 - References (`T&`, `const T&`) - by value only
 

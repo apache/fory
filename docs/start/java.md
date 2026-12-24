@@ -73,15 +73,18 @@ public final class ForyExample {
   }
 
   public static void main(String[] args) {
-    Fory fory = Fory.builder().withXlang(true).build();
-    fory.register(User.class, 1);
+    Fory fory = Fory.builder().build();
 
     byte[] bytes = fory.serialize(new User(1, "Alice"));
-    User decoded = (User) fory.deserialize(bytes);
+    User decoded = fory.deserialize(bytes, User.class);
     System.out.println(decoded.name);
   }
 }
 ```
+
+Passing a target type (`User.class` or `TypeRef<List<User>>`) deserializes concrete models without
+registering them; see [type registration](../object-serialization/java/type-registration.md) when
+using polymorphic fields, untyped reads, custom serializers, or special native classes.
 
 Reuse a `Fory` instance within one thread instead of rebuilding it for every
 value. `Fory` is not thread-safe; use `ThreadSafeFory` for shared concurrent

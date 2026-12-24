@@ -23,8 +23,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/apache/fory/go/fory/meta"
-	"github.com/apache/fory/go/fory/optional"
+	"github.com/apache/fory/go/fory/v2/meta"
+	"github.com/apache/fory/go/fory/v2/optional"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -164,7 +164,8 @@ func TestTypeDefEncodingDecoding(t *testing.T) {
 
 			// basic checks
 			assert.True(t, decodedTypeDef.typeId == originalTypeDef.typeId || decodedTypeDef.typeId == -originalTypeDef.typeId, "TypeId mismatch")
-			assert.Equal(t, originalTypeDef.registerByName, decodedTypeDef.registerByName, "RegisterStructByName mismatch")
+			assert.Equal(t, originalTypeDef.registerByName(), decodedTypeDef.registerByName(), "RegisterStructByName mismatch")
+			assert.Equal(t, originalTypeDef.identityKind, decodedTypeDef.identityKind, "IdentityKind mismatch")
 			assert.Equal(t, originalTypeDef.compressed, decodedTypeDef.compressed, "Compressed flag mismatch")
 			assert.Equal(t, len(originalTypeDef.fieldDefs), len(decodedTypeDef.fieldDefs), "Field count mismatch")
 
@@ -183,7 +184,7 @@ func TestTypeDefUsesLateRegisteredFieldType(t *testing.T) {
 	typeDef, err := fory.typeResolver.getTypeDef(reflect.TypeOf(lateTypeDefHolder{}), true)
 	require.NoError(t, err)
 	require.Len(t, typeDef.fieldDefs, 1)
-	require.Equal(t, TypeId(NAMED_EXT), typeDef.fieldDefs[0].typeSpec.TypeId())
+	require.Equal(t, TypeId(EXT), typeDef.fieldDefs[0].typeSpec.TypeId())
 }
 
 func checkFieldDef(t *testing.T, original, decoded FieldDef) {
@@ -224,7 +225,7 @@ func checkTypeSpecRecursivelyOrNil(t *testing.T, original, decoded *TypeSpec, pa
 
 func typeDefTestBodyWithoutFields() []byte {
 	buffer := NewByteBuffer(nil)
-	buffer.WriteByte(StructTypeDefFlag)
+	buffer.WriteByte(TypeDefFieldBearingFlag | byte(IdentityByID<<TypeDefIdentityKindShift))
 	buffer.WriteVarUint32(0)
 	return buffer.Bytes()
 }
@@ -261,10 +262,10 @@ func alternateNamedTypeDef(
 	nameBytes := NewMetaStringBytes(nameData, ComputeMetaStringHash(nameData, meta.UTF_8))
 	remoteTd := NewTypeDef(
 		localTd.typeId,
+		localTd.identityKind,
 		localTd.userTypeId,
 		nsBytes,
 		nameBytes,
-		localTd.registerByName,
 		localTd.compressed,
 		localTd.fieldDefs,
 	)
@@ -301,7 +302,7 @@ type Item1 struct {
 // TestTypeDefNullableFields verifies that pointer fields are correctly encoded as nullable
 // and primitive fields are encoded as non-nullable in TypeDef
 func TestTypeDefNullableFields(t *testing.T) {
-	fory := NewFory(WithXlang(false), WithRefTracking(false), WithCompatible(false))
+	fory := NewFory(WithXlang(false), WithRefTracking(false), WithCompatible(true))
 
 	// Register the type
 	if err := fory.RegisterStructByName(Item1{}, "test.Item1"); err != nil {
@@ -415,7 +416,7 @@ func TestTypeDefFieldCountOOMPanic(t *testing.T) {
 	fory := NewFory(WithXlang(false), WithCompatible(false))
 
 	buffer := NewByteBuffer(make([]byte, 0, 8))
-	buffer.WriteByte(StructTypeDefFlag | SmallNumFieldsThreshold)
+	buffer.WriteByte(TypeDefFieldBearingFlag | byte(IdentityByID<<TypeDefIdentityKindShift) | SmallNumFieldsThreshold)
 	buffer.WriteVarUint32(2000000000)
 	buffer.SetReaderIndex(0)
 
@@ -460,7 +461,7 @@ func TestTypeDefRejectsMaxTypeMetaBytes(t *testing.T) {
 func TestTypeDefRejectsReservedGlobalHeaderBits(t *testing.T) {
 	fory := NewFory(WithXlang(false), WithCompatible(false))
 	buffer := NewByteBuffer(nil)
-	buffer.WriteByte(StructTypeDefFlag)
+	buffer.WriteByte(TypeDefFieldBearingFlag | byte(IdentityByID<<TypeDefIdentityKindShift))
 	buffer.WriteVarUint32(0)
 	buffer.SetReaderIndex(0)
 
@@ -484,7 +485,7 @@ func TestTypeDefRejectsReservedNonStructKindBits(t *testing.T) {
 func TestTypeDefRejectsTrailingMetadataBytes(t *testing.T) {
 	fory := NewFory(WithXlang(false), WithCompatible(false))
 	meta := NewByteBuffer(nil)
-	meta.WriteByte(StructTypeDefFlag)
+	meta.WriteByte(TypeDefFieldBearingFlag | byte(IdentityByID<<TypeDefIdentityKindShift))
 	meta.WriteVarUint32(0)
 	meta.WriteByte(0xff)
 
@@ -509,13 +510,13 @@ func TestTypeDefExtendedFieldCountHeaderDoesNotSetRegisterByName(t *testing.T) {
 			tagID:    int32(i + 1),
 		}
 	}
-	typeDef := NewTypeDef(uint32(STRUCT), 700, nil, nil, false, false, fields)
+	typeDef := NewTypeDef(uint32(COMPATIBLE_STRUCT), IdentityByID, 700, nil, nil, false, fields)
 	buffer := NewByteBuffer(nil)
 
 	require.NoError(t, writeMetaHeader(buffer, typeDef))
 	header := buffer.Bytes()[0]
-	require.Equal(t, byte(StructTypeDefFlag|SmallNumFieldsThreshold), header)
-	require.Zero(t, header&RegisterByNameFlag)
+	require.Equal(t, byte(TypeDefFieldBearingFlag|byte(IdentityByID<<TypeDefIdentityKindShift)|SmallNumFieldsThreshold), header)
+	require.Equal(t, IdentityByID, IdentityKind((header&TypeDefIdentityKindMask)>>TypeDefIdentityKindShift))
 }
 
 func TestTypeDefFieldTagDomain(t *testing.T) {
@@ -607,7 +608,7 @@ func TestRemoteTypeDefCacheHit(t *testing.T) {
 	differentHeader := int64(identity<<12 | uint64(len(differentBody)))
 	buffer := sharedTypeDefFrame(differentHeader, differentBody)
 	readErr := &Error{}
-	typeInfo := fory.typeResolver.readSharedTypeMeta(buffer, nil, readErr)
+	typeInfo := fory.typeResolver.readSharedTypeMeta(buffer, COMPATIBLE_STRUCT, nil, false, readErr)
 	require.NoError(t, readErr.CheckError())
 	require.Same(t, typeInfo, cachedTypeInfo)
 	require.Equal(t, len(buffer.GetData()), buffer.ReaderIndex())
@@ -643,6 +644,8 @@ func TestExpectedTypeDefHashHit(t *testing.T) {
 	rewrittenLocal.WriteInt64(int64(identity<<12 | localLow))
 	rewrittenLocal.WriteBinary(localTd.encoded[8:])
 	localTd.encoded = rewrittenLocal.Bytes()
+	localTd.headerHash = identity
+	fory.typeResolver.typesInfo[expectedType].localHeaderHash = identity
 
 	localSize := int(localHeader & META_SIZE_MASK)
 	require.Less(t, localSize+1, META_SIZE_MASK)
@@ -694,12 +697,14 @@ func TestGenericTypeDefIdentityLocalHit(t *testing.T) {
 	rewrittenLocal.WriteInt64(int64(identity<<12 | localLow))
 	rewrittenLocal.WriteBinary(localTd.encoded[8:])
 	localTd.encoded = rewrittenLocal.Bytes()
+	localTd.headerHash = identity
+	localInfo.localHeaderHash = identity
 	require.NotEqual(t, remoteLow, localLow)
 	require.False(t, bytes.Equal(localTd.encoded, remoteTd.encoded))
 
 	readErr := &Error{}
 	typeInfo := fory.typeResolver.readSharedTypeMeta(
-		sharedTypeDefFrame(remoteHeader, remoteTd.encoded[8:]), nil, readErr)
+		sharedTypeDefFrame(remoteHeader, remoteTd.encoded[8:]), COMPATIBLE_STRUCT, nil, false, readErr)
 	require.NoError(t, readErr.CheckError())
 	require.Same(t, localInfo, typeInfo)
 	require.NotContains(t, fory.typeResolver.defIdToTypeDef, identity)
@@ -709,7 +714,7 @@ func TestGenericTypeDefIdentityLocalHit(t *testing.T) {
 	fory.MetaContext().Reset()
 	readErr = &Error{}
 	typeInfo = fory.typeResolver.readSharedTypeMeta(
-		sharedTypeDefFrame(remoteHeader, remoteTd.encoded[8:]), nil, readErr)
+		sharedTypeDefFrame(remoteHeader, remoteTd.encoded[8:]), COMPATIBLE_STRUCT, nil, false, readErr)
 	require.NoError(t, readErr.CheckError())
 	require.Same(t, localInfo, typeInfo)
 	require.NotContains(t, fory.typeResolver.defIdToTypeDef, identity)
@@ -739,7 +744,7 @@ func TestTypeDefCacheHitTruncatedBody(t *testing.T) {
 	truncatedHeader := int64(identity<<12 | uint64(RESERVED_META_BITS) | uint64(declaredSize))
 	truncated := sharedTypeDefFrame(truncatedHeader, truncatedBody)
 	readErr := &Error{}
-	require.Nil(t, fory.typeResolver.readSharedTypeMeta(truncated, nil, readErr))
+	require.Nil(t, fory.typeResolver.readSharedTypeMeta(truncated, COMPATIBLE_STRUCT, nil, false, readErr))
 	require.Equal(t, ErrKindBufferOutOfBound, readErr.Kind())
 	require.Same(t, cachedTd, fory.typeResolver.defIdToTypeDef[identity])
 	require.Equal(t, int64(1), fory.typeResolver.totalAcceptedSchemaVersions)
@@ -967,7 +972,7 @@ func TestRemoteSchemaCheckDoesNotConsumeLimit(t *testing.T) {
 	checked := remoteSchemaLimitTypeDef(t, SchemaLimitBad{}, "example.Accepted")
 	valid := remoteSchemaLimitTypeDef(t, SchemaLimitExtra{}, "example.Accepted")
 
-	typeKey, err := fory.typeResolver.remoteTypeDefCacheKey(checked)
+	typeKey, err := fory.typeResolver.remoteTypeDefCacheKey(checked, nil)
 	require.NoError(t, err)
 	require.NotNil(t, typeKey)
 	require.NoError(t, readRemoteTypeDef(t, fory, valid))
@@ -976,13 +981,13 @@ func TestRemoteSchemaCheckDoesNotConsumeLimit(t *testing.T) {
 func TestRemoteNonStructTypeDefUsesLimit(t *testing.T) {
 	fory := NewFory(WithXlang(false), WithCompatible(true), WithMaxSchemaVersionsPerType(1))
 	first := remoteNamedEnumTypeDef(t, namedAuditEnum(0), "example.RemoteEnum")
-	second := NewTypeDef(uint32(NAMED_EXT), 0, first.nsName, first.typeName, true, false, nil)
+	second := NewTypeDef(uint32(NAMED_EXT), IdentityByName, invalidUserTypeID, first.nsName, first.typeName, false, nil)
 
-	typeKey, err := fory.typeResolver.remoteTypeDefCacheKey(first)
+	typeKey, err := fory.typeResolver.remoteTypeDefCacheKey(first, nil)
 	require.NoError(t, err)
 	fory.typeResolver.recordRemoteTypeDef(typeKey)
 
-	typeKey, err = fory.typeResolver.remoteTypeDefCacheKey(second)
+	typeKey, err = fory.typeResolver.remoteTypeDefCacheKey(second, nil)
 	require.NoError(t, err)
 	require.Nil(t, typeKey)
 }
@@ -994,8 +999,8 @@ func TestExactLocalNonStructTypeDefBypassesLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, readRemoteTypeDef(t, fory, exact))
 
-	second := NewTypeDef(uint32(NAMED_EXT), 0, exact.nsName, exact.typeName, true, false, nil)
-	_, err = fory.typeResolver.remoteTypeDefCacheKey(second)
+	second := NewTypeDef(uint32(NAMED_EXT), IdentityByName, invalidUserTypeID, exact.nsName, exact.typeName, false, nil)
+	_, err = fory.typeResolver.remoteTypeDefCacheKey(second, nil)
 	require.NoError(t, err)
 }
 
@@ -1026,7 +1031,7 @@ func readRemoteTypeDef(t *testing.T, fory *Fory, typeDef *TypeDef) error {
 	require.NoError(t, writeErr.CheckError())
 
 	readErr := &Error{}
-	typeInfo := fory.typeResolver.readSharedTypeMeta(buffer, nil, readErr)
+	typeInfo := fory.typeResolver.readSharedTypeMeta(buffer, TypeId(typeDef.typeId), nil, false, readErr)
 	if err := readErr.CheckError(); err != nil {
 		return err
 	}
@@ -1063,7 +1068,7 @@ func TestDecodeTypeDefFallbackNamedTypeCachesLookup(t *testing.T) {
 func TestTypeDefRejectsNamespaceLengthBeyondMetadata(t *testing.T) {
 	fory := NewFory(WithXlang(false), WithCompatible(false))
 	meta := NewByteBuffer(nil)
-	meta.WriteByte(StructTypeDefFlag | RegisterByNameFlag)
+	meta.WriteByte(TypeDefFieldBearingFlag | byte(IdentityByName<<TypeDefIdentityKindShift))
 	meta.WriteByte(byte(BIG_NAME_THRESHOLD << 2))
 	meta.WriteVarUint32Small7(100)
 	frame, header := typeDefTestFrame(t, meta.Bytes(), false)
@@ -1076,7 +1081,7 @@ func TestTypeDefRejectsNamespaceLengthBeyondMetadata(t *testing.T) {
 func TestTypeDefRejectsFieldNameLengthBeyondMetadata(t *testing.T) {
 	fory := NewFory(WithXlang(false), WithCompatible(false))
 	meta := NewByteBuffer(nil)
-	meta.WriteByte(StructTypeDefFlag | 1)
+	meta.WriteByte(TypeDefFieldBearingFlag | byte(IdentityByID<<TypeDefIdentityKindShift) | 1)
 	meta.WriteVarUint32(0)
 	meta.WriteByte(0x0F << 2)
 	meta.WriteVarUint32(100)
@@ -1111,7 +1116,7 @@ func TestTypeDefRejectsMalformedName(t *testing.T) {
 			}
 
 			body := NewByteBuffer(nil)
-			body.WriteByte(StructTypeDefFlag | RegisterByNameFlag)
+			body.WriteByte(TypeDefFieldBearingFlag | byte(IdentityByName<<TypeDefIdentityKindShift))
 			body.WriteByte(1)        // Empty namespace using ALL_TO_LOWER_SPECIAL.
 			body.WriteByte(1<<2 | 3) // One-byte typename using FIRST_TO_LOWER_SPECIAL.
 			body.WriteByte(0x80)

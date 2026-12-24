@@ -40,6 +40,7 @@ import 'package:fory/src/serializer/primitive_serializers.dart';
 import 'package:fory/src/serializer/scalar_serializers.dart';
 import 'package:fory/src/serializer/serializer.dart';
 import 'package:fory/src/serializer/serialization_field_info.dart';
+import 'package:fory/src/serializer/serializer_support.dart';
 import 'package:fory/src/serializer/struct_serializer.dart';
 import 'package:fory/src/serializer/time_serializers.dart';
 import 'package:fory/src/serializer/typed_array_serializers.dart';
@@ -57,54 +58,65 @@ import 'package:fory/src/util/hash_util.dart';
 
 enum RegistrationKind { builtin, struct, enumType, ext, union }
 
-bool _isStructTypeDefKind(int typeId) =>
-    typeId == TypeIds.struct ||
-    typeId == TypeIds.compatibleStruct ||
-    typeId == TypeIds.namedStruct ||
-    typeId == TypeIds.namedCompatibleStruct;
-
-bool _isNamedTypeDefKind(int typeId) =>
-    typeId == TypeIds.namedStruct ||
-    typeId == TypeIds.namedCompatibleStruct ||
+bool _isIdentityOnlyTypeDefKind(int typeId) =>
     typeId == TypeIds.namedEnum ||
+    typeId == TypeIds.namedStruct ||
     typeId == TypeIds.namedExt ||
     typeId == TypeIds.namedUnion;
 
-int _nonStructTypeDefKindCode(int typeId) {
+int _identityOnlyTypeDefKindCode(int typeId) {
   switch (typeId) {
-    case TypeIds.enumById:
-      return 0;
     case TypeIds.namedEnum:
+      return 0;
+    case TypeIds.namedStruct:
       return 1;
-    case TypeIds.ext:
-      return 2;
     case TypeIds.namedExt:
-      return 3;
-    case TypeIds.typedUnion:
-      return 4;
+      return 2;
     case TypeIds.namedUnion:
-      return 5;
+      return 3;
     default:
-      throw StateError('Unsupported TypeDef kind $typeId.');
+      throw StateError('Unsupported identity-only TypeDef kind $typeId.');
   }
 }
 
-int _nonStructTypeDefTypeId(int kindCode) {
+int _identityOnlyTypeDefTypeId(int kindCode) {
   switch (kindCode) {
     case 0:
-      return TypeIds.enumById;
-    case 1:
       return TypeIds.namedEnum;
+    case 1:
+      return TypeIds.namedStruct;
     case 2:
-      return TypeIds.ext;
-    case 3:
       return TypeIds.namedExt;
-    case 4:
-      return TypeIds.typedUnion;
-    case 5:
+    case 3:
       return TypeIds.namedUnion;
     default:
-      throw StateError('Unsupported TypeDef kind code $kindCode.');
+      throw StateError(
+        'Unsupported identity-only TypeDef kind code $kindCode.',
+      );
+  }
+}
+
+bool _wireTypeMatchesKind(int wireTypeId, RegistrationKind kind) {
+  switch (kind) {
+    case RegistrationKind.struct:
+      return wireTypeId == TypeIds.struct ||
+          wireTypeId == TypeIds.typedStruct ||
+          wireTypeId == TypeIds.namedStruct ||
+          wireTypeId == TypeIds.compatibleStruct;
+    case RegistrationKind.enumType:
+      return wireTypeId == TypeIds.enumType ||
+          wireTypeId == TypeIds.typedEnum ||
+          wireTypeId == TypeIds.namedEnum;
+    case RegistrationKind.ext:
+      return wireTypeId == TypeIds.ext ||
+          wireTypeId == TypeIds.typedExt ||
+          wireTypeId == TypeIds.namedExt;
+    case RegistrationKind.union:
+      return wireTypeId == TypeIds.union ||
+          wireTypeId == TypeIds.typedUnion ||
+          wireTypeId == TypeIds.namedUnion;
+    case RegistrationKind.builtin:
+      return false;
   }
 }
 
@@ -120,13 +132,16 @@ final class TypeInfo {
   final List<FieldInfo> fields;
   final Serializer<Object?> serializer;
   StructSerializer? structSerializer;
+  final TypeIdentityKind identityKind;
   final int? userTypeId;
   final String? namespace;
   final String? typeName;
   final EncodedMetaString? encodedNamespace;
   final EncodedMetaString? encodedTypeName;
   TypeDef? typeDef;
+  CheckedTypeDef? localCheckedTypeDef;
   final TypeDef? remoteTypeDef;
+  final bool isSkippedStruct;
 
   TypeInfo({
     required this.type,
@@ -140,6 +155,7 @@ final class TypeInfo {
     required this.fields,
     required this.serializer,
     required this.structSerializer,
+    required this.identityKind,
     required this.userTypeId,
     required this.namespace,
     required this.typeName,
@@ -147,26 +163,161 @@ final class TypeInfo {
     required this.encodedTypeName,
     required this.typeDef,
     required this.remoteTypeDef,
+    this.localCheckedTypeDef,
+    this.isSkippedStruct = false,
   });
 
-  bool get isNamed =>
-      userTypeId == null && namespace != null && typeName != null;
+  bool get isRegistered => identityKind != TypeIdentityKind.unbound;
+
+  bool get isNamed => identityKind == TypeIdentityKind.byName;
 
   bool get isCompatibleStruct => kind == RegistrationKind.struct && evolving;
 
   bool get isBasicValue => TypeIds.isBasicValue(typeId);
 
   Int64 get cachedTypeDefHeader => remoteTypeDef?.header ?? typeDef!.header;
+
+  Object readSkippedStruct(
+    ReadContext context, {
+    required bool hasPreservedRef,
+  }) {
+    return (serializer as _SkippedStructSerializer).readWithRef(
+      context,
+      hasCurrentPreservedRef: hasPreservedRef,
+    );
+  }
 }
 
 abstract final class _RemoteEnumField {}
 
 abstract final class _RemoteUnionField {}
 
+final class _SkippedUnknownStruct {}
+
+final class _SkippedStructSerializer extends Serializer<Object?> {
+  final TypeDef wireTypeDef;
+
+  const _SkippedStructSerializer(this.wireTypeDef);
+
+  @override
+  bool get supportsRef => true;
+
+  @override
+  @pragma('vm:never-inline')
+  void write(WriteContext context, Object? value) {
+    throw StateError('Skipped unknown struct cannot be written.');
+  }
+
+  @override
+  @pragma('vm:never-inline')
+  Object read(ReadContext context) {
+    final placeholder = _SkippedUnknownStruct();
+    for (final field in wireTypeDef.fields) {
+      readCompatibleField(context, field);
+    }
+    return placeholder;
+  }
+
+  Object readWithRef(
+    ReadContext context, {
+    required bool hasCurrentPreservedRef,
+  }) {
+    final placeholder = _SkippedUnknownStruct();
+    if (hasCurrentPreservedRef) {
+      context.reference(placeholder);
+    }
+    for (final field in wireTypeDef.fields) {
+      readCompatibleField(context, field);
+    }
+    return placeholder;
+  }
+}
+
+final class _SkippedEnumSerializer extends Serializer<Object?> {
+  const _SkippedEnumSerializer();
+
+  @override
+  bool get supportsRef => false;
+
+  @override
+  @pragma('vm:never-inline')
+  void write(WriteContext context, Object? value) {
+    throw StateError('Skipped unknown enum cannot be written.');
+  }
+
+  @override
+  Object read(ReadContext context) {
+    return context.buffer.readVarUint32();
+  }
+}
+
+final class _SkippedUnionSerializer extends Serializer<Object?> {
+  const _SkippedUnionSerializer();
+
+  @override
+  bool get supportsRef => true;
+
+  @override
+  @pragma('vm:never-inline')
+  void write(WriteContext context, Object? value) {
+    throw StateError('Skipped unknown union cannot be written.');
+  }
+
+  @override
+  Object? read(ReadContext context) {
+    context.buffer.readVarUint32();
+    return context.readSkipRef();
+  }
+}
+
+final TypeInfo _skippedEnumTypeInfo = TypeInfo(
+  type: _RemoteEnumField,
+  kind: RegistrationKind.enumType,
+  typeId: TypeIds.enumType,
+  supportsRef: false,
+  needsRootRef: false,
+  usesNestedTypeDefinitions: false,
+  readDataAlwaysAdvances: true,
+  evolving: false,
+  fields: const <FieldInfo>[],
+  serializer: const _SkippedEnumSerializer(),
+  structSerializer: null,
+  identityKind: TypeIdentityKind.unbound,
+  userTypeId: null,
+  namespace: null,
+  typeName: null,
+  encodedNamespace: null,
+  encodedTypeName: null,
+  typeDef: null,
+  remoteTypeDef: null,
+);
+
+final TypeInfo _skippedUnionTypeInfo = TypeInfo(
+  type: _RemoteUnionField,
+  kind: RegistrationKind.union,
+  typeId: TypeIds.union,
+  supportsRef: true,
+  needsRootRef: false,
+  usesNestedTypeDefinitions: false,
+  readDataAlwaysAdvances: true,
+  evolving: false,
+  fields: const <FieldInfo>[],
+  serializer: const _SkippedUnionSerializer(),
+  structSerializer: null,
+  identityKind: TypeIdentityKind.unbound,
+  userTypeId: null,
+  namespace: null,
+  typeName: null,
+  encodedNamespace: null,
+  encodedTypeName: null,
+  typeDef: null,
+  remoteTypeDef: null,
+);
+
 final TypeInfo _unknownRemoteEnumTypeInfo = TypeInfo(
   type: _RemoteEnumField,
   kind: RegistrationKind.enumType,
-  typeId: TypeIds.enumById,
+  typeId: TypeIds.enumType,
   supportsRef: false,
   needsRootRef: false,
   usesNestedTypeDefinitions: false,
@@ -175,6 +326,7 @@ final TypeInfo _unknownRemoteEnumTypeInfo = TypeInfo(
   fields: const <FieldInfo>[],
   serializer: const _UnknownRemoteFieldSerializer('enum'),
   structSerializer: null,
+  identityKind: TypeIdentityKind.unbound,
   userTypeId: null,
   namespace: null,
   typeName: null,
@@ -196,6 +348,7 @@ final TypeInfo _unknownRemoteUnionTypeInfo = TypeInfo(
   fields: const <FieldInfo>[],
   serializer: const _UnknownRemoteFieldSerializer('union'),
   structSerializer: null,
+  identityKind: TypeIdentityKind.unbound,
   userTypeId: null,
   namespace: null,
   typeName: null,
@@ -302,8 +455,12 @@ bool _fieldsReadDataAlwaysAdvances(List<FieldInfo> fields) {
         fieldType.isDynamic ||
         TypeIds.isContainer(typeId) ||
         (TypeIds.isBasicValue(typeId) && typeId != TypeIds.none) ||
-        typeId == TypeIds.enumById ||
-        typeId == TypeIds.union) {
+        typeId == TypeIds.enumType ||
+        typeId == TypeIds.typedEnum ||
+        typeId == TypeIds.namedEnum ||
+        typeId == TypeIds.union ||
+        typeId == TypeIds.typedUnion ||
+        typeId == TypeIds.namedUnion) {
       return true;
     }
   }
@@ -389,6 +546,9 @@ final class TypeResolver {
   _internedEncodedMetaStrings = <_EncodedMetaStringKey, EncodedMetaString>{};
   final Map<String, int> _remoteSchemaVersionsByType = <String, int>{};
   int _totalAcceptedSchemaVersions = 0;
+  int _anonymousUnboundSchemaVersions = 0;
+  final Map<Type, RootContainerSpec> _rootContainersByType =
+      <Type, RootContainerSpec>{};
 
   TypeResolver(this.config);
 
@@ -417,6 +577,7 @@ final class TypeResolver {
       needsRootRef: entry.needsRootRef,
       usesNestedTypeDefinitions: entry.usesNestedTypeDefinitions,
       readDataAlwaysAdvances: entry.readDataAlwaysAdvances,
+      rootContainers: entry.rootContainers,
       id: id,
       namespace: namespace,
       typeName: typeName,
@@ -441,6 +602,73 @@ final class TypeResolver {
     );
   }
 
+  void finalizeRegistrations() {
+    var added = false;
+    final visited = Set<TypeInfo>.identity();
+    while (true) {
+      final pending = <Type>[];
+      for (final info in _typeInfoByType.values) {
+        if (!visited.add(info)) {
+          continue;
+        }
+        if (info.kind != RegistrationKind.struct) {
+          continue;
+        }
+        for (final field in info.fields) {
+          _collectUnboundGeneratedTypes(field.fieldType, pending);
+        }
+      }
+      if (pending.isEmpty) {
+        break;
+      }
+      for (final type in pending) {
+        if (_typeInfoByType.containsKey(type)) {
+          continue;
+        }
+        final entry = GeneratedTypeCatalog.lookup(type);
+        if (entry == null) {
+          continue;
+        }
+        _registerResolvedSerializer(
+          type,
+          entry.serializerFactory(),
+          switch (entry.kind) {
+            GeneratedTypeKind.enumType => RegistrationKind.enumType,
+            GeneratedTypeKind.struct => RegistrationKind.struct,
+          },
+          evolving: entry.evolving,
+          fields: entry.fields,
+          needsRootRef: entry.needsRootRef,
+          usesNestedTypeDefinitions: entry.usesNestedTypeDefinitions,
+          readDataAlwaysAdvances: entry.readDataAlwaysAdvances,
+          rootContainers: entry.rootContainers,
+          rebuildTypeDefs: false,
+        );
+        added = true;
+      }
+    }
+    if (added) {
+      _rebuildRegisteredTypeDefs();
+    }
+  }
+
+  void _collectUnboundGeneratedTypes(FieldType fieldType, List<Type> pending) {
+    if (!fieldType.isDynamic &&
+        !TypeIds.isPrimitive(fieldType.typeId) &&
+        !TypeIds.isBasicValue(fieldType.typeId) &&
+        !TypeIds.isContainer(fieldType.typeId) &&
+        fieldType.typeId != TypeIds.unknown) {
+      final type = fieldType.type;
+      if (!_typeInfoByType.containsKey(type) &&
+          GeneratedTypeCatalog.lookup(type) != null) {
+        pending.add(type);
+      }
+    }
+    for (final arg in fieldType.arguments) {
+      _collectUnboundGeneratedTypes(arg, pending);
+    }
+  }
+
   void _registerResolvedSerializer(
     Type type,
     Serializer<Object?> payloadSerializer,
@@ -450,15 +678,18 @@ final class TypeResolver {
     bool? usesNestedTypeDefinitions,
     bool readDataAlwaysAdvances = false,
     List<FieldInfo> fields = const <FieldInfo>[],
+    List<RootContainerSpec> rootContainers = const <RootContainerSpec>[],
     int? id,
     String? namespace,
     String? typeName,
+    bool rebuildTypeDefs = true,
   }) {
     final name = _resolveRegistrationName(
       id: id,
       namespace: namespace,
       typeName: typeName,
     );
+    final identityKind = name.identityKind;
     final resolvedNamespace = name.namespace;
     final resolvedTypeName = name.typeName;
     final encodedNamespace =
@@ -489,6 +720,7 @@ final class TypeResolver {
       fields: normalizedFields,
       serializer: payloadSerializer,
       structSerializer: null,
+      identityKind: identityKind,
       userTypeId: id,
       namespace: resolvedNamespace,
       typeName: resolvedTypeName,
@@ -500,29 +732,31 @@ final class TypeResolver {
     _rememberResolved(
       type,
       resolved,
+      identityKind: identityKind,
       id: id,
       namespace: resolvedNamespace,
       typeName: resolvedTypeName,
+      rootContainers: rootContainers,
     );
-    // Pre-use registration order may change direct bindings retained by other
-    // registered structs. Rebuild their final metadata on this cold path. The
-    // owning Fory instance rejects registration after the first root operation,
-    // so no read/write cache can require invalidation here.
-    _rebuildRegisteredTypeDefs();
+    if (rebuildTypeDefs) {
+      // Pre-use registration order may change direct bindings retained by other
+      // registered structs. Rebuild their final metadata on this cold path. The
+      // owning Fory instance rejects registration after the first root operation,
+      // so no read/write cache can require invalidation here.
+      _rebuildRegisteredTypeDefs();
+    }
   }
 
   void _rebuildRegisteredTypeDefs() {
     // Registration is two-stage: first record every TypeInfo, then rebuild
-    // local TypeDefs from the complete current registry. A later enum/ext/union
-    // registration can change a struct field's wire kind, so rebuild all
-    // registered TypeDefs on the registration cold path instead of constructing
-    // them lazily from read/write hot paths.
+    // local TypeDefs from the complete current registry.
     final seen = Set<TypeInfo>.identity();
     for (final resolved in _typeInfoByType.values) {
       if (!seen.add(resolved)) {
         continue;
       }
-      if (resolved.userTypeId == null && resolved.typeName == null) {
+      if (identical(resolved, _unknownRemoteEnumTypeInfo) ||
+          identical(resolved, _unknownRemoteUnionTypeInfo)) {
         // Wire-only remote field markers participate in ordinary TypeInfo
         // lookup but are not application registrations and have no TypeDef.
         continue;
@@ -530,16 +764,26 @@ final class TypeResolver {
       final typeDef = _buildTypeDef(
         kind: resolved.kind,
         evolving: resolved.evolving,
+        identityKind: resolved.identityKind,
         userTypeId: resolved.userTypeId,
         encodedNamespace: resolved.encodedNamespace,
         encodedTypeName: resolved.encodedTypeName,
         fields: resolved.fields,
       );
       resolved.typeDef = typeDef;
+      resolved.localCheckedTypeDef =
+          typeDef != null && typeDef.encoded.isNotEmpty
+              ? CheckedTypeDef(
+                wireTypeDef: typeDef,
+                owner: resolved.isRegistered ? resolved : null,
+                initialTarget: resolved,
+                initialAdapted: resolved,
+              )
+              : null;
       if (resolved.kind == RegistrationKind.struct) {
         resolved.structSerializer = StructSerializer(
           resolved.serializer,
-          typeDef,
+          typeDef!,
           this,
         );
       }
@@ -786,6 +1030,50 @@ final class TypeResolver {
 
   TypeInfo? expectedRootType<T>() => _typeInfoByType[T];
 
+  RootContainerSpec? expectedRootContainer<T>() => _rootContainersByType[T];
+
+  FieldType fieldTypeForRootContainer(RootContainerSpec spec) {
+    final elementResolved = _typeInfoByType[spec.elementType];
+    final elementTypeId =
+        elementResolved != null
+            ? _strippedFieldTypeIdForResolved(elementResolved)
+            : TypeIds.unknown;
+    final elementFieldType = FieldType(
+      type: spec.elementType,
+      typeId: elementTypeId,
+      nullable: spec.elementNullable,
+      ref: false,
+      dynamic: null,
+      arguments: const <FieldType>[],
+    );
+    if (spec.containerTypeId == TypeIds.map) {
+      final keyFieldType = FieldType(
+        type: spec.keyType!,
+        typeId: spec.keyTypeId!,
+        nullable: false,
+        ref: false,
+        dynamic: null,
+        arguments: const <FieldType>[],
+      );
+      return FieldType(
+        type: spec.containerType,
+        typeId: TypeIds.map,
+        nullable: false,
+        ref: false,
+        dynamic: null,
+        arguments: <FieldType>[keyFieldType, elementFieldType],
+      );
+    }
+    return FieldType(
+      type: spec.containerType,
+      typeId: spec.containerTypeId,
+      nullable: false,
+      ref: false,
+      dynamic: null,
+      arguments: <FieldType>[elementFieldType],
+    );
+  }
+
   TypeInfo resolveUserByEncodedName(
     EncodedMetaString namespace,
     EncodedMetaString typeName,
@@ -877,11 +1165,12 @@ final class TypeResolver {
     return _buildTypeDef(
       kind: resolved.kind,
       evolving: resolved.evolving,
+      identityKind: resolved.identityKind,
       userTypeId: resolved.userTypeId,
       encodedNamespace: resolved.encodedNamespace,
       encodedTypeName: resolved.encodedTypeName,
       fields: fields,
-    );
+    )!;
   }
 
   void writeTypeMeta(
@@ -910,15 +1199,14 @@ final class TypeResolver {
 
   @pragma('vm:prefer-inline')
   bool _hasUserTypeId(int typeId) =>
-      typeId == TypeIds.enumById ||
-      typeId == TypeIds.struct ||
-      typeId == TypeIds.ext ||
+      typeId == TypeIds.typedEnum ||
+      typeId == TypeIds.typedStruct ||
+      typeId == TypeIds.typedExt ||
       typeId == TypeIds.typedUnion;
 
   @pragma('vm:prefer-inline')
   bool _hasTypeDef(int typeId) =>
       typeId == TypeIds.compatibleStruct ||
-      typeId == TypeIds.namedCompatibleStruct ||
       (config.compatible &&
           (typeId == TypeIds.namedEnum ||
               typeId == TypeIds.namedStruct ||
@@ -938,22 +1226,32 @@ final class TypeResolver {
       case RegistrationKind.builtin:
         return resolved.typeId;
       case RegistrationKind.enumType:
-        return resolved.isNamed ? TypeIds.namedEnum : TypeIds.enumById;
+        return switch (resolved.identityKind) {
+          TypeIdentityKind.unbound => TypeIds.enumType,
+          TypeIdentityKind.byId => TypeIds.typedEnum,
+          TypeIdentityKind.byName => TypeIds.namedEnum,
+        };
       case RegistrationKind.ext:
-        return resolved.isNamed ? TypeIds.namedExt : TypeIds.ext;
+        return switch (resolved.identityKind) {
+          TypeIdentityKind.unbound => TypeIds.ext,
+          TypeIdentityKind.byId => TypeIds.typedExt,
+          TypeIdentityKind.byName => TypeIds.namedExt,
+        };
       case RegistrationKind.union:
-        if (resolved.userTypeId != null) {
-          return TypeIds.typedUnion;
-        }
-        return resolved.isNamed ? TypeIds.namedUnion : TypeIds.union;
+        return switch (resolved.identityKind) {
+          TypeIdentityKind.unbound => TypeIds.union,
+          TypeIdentityKind.byId => TypeIds.typedUnion,
+          TypeIdentityKind.byName => TypeIds.namedUnion,
+        };
       case RegistrationKind.struct:
-        final compatibleStruct = config.compatible && resolved.evolving;
-        if (compatibleStruct) {
-          return resolved.isNamed
-              ? TypeIds.namedCompatibleStruct
-              : TypeIds.compatibleStruct;
+        if (config.compatible && resolved.evolving) {
+          return TypeIds.compatibleStruct;
         }
-        return resolved.isNamed ? TypeIds.namedStruct : TypeIds.struct;
+        return switch (resolved.identityKind) {
+          TypeIdentityKind.unbound => TypeIds.struct,
+          TypeIdentityKind.byId => TypeIds.typedStruct,
+          TypeIdentityKind.byName => TypeIds.namedStruct,
+        };
     }
   }
 
@@ -961,8 +1259,9 @@ final class TypeResolver {
   TypeInfo readTypeMeta(
     Buffer buffer, {
     TypeInfo? expectedNamedType,
-    required List<TypeInfo> sharedTypes,
+    required List<CheckedTypeDef> sharedTypes,
     required MetaStringReader metaStringReader,
+    bool allowSkipUnknown = false,
   }) {
     final expected = expectedNamedType;
     if (expected != null && _hasTypeDef(_typeIdFor(expected))) {
@@ -979,10 +1278,86 @@ final class TypeResolver {
       buffer,
       config: config,
       resolveBuiltinTypeId: resolveBuiltinTypeId,
-      resolveUserById: resolveUserById,
-      resolveUserByEncodedNameCached: resolveUserByEncodedNameCached,
+      resolveUserById: (wireTypeId, id) {
+        final registered = _registeredById[id];
+        if (registered != null) {
+          if (expected != null &&
+              !identical(registered.type, expected.type) &&
+              expected.isRegistered) {
+            // Check exact expected identity when wire carries a registered id
+            // for a different type than the declared concrete target.
+            if (!_wireTypeMatchesKind(wireTypeId, registered.kind)) {
+              throw StateError(
+                'Wire type id $wireTypeId does not match registered ${registered.type}.',
+              );
+            }
+          }
+          return registered;
+        }
+        if (expected != null && !expected.isRegistered) {
+          if (!_wireTypeMatchesKind(wireTypeId, expected.kind)) {
+            throw StateError(
+              'Wire type id $wireTypeId does not match expected ${expected.type}.',
+            );
+          }
+          return expected;
+        }
+        if (allowSkipUnknown) {
+          if (wireTypeId == TypeIds.typedEnum) {
+            return _skippedEnumTypeInfo;
+          }
+          if (wireTypeId == TypeIds.typedUnion) {
+            return _skippedUnionTypeInfo;
+          }
+        }
+        throw StateError('Unknown registered type id $id.');
+      },
+      resolveUserByEncodedNameCached: (wireTypeId, namespace, typeName) {
+        final registered = _registeredByEncodedName[namespace]?[typeName];
+        if (registered != null) {
+          return registered;
+        }
+        if (expected != null && !expected.isRegistered) {
+          if (!_wireTypeMatchesKind(wireTypeId, expected.kind)) {
+            throw StateError(
+              'Wire type id $wireTypeId does not match expected ${expected.type}.',
+            );
+          }
+          return expected;
+        }
+        if (allowSkipUnknown) {
+          if (wireTypeId == TypeIds.namedEnum) {
+            return _skippedEnumTypeInfo;
+          }
+          if (wireTypeId == TypeIds.namedUnion) {
+            return _skippedUnionTypeInfo;
+          }
+        }
+        return resolveUserByEncodedNameCached(wireTypeId, namespace, typeName);
+      },
+      resolveUnboundNonEvolving: (wireTypeId) {
+        if (expected != null) {
+          if (!_wireTypeMatchesKind(wireTypeId, expected.kind)) {
+            throw StateError(
+              'Wire type id $wireTypeId does not match expected ${expected.type}.',
+            );
+          }
+          return expected;
+        }
+        if (allowSkipUnknown) {
+          if (wireTypeId == TypeIds.enumType) {
+            return _skippedEnumTypeInfo;
+          }
+          if (wireTypeId == TypeIds.union) {
+            return _skippedUnionTypeInfo;
+          }
+        }
+        throw StateError(
+          'Cannot dynamically deserialize UNBOUND type id $wireTypeId '
+          'without a declared target type.',
+        );
+      },
       expectedNamedType: (typeId) {
-        final expected = expectedNamedType;
         if (expected != null && _matchesNamedTypeId(expected, typeId)) {
           return expected;
         }
@@ -990,13 +1365,20 @@ final class TypeResolver {
             ? _lastNamedTypeById[typeId]
             : null;
       },
-      readTypeDef: () => _readTypeDef(buffer, sharedTypes: sharedTypes),
+      readTypeDef:
+          (wireTypeId) => _readTypeDef(
+            buffer,
+            wireTypeId: wireTypeId,
+            sharedTypes: sharedTypes,
+            expected: expected,
+            allowSkipUnknown: allowSkipUnknown,
+          ),
       readPackageMetaString:
           ([expected]) => metaStringReader.readMetaString(buffer, expected),
       readTypeNameMetaString:
           ([expected]) => metaStringReader.readMetaString(buffer, expected),
     );
-    if (typeMeta.hasEncodedName) {
+    if (typeMeta.hasEncodedName && expected == null && !allowSkipUnknown) {
       _rememberNamedType(typeMeta.typeId, typeMeta.resolvedType);
     }
     return typeMeta.resolvedType;
@@ -1005,27 +1387,49 @@ final class TypeResolver {
   TypeInfo? readExpectedTypeDefMeta(
     Buffer buffer,
     TypeInfo expected, {
-    required List<TypeInfo> sharedTypes,
+    required List<CheckedTypeDef> sharedTypes,
   }) {
     final start = bufferReaderIndex(buffer);
     final typeId = buffer.readVarUint32Small7();
-    if (typeId != _typeIdFor(expected) || !_hasTypeDef(typeId)) {
+    final expectedWireTypeId = _typeIdFor(expected);
+    if (typeId != expectedWireTypeId) {
+      // Allow cross-kind evolving/named TypeDef combinations when compatible.
+      if (!(typeId == TypeIds.compatibleStruct &&
+              expected.isCompatibleStruct &&
+              config.compatible) &&
+          !(config.compatible &&
+              _isIdentityOnlyTypeDefKind(typeId) &&
+              _wireTypeMatchesKind(typeId, expected.kind))) {
+        bufferSetReaderIndex(buffer, start);
+        return null;
+      }
+    } else if (!_hasTypeDef(typeId)) {
       bufferSetReaderIndex(buffer, start);
       return null;
     }
     final marker = buffer.readVarUint32Small14();
     if ((marker & 1) == 1) {
-      return _checkExpectedTypeDefOwner(sharedTypes[marker >>> 1], expected);
+      final entry = sharedTypes[marker >>> 1];
+      final adapted = entry.adaptedFor(expected);
+      if (adapted != null) {
+        return adapted;
+      }
+      return _resolveCheckedTypeDefForTarget(
+        entry,
+        expected,
+        wireTypeId: typeId,
+      );
     }
     final headerValue = buffer.readInt64();
     final expectedTypeDef = expected.typeDef;
     if (expectedTypeDef != null &&
+        expectedTypeDef.encoded.isNotEmpty &&
         TypeHeader.sameHash(expectedTypeDef.header, headerValue)) {
       // The expected local TypeInfo owns this 52-bit TypeDef hash. The current
       // size bits only bound and skip this frame; do not validate its low flags,
       // rehash its body, or publish to ParsedTypeMetaCache.
       TypeHeader.skipBody(buffer, headerValue);
-      sharedTypes.add(expected);
+      sharedTypes.add(expected.localCheckedTypeDef!);
       return expected;
     }
     final header = TypeHeader(headerValue);
@@ -1034,32 +1438,21 @@ final class TypeResolver {
       // The checked cache owns the 52-bit identity. The current size bits only
       // bound and skip this frame; the miss path owns low-flag/body/hash/schema
       // validation before publication.
-      final resolved = _checkExpectedTypeDefOwner(cached, expected);
+      final resolved =
+          cached.adaptedFor(expected) ??
+          _resolveCheckedTypeDefForTarget(cached, expected, wireTypeId: typeId);
       header.skipRemaining(buffer);
-      sharedTypes.add(resolved);
+      sharedTypes.add(cached);
       return resolved;
     }
-    final resolved = _readTypeDefWithHeader(buffer, header, expected: expected);
-    sharedTypes.add(resolved);
-    return resolved;
-  }
-
-  @pragma('vm:prefer-inline')
-  TypeInfo _checkExpectedTypeDefOwner(TypeInfo resolved, TypeInfo expected) {
-    // Remote schema wrappers retain the canonical registered Dart type. This
-    // binds already-validated metadata to the declared concrete owner without
-    // reading schema fields, names, or body bytes.
-    if (!identical(resolved.type, expected.type)) {
-      _throwTypeDefOwnerMismatch(expected.type, resolved.type);
-    }
-    return resolved;
-  }
-
-  @pragma('vm:never-inline')
-  Never _throwTypeDefOwnerMismatch(Type expected, Type actual) {
-    throw StateError(
-      'TypeDef owner mismatch: expected $expected, got $actual.',
+    final result = _readTypeDefWithHeaderForTarget(
+      buffer,
+      header,
+      wireTypeId: typeId,
+      expected: expected,
     );
+    sharedTypes.add(result.entry);
+    return result.adapted;
   }
 
   void _writeTypeDef(
@@ -1078,25 +1471,57 @@ final class TypeResolver {
     buffer.writeBytes(typeDef.encoded);
   }
 
-  TypeDef _buildTypeDef({
+  TypeDef? _buildTypeDef({
     required RegistrationKind kind,
     required bool evolving,
+    required TypeIdentityKind identityKind,
     required int? userTypeId,
     required EncodedMetaString? encodedNamespace,
     required EncodedMetaString? encodedTypeName,
     required List<FieldInfo> fields,
   }) {
+    final isFieldBearing = kind == RegistrationKind.struct && evolving;
+    final wireTypeId = _typeDefWireTypeId(
+      kind,
+      identityKind: identityKind,
+      evolving: evolving,
+    );
+    if (!isFieldBearing && identityKind != TypeIdentityKind.byName) {
+      // Non-evolving UNBOUND and BY_ID types never write wire TypeDefs.
+      // Structs still retain a local TypeDef for field metadata and schemaHash.
+      if (kind == RegistrationKind.struct) {
+        return TypeDef(
+          evolving: false,
+          wireTypeId: wireTypeId,
+          identityKind: identityKind,
+          userTypeId: userTypeId,
+          encodedNamespace: encodedNamespace,
+          encodedTypeName: encodedTypeName,
+          fields: fields,
+          header: Int64(0),
+          encoded: Uint8List(0),
+        );
+      }
+      return null;
+    }
     final encoded = _encodeTypeDef(
       kind: kind,
       evolving: evolving,
+      identityKind: identityKind,
+      wireTypeId: wireTypeId,
       userTypeId: userTypeId,
       encodedNamespace: encodedNamespace,
       encodedTypeName: encodedTypeName,
-      fields: fields,
+      fields: isFieldBearing ? fields : const <FieldInfo>[],
     );
     final header = Buffer.wrap(encoded).readInt64();
     return TypeDef(
       evolving: evolving,
+      wireTypeId: wireTypeId,
+      identityKind: identityKind,
+      userTypeId: userTypeId,
+      encodedNamespace: encodedNamespace,
+      encodedTypeName: encodedTypeName,
       fields: fields,
       header: header,
       encoded: encoded,
@@ -1106,65 +1531,73 @@ final class TypeResolver {
   Uint8List _encodeTypeDef({
     required RegistrationKind kind,
     required bool evolving,
+    required TypeIdentityKind identityKind,
+    required int wireTypeId,
     required int? userTypeId,
     required EncodedMetaString? encodedNamespace,
     required EncodedMetaString? encodedTypeName,
     required List<FieldInfo> fields,
   }) {
     final metaBuffer = Buffer();
-    final byName =
-        userTypeId == null &&
-        encodedNamespace != null &&
-        encodedTypeName != null;
-    final typeId = _typeDefTypeId(kind, byName: byName, evolving: evolving);
-    if (!_isStructTypeDefKind(typeId) && fields.isNotEmpty) {
+    final isFieldBearing = wireTypeId == TypeIds.compatibleStruct;
+    if (!isFieldBearing && fields.isNotEmpty) {
       throw StateError(
-        'Non-struct TypeDef $typeId cannot carry field metadata.',
+        'Identity-only TypeDef $wireTypeId cannot carry field metadata.',
       );
     }
     var classHeader = 0;
     metaBuffer.writeByte(0xff);
-    if (_isStructTypeDefKind(typeId)) {
+    if (isFieldBearing) {
       final inlineFieldCount =
           fields.length >= typeDefSmallFieldCountThreshold
               ? typeDefSmallFieldCountThreshold
               : fields.length;
-      classHeader = typeDefStructFlag | inlineFieldCount;
-      if (typeId == TypeIds.compatibleStruct ||
-          typeId == TypeIds.namedCompatibleStruct) {
-        classHeader |= typeDefCompatibleFlag;
-      }
+      classHeader =
+          typeDefFieldBearingFlag |
+          (identityKind.index << typeDefIdentityKindShift) |
+          inlineFieldCount;
       if (fields.length >= typeDefSmallFieldCountThreshold) {
         metaBuffer.writeVarUint32Small7(
           fields.length - typeDefSmallFieldCountThreshold,
         );
       }
-      if (byName) {
-        classHeader |= typeDefRegisterByNameFlag;
+      switch (identityKind) {
+        case TypeIdentityKind.unbound:
+          break;
+        case TypeIdentityKind.byId:
+          metaBuffer.writeVarUint32(userTypeId!);
+        case TypeIdentityKind.byName:
+          _writeTypeDefName(
+            metaBuffer,
+            encodedNamespace!.bytes,
+            encoding: packageNameCompactEncoding(encodedNamespace.encoding),
+          );
+          _writeTypeDefName(
+            metaBuffer,
+            encodedTypeName!.bytes,
+            encoding: typeNameCompactEncoding(encodedTypeName.encoding),
+          );
+      }
+      for (final field in fields) {
+        _writeTypeDefField(metaBuffer, field);
       }
     } else {
-      classHeader = _nonStructTypeDefKindCode(typeId);
-    }
-    if (byName) {
+      if (identityKind != TypeIdentityKind.byName) {
+        throw StateError('Identity-only TypeDef requires BY_NAME identity.');
+      }
+      classHeader = _identityOnlyTypeDefKindCode(wireTypeId);
       _writeTypeDefName(
         metaBuffer,
-        encodedNamespace.bytes,
+        encodedNamespace!.bytes,
         encoding: packageNameCompactEncoding(encodedNamespace.encoding),
       );
       _writeTypeDefName(
         metaBuffer,
-        encodedTypeName.bytes,
+        encodedTypeName!.bytes,
         encoding: typeNameCompactEncoding(encodedTypeName.encoding),
       );
-    } else {
-      metaBuffer.writeVarUint32(userTypeId!);
     }
     metaBuffer.toBytes()[0] = classHeader;
-    if (_isStructTypeDefKind(typeId)) {
-      for (final field in fields) {
-        _writeTypeDefField(metaBuffer, field);
-      }
-    }
     final body = metaBuffer.toBytes();
     final buffer = Buffer();
     buffer.writeInt64(typeDefHeader(body));
@@ -1245,25 +1678,56 @@ final class TypeResolver {
     target.writeBytes(bytes);
   }
 
-  int _typeDefTypeId(
+  int _typeDefWireTypeId(
     RegistrationKind kind, {
-    required bool byName,
+    required TypeIdentityKind identityKind,
     required bool evolving,
   }) {
     switch (kind) {
       case RegistrationKind.struct:
-        if (byName) {
-          return evolving ? TypeIds.namedCompatibleStruct : TypeIds.namedStruct;
+        if (evolving) {
+          return TypeIds.compatibleStruct;
         }
-        return evolving ? TypeIds.compatibleStruct : TypeIds.struct;
+        return switch (identityKind) {
+          TypeIdentityKind.unbound => TypeIds.struct,
+          TypeIdentityKind.byId => TypeIds.typedStruct,
+          TypeIdentityKind.byName => TypeIds.namedStruct,
+        };
       case RegistrationKind.enumType:
-        return byName ? TypeIds.namedEnum : TypeIds.enumById;
+        return switch (identityKind) {
+          TypeIdentityKind.unbound => TypeIds.enumType,
+          TypeIdentityKind.byId => TypeIds.typedEnum,
+          TypeIdentityKind.byName => TypeIds.namedEnum,
+        };
       case RegistrationKind.ext:
-        return byName ? TypeIds.namedExt : TypeIds.ext;
+        return switch (identityKind) {
+          TypeIdentityKind.unbound => TypeIds.ext,
+          TypeIdentityKind.byId => TypeIds.typedExt,
+          TypeIdentityKind.byName => TypeIds.namedExt,
+        };
       case RegistrationKind.union:
-        return byName ? TypeIds.namedUnion : TypeIds.typedUnion;
+        return switch (identityKind) {
+          TypeIdentityKind.unbound => TypeIds.union,
+          TypeIdentityKind.byId => TypeIds.typedUnion,
+          TypeIdentityKind.byName => TypeIds.namedUnion,
+        };
       case RegistrationKind.builtin:
         throw StateError('Built-in types do not write TypeDef metadata.');
+    }
+  }
+
+  int _strippedFieldTypeIdForResolved(TypeInfo resolved) {
+    switch (resolved.kind) {
+      case RegistrationKind.enumType:
+        return TypeIds.enumType;
+      case RegistrationKind.union:
+        return TypeIds.union;
+      case RegistrationKind.ext:
+        return TypeIds.ext;
+      case RegistrationKind.struct:
+        return resolved.evolving ? TypeIds.compatibleStruct : TypeIds.struct;
+      case RegistrationKind.builtin:
+        return resolved.typeId;
     }
   }
 
@@ -1281,59 +1745,228 @@ final class TypeResolver {
         fieldType.typeId == TypeIds.decimal) {
       return fieldType.typeId;
     }
-    // A field whose declared type is a generated union already carries the
-    // union schema in the owning TypeDef field, so field metadata uses UNION.
-    // TYPED_UNION/NAMED_UNION are only root or dynamic Any type identities.
-    if (fieldType.typeId == TypeIds.typedUnion ||
-        fieldType.typeId == TypeIds.namedUnion) {
-      return TypeIds.union;
-    }
+    // FieldType in Fory 2.0 strips registration identity and retains only
+    // semantic kind (ENUM, STRUCT/COMPATIBLE_STRUCT, EXT, UNION).
     final resolved = tryResolveFieldType(fieldType);
     if (resolved != null && resolved.kind != RegistrationKind.builtin) {
-      switch (resolved.kind) {
-        case RegistrationKind.enumType:
-          return TypeIds.enumById;
-        case RegistrationKind.union:
-          return TypeIds.union;
-        case RegistrationKind.ext:
-        case RegistrationKind.struct:
-          return _typeIdFor(resolved);
-        case RegistrationKind.builtin:
-          break;
-      }
+      return _strippedFieldTypeIdForResolved(resolved);
     }
-    return fieldType.ref ? TypeIds.unknown : fieldType.typeId;
+    switch (fieldType.typeId) {
+      case TypeIds.enumType:
+      case TypeIds.typedEnum:
+      case TypeIds.namedEnum:
+        return TypeIds.enumType;
+      case TypeIds.struct:
+      case TypeIds.typedStruct:
+      case TypeIds.namedStruct:
+        return TypeIds.struct;
+      case TypeIds.compatibleStruct:
+        return TypeIds.compatibleStruct;
+      case TypeIds.ext:
+      case TypeIds.typedExt:
+      case TypeIds.namedExt:
+        return TypeIds.ext;
+      case TypeIds.union:
+      case TypeIds.typedUnion:
+      case TypeIds.namedUnion:
+        return TypeIds.union;
+      default:
+        return fieldType.ref ? TypeIds.unknown : fieldType.typeId;
+    }
   }
 
   @pragma('vm:prefer-inline')
-  TypeMeta _readTypeDef(Buffer buffer, {required List<TypeInfo> sharedTypes}) {
+  TypeMeta _readTypeDef(
+    Buffer buffer, {
+    required int wireTypeId,
+    required List<CheckedTypeDef> sharedTypes,
+    TypeInfo? expected,
+    bool allowSkipUnknown = false,
+  }) {
     final marker = buffer.readVarUint32Small14();
     final isRef = (marker & 1) == 1;
     final index = marker >>> 1;
     if (isRef) {
-      return typeMetaForResolved(sharedTypes[index]);
+      final entry = sharedTypes[index];
+      final resolved = _resolveEntry(
+        entry,
+        wireTypeId: wireTypeId,
+        expected: expected,
+        allowSkipUnknown: allowSkipUnknown,
+      );
+      return TypeMeta(
+        resolvedType: resolved,
+        typeId: wireTypeId,
+        hasTypeDef: true,
+      );
     }
-    final header = TypeHeader(buffer.readInt64());
+    final headerValue = buffer.readInt64();
+    if (expected != null) {
+      final expectedTypeDef = expected.typeDef;
+      if (expectedTypeDef != null &&
+          expectedTypeDef.encoded.isNotEmpty &&
+          TypeHeader.sameHash(expectedTypeDef.header, headerValue)) {
+        TypeHeader.skipBody(buffer, headerValue);
+        sharedTypes.add(expected.localCheckedTypeDef!);
+        return TypeMeta(
+          resolvedType: expected,
+          typeId: wireTypeId,
+          hasTypeDef: true,
+        );
+      }
+    }
+    final header = TypeHeader(headerValue);
     final cached = _parsedTypeMetaCache.lookup(header);
     if (cached != null) {
-      // The checked cache owns the 52-bit identity. The current size bits only
-      // bound and skip this frame; the miss path owns low-flag/body/hash/schema
-      // validation before publication.
+      final resolved = _resolveEntry(
+        cached,
+        wireTypeId: wireTypeId,
+        expected: expected,
+        allowSkipUnknown: allowSkipUnknown,
+      );
       header.skipRemaining(buffer);
       sharedTypes.add(cached);
-      return typeMetaForResolved(cached);
+      return TypeMeta(
+        resolvedType: resolved,
+        typeId: wireTypeId,
+        hasTypeDef: true,
+      );
     }
-    final resolved = _readTypeDefWithHeader(buffer, header);
-    sharedTypes.add(resolved);
-    return typeMetaForResolved(resolved);
+    if (expected != null) {
+      final result = _readTypeDefWithHeaderForTarget(
+        buffer,
+        header,
+        wireTypeId: wireTypeId,
+        expected: expected,
+      );
+      sharedTypes.add(result.entry);
+      return TypeMeta(
+        resolvedType: result.adapted,
+        typeId: wireTypeId,
+        hasTypeDef: true,
+      );
+    }
+    final result = _readDynamicOrSkipTypeDefWithHeader(
+      buffer,
+      header,
+      wireTypeId: wireTypeId,
+      allowSkipUnknown: allowSkipUnknown,
+    );
+    sharedTypes.add(result.entry);
+    return TypeMeta(
+      resolvedType: result.resolved,
+      typeId: wireTypeId,
+      hasTypeDef: true,
+    );
+  }
+
+  @pragma('vm:prefer-inline')
+  TypeInfo _resolveEntry(
+    CheckedTypeDef entry, {
+    required int wireTypeId,
+    required TypeInfo? expected,
+    required bool allowSkipUnknown,
+  }) {
+    if (expected != null) {
+      final adapted = entry.adaptedFor(expected);
+      if (adapted != null) {
+        return adapted;
+      }
+      return _resolveCheckedTypeDefForTarget(
+        entry,
+        expected,
+        wireTypeId: wireTypeId,
+      );
+    }
+    final owner = entry.owner;
+    if (owner != null) {
+      final adapted = entry.adaptedFor(owner);
+      if (adapted != null) {
+        return adapted;
+      }
+      return _resolveCheckedTypeDefForTarget(
+        entry,
+        owner,
+        wireTypeId: wireTypeId,
+      );
+    }
+    if (allowSkipUnknown) {
+      return _skippedTypeInfoForChecked(entry, wireTypeId: wireTypeId);
+    }
+    _throwUnregisteredDynamicTypeDef(entry.wireTypeDef);
   }
 
   @pragma('vm:never-inline')
-  TypeInfo _readTypeDefWithHeader(
-    Buffer buffer,
-    TypeHeader header, {
-    TypeInfo? expected,
+  Never _throwUnregisteredDynamicTypeDef(TypeDef wireTypeDef) {
+    switch (wireTypeDef.identityKind) {
+      case TypeIdentityKind.unbound:
+        throw StateError(
+          'Cannot dynamically deserialize UNBOUND type without a declared target type.',
+        );
+      case TypeIdentityKind.byId:
+        throw StateError(
+          'Unknown registered type id ${wireTypeDef.userTypeId}.',
+        );
+      case TypeIdentityKind.byName:
+        final ns = wireTypeDef.encodedNamespace;
+        final name = wireTypeDef.encodedTypeName;
+        throw StateError(
+          'Unknown named type '
+          '${ns == null ? '' : decodePackageMetaString(ns.bytes, ns.encoding)}.'
+          '${name == null ? '' : decodeTypeNameMetaString(name.bytes, name.encoding)}.',
+        );
+    }
+  }
+
+  @pragma('vm:never-inline')
+  TypeInfo _skippedTypeInfoForChecked(
+    CheckedTypeDef entry, {
+    required int wireTypeId,
   }) {
+    if (wireTypeId == TypeIds.compatibleStruct) {
+      final existing = entry.skippedStructTypeInfo;
+      if (existing != null) {
+        return existing;
+      }
+      final wireTypeDef = entry.wireTypeDef;
+      final skipped = TypeInfo(
+        type: _SkippedUnknownStruct,
+        kind: RegistrationKind.struct,
+        typeId: TypeIds.compatibleStruct,
+        supportsRef: true,
+        needsRootRef: false,
+        usesNestedTypeDefinitions: true,
+        readDataAlwaysAdvances: _fieldsReadDataAlwaysAdvances(
+          wireTypeDef.fields,
+        ),
+        evolving: true,
+        fields: wireTypeDef.fields,
+        serializer: _SkippedStructSerializer(wireTypeDef),
+        structSerializer: null,
+        identityKind: wireTypeDef.identityKind,
+        userTypeId: wireTypeDef.userTypeId,
+        namespace: null,
+        typeName: null,
+        encodedNamespace: wireTypeDef.encodedNamespace,
+        encodedTypeName: wireTypeDef.encodedTypeName,
+        typeDef: null,
+        remoteTypeDef: wireTypeDef,
+        isSkippedStruct: true,
+      );
+      entry.skippedStructTypeInfo = skipped;
+      return skipped;
+    }
+    if (wireTypeId == TypeIds.namedEnum) {
+      return _skippedEnumTypeInfo;
+    }
+    if (wireTypeId == TypeIds.namedUnion) {
+      return _skippedUnionTypeInfo;
+    }
+    _throwUnregisteredDynamicTypeDef(entry.wireTypeDef);
+  }
+
+  @pragma('vm:never-inline')
+  TypeDef _decodeWireTypeDef(Buffer buffer, TypeHeader header) {
     header.validateGlobal();
     final metaSize = header.readMetaSize(buffer);
     if (metaSize > config.maxTypeMetaBytes) {
@@ -1349,19 +1982,18 @@ final class TypeResolver {
     final metaBody = buffer.readBytes(metaSize);
     final metaBytes = Buffer.wrap(metaBody);
     final classHeader = metaBytes.readUint8();
-    final isStruct = (classHeader & typeDefStructFlag) != 0;
+    final isFieldBearing = (classHeader & typeDefFieldBearingFlag) != 0;
     var fieldCount = 0;
-    bool byName;
-    int typeId;
-    if (isStruct) {
-      byName = (classHeader & typeDefRegisterByNameFlag) != 0;
-      final compatible = (classHeader & typeDefCompatibleFlag) != 0;
-      if (byName) {
-        typeId =
-            compatible ? TypeIds.namedCompatibleStruct : TypeIds.namedStruct;
-      } else {
-        typeId = compatible ? TypeIds.compatibleStruct : TypeIds.struct;
+    TypeIdentityKind identityKind;
+    int wireTypeId;
+    if (isFieldBearing) {
+      final idBits =
+          (classHeader & typeDefIdentityKindMask) >>> typeDefIdentityKindShift;
+      if (idBits == 3) {
+        throw StateError('Invalid TypeDef identity kind bits 0b11.');
       }
+      identityKind = TypeIdentityKind.values[idBits];
+      wireTypeId = TypeIds.compatibleStruct;
       fieldCount = classHeader & typeDefSmallFieldCountThreshold;
       if (fieldCount == typeDefSmallFieldCountThreshold) {
         fieldCount += metaBytes.readVarUint32Small7();
@@ -1377,16 +2009,20 @@ final class TypeResolver {
       if ((classHeader & 0x70) != 0) {
         throw StateError('Invalid TypeDef kind header.');
       }
-      typeId = _nonStructTypeDefTypeId(classHeader & 0x0f);
-      byName = _isNamedTypeDefKind(typeId);
+      wireTypeId = _identityOnlyTypeDefTypeId(classHeader & 0x0f);
+      identityKind = TypeIdentityKind.byName;
     }
-    final encodedNamespace =
-        byName ? _readTypeDefName(metaBytes, packageNameEncoding) : null;
-    final encodedTypeName =
-        byName ? _readTypeDefName(metaBytes, typeNameEncoding) : null;
+    EncodedMetaString? encodedNamespace;
+    EncodedMetaString? encodedTypeName;
     int? userTypeId;
-    if (!byName) {
-      userTypeId = metaBytes.readVarUint32();
+    switch (identityKind) {
+      case TypeIdentityKind.unbound:
+        break;
+      case TypeIdentityKind.byId:
+        userTypeId = metaBytes.readVarUint32();
+      case TypeIdentityKind.byName:
+        encodedNamespace = _readTypeDefName(metaBytes, packageNameEncoding);
+        encodedTypeName = _readTypeDefName(metaBytes, typeNameEncoding);
     }
     if (fieldCount > metaBytes.readableBytes) {
       throw StateError(
@@ -1397,110 +2033,328 @@ final class TypeResolver {
     for (var i = 0; i < fieldCount; i += 1) {
       fields.add(_readTypeDefField(metaBytes));
     }
-    if (!isStruct && fields.isNotEmpty) {
-      throw StateError('Non-struct TypeDef cannot carry field metadata.');
+    if (!isFieldBearing && fields.isNotEmpty) {
+      throw StateError('Identity-only TypeDef cannot carry field metadata.');
     }
     if (metaBytes.readableBytes != 0) {
       throw StateError('Invalid TypeDef metadata size.');
     }
     header.validateBodyHash(metaBody);
-    if (isStruct) {
+    if (isFieldBearing) {
       final error = _fieldIdentityError(fields);
       if (error != null) {
         throw StateError('Invalid remote TypeDef: $error');
       }
     }
-    final resolved =
-        userTypeId != null
-            ? resolveUserById(userTypeId)
-            : resolveUserByEncodedName(encodedNamespace!, encodedTypeName!);
-    if (_typeDefTypeId(
-          resolved.kind,
-          byName: byName,
-          evolving: resolved.evolving,
-        ) !=
-        typeId) {
-      throw StateError('TypeDef kind does not match registered type metadata.');
-    }
-    if (expected != null) {
-      _checkExpectedTypeDefOwner(resolved, expected);
-    }
-    final localTypeDef = typeDefForResolved(resolved);
-    // Parsing, hash validation, and policy resolution above own this cold miss.
-    // The validated top-52 hash now selects the schema owner; current-frame
-    // size and flag differences must not publish or count a remote version.
-    if (TypeHeader.sameHash(localTypeDef.header, header.value)) {
-      return resolved;
-    }
-    final remoteSchemaKey = _typeDefCacheKey(
-      typeId: typeId,
+    return TypeDef(
+      evolving: isFieldBearing,
+      wireTypeId: wireTypeId,
+      identityKind: identityKind,
       userTypeId: userTypeId,
-      resolved: resolved,
-    );
-    final remoteTypeDef = TypeDef(
-      evolving: isStruct ? true : resolved.evolving,
+      encodedNamespace: encodedNamespace,
+      encodedTypeName: encodedTypeName,
       fields:
-          isStruct ? List<FieldInfo>.unmodifiable(fields) : const <FieldInfo>[],
+          isFieldBearing
+              ? List<FieldInfo>.unmodifiable(fields)
+              : const <FieldInfo>[],
       header: header.value,
       encoded: Uint8List(0),
     );
-    // A checked cache owner must retain the validated remote header even when
-    // non-struct names resolve to local serializers. For example, alternate
-    // legal encodings of an empty namespace have distinct hashes but the same
-    // canonical registered owner.
-    final remoteResolved = TypeInfo(
-      type: resolved.type,
-      kind: resolved.kind,
-      typeId: resolved.typeId,
-      supportsRef: resolved.supportsRef,
-      needsRootRef: resolved.needsRootRef,
-      usesNestedTypeDefinitions: resolved.usesNestedTypeDefinitions,
-      // Compatible field dispatch follows the received schema. Derive this
-      // one-level fact from the remote fields instead of retaining the local
-      // generated readData answer; nested Struct and ext bodies stay conservative.
-      readDataAlwaysAdvances:
-          isStruct
-              ? _fieldsReadDataAlwaysAdvances(fields)
-              : resolved.readDataAlwaysAdvances,
-      evolving: resolved.evolving,
-      fields: resolved.fields,
-      serializer: resolved.serializer,
-      // An overflow schema must not populate the registered serializer's layout cache.
-      structSerializer:
-          remoteSchemaKey == null && isStruct
-              ? StructSerializer(resolved.serializer, localTypeDef, this)
-              : resolved.structSerializer,
-      userTypeId: resolved.userTypeId,
-      namespace: resolved.namespace,
-      typeName: resolved.typeName,
-      encodedNamespace: resolved.encodedNamespace,
-      encodedTypeName: resolved.encodedTypeName,
-      typeDef: resolved.typeDef,
-      remoteTypeDef: remoteTypeDef,
-    );
-    if (isStruct) {
-      remoteResolved.structSerializer?.validateCompatibleTypeInfo(
-        remoteResolved,
+  }
+
+  TypeInfo? _tryLookupRegisteredOwner(TypeDef wireTypeDef) {
+    switch (wireTypeDef.identityKind) {
+      case TypeIdentityKind.unbound:
+        return null;
+      case TypeIdentityKind.byId:
+        return _registeredById[wireTypeDef.userTypeId!];
+      case TypeIdentityKind.byName:
+        return _registeredByEncodedName[wireTypeDef
+            .encodedNamespace!]?[wireTypeDef.encodedTypeName!];
+    }
+  }
+
+  void _validateWireTypeDefForTarget(
+    TypeDef wireTypeDef,
+    TypeInfo expected, {
+    required int wireTypeId,
+  }) {
+    if (!_wireTypeMatchesKind(wireTypeDef.wireTypeId, expected.kind)) {
+      throw StateError(
+        'TypeDef kind ${wireTypeDef.wireTypeId} does not match expected ${expected.type}.',
       );
     }
-    // Full caches still decode valid schemas; root references own overflow metadata.
-    if (remoteSchemaKey != null) {
-      _parsedTypeMetaCache.remember(header, remoteResolved);
-      _recordRemoteTypeDef(remoteSchemaKey);
+    if (wireTypeDef.wireTypeId != wireTypeId) {
+      throw StateError(
+        'TypeDef wire kind ${wireTypeDef.wireTypeId} does not match frame type $wireTypeId.',
+      );
     }
+    if (wireTypeDef.wireTypeId == TypeIds.compatibleStruct &&
+        !expected.evolving) {
+      throw StateError(
+        'Non-evolving struct ${expected.type} cannot decode COMPATIBLE_STRUCT metadata.',
+      );
+    }
+    if (expected.isRegistered) {
+      switch (wireTypeDef.identityKind) {
+        case TypeIdentityKind.unbound:
+          // Asymmetric Registered reader <- Unregistered writer is allowed.
+          break;
+        case TypeIdentityKind.byId:
+          if (expected.identityKind != TypeIdentityKind.byId ||
+              expected.userTypeId != wireTypeDef.userTypeId) {
+            throw StateError(
+              'TypeDef owner mismatch: expected ${expected.type} '
+              '(id=${expected.userTypeId}), got id=${wireTypeDef.userTypeId}.',
+            );
+          }
+        case TypeIdentityKind.byName:
+          if (expected.identityKind != TypeIdentityKind.byName ||
+              !identical(
+                wireTypeDef.encodedNamespace,
+                expected.encodedNamespace,
+              ) ||
+              !identical(
+                wireTypeDef.encodedTypeName,
+                expected.encodedTypeName,
+              )) {
+            throw StateError('TypeDef owner mismatch for ${expected.type}.');
+          }
+      }
+    } else if (wireTypeDef.identityKind != TypeIdentityKind.unbound) {
+      final owner = _tryLookupRegisteredOwner(wireTypeDef);
+      if (owner != null && !identical(owner.type, expected.type)) {
+        throw StateError(
+          'TypeDef owner mismatch: expected ${expected.type}, got ${owner.type}.',
+        );
+      }
+    }
+  }
+
+  @pragma('vm:never-inline')
+  TypeInfo _adaptWireTypeDefForTarget(
+    TypeDef wireTypeDef,
+    TypeInfo target, {
+    required bool persistent,
+  }) {
+    if (wireTypeDef.wireTypeId != TypeIds.compatibleStruct) {
+      return target;
+    }
+    final localTypeDef = target.typeDef;
+    if (localTypeDef != null &&
+        localTypeDef.encoded.isNotEmpty &&
+        TypeHeader.sameHash(localTypeDef.header, wireTypeDef.header)) {
+      return target;
+    }
+    final localStructSerializer = target.structSerializer;
+    if (localStructSerializer != null &&
+        localStructSerializer.isIsomorphicRemoteTypeDef(wireTypeDef)) {
+      // Isomorphic Fast-Path Promotion: remote fields match local fields in
+      // exact order and type (differing only by wire identity). Reuse local
+      // exact TypeInfo so generated exact-layout readers execute directly.
+      return target;
+    }
+    final remoteResolved = TypeInfo(
+      type: target.type,
+      kind: target.kind,
+      typeId: target.typeId,
+      supportsRef: target.supportsRef,
+      needsRootRef: target.needsRootRef,
+      usesNestedTypeDefinitions: target.usesNestedTypeDefinitions,
+      readDataAlwaysAdvances: _fieldsReadDataAlwaysAdvances(wireTypeDef.fields),
+      evolving: target.evolving,
+      fields: target.fields,
+      serializer: target.serializer,
+      // An overflow schema must not populate the registered serializer's layout cache.
+      structSerializer:
+          !persistent
+              ? StructSerializer(target.serializer, localTypeDef!, this)
+              : localStructSerializer,
+      identityKind: target.identityKind,
+      userTypeId: target.userTypeId,
+      namespace: target.namespace,
+      typeName: target.typeName,
+      encodedNamespace: target.encodedNamespace,
+      encodedTypeName: target.encodedTypeName,
+      typeDef: target.typeDef,
+      localCheckedTypeDef: target.localCheckedTypeDef,
+      remoteTypeDef: wireTypeDef,
+    );
+    remoteResolved.structSerializer?.validateCompatibleTypeInfo(remoteResolved);
     return remoteResolved;
   }
 
   @pragma('vm:never-inline')
-  String? _typeDefCacheKey({
-    required int typeId,
-    required int? userTypeId,
-    required TypeInfo resolved,
+  TypeInfo _resolveCheckedTypeDefForTarget(
+    CheckedTypeDef entry,
+    TypeInfo expected, {
+    required int wireTypeId,
   }) {
-    final key =
-        userTypeId != null
-            ? 'i$userTypeId'
-            : 'n${resolved.namespace ?? ''}\u0000${resolved.typeName ?? ''}';
+    _validateWireTypeDefForTarget(
+      entry.wireTypeDef,
+      expected,
+      wireTypeId: wireTypeId,
+    );
+    final header = TypeHeader(entry.header);
+    final isCached = identical(_parsedTypeMetaCache.lookup(header), entry);
+    var allowPersist = isCached;
+    String? unboundKey;
+    if (allowPersist &&
+        entry.wireTypeDef.identityKind == TypeIdentityKind.unbound) {
+      unboundKey = _typeDefCacheKey(
+        wireTypeDef: entry.wireTypeDef,
+        target: expected,
+      );
+      allowPersist = unboundKey != null;
+    }
+    final adapted = _adaptWireTypeDefForTarget(
+      entry.wireTypeDef,
+      expected,
+      persistent: allowPersist,
+    );
+    if (allowPersist) {
+      entry.rememberAdaptation(expected, adapted);
+      if (unboundKey != null) {
+        _recordRemoteTypeDef(unboundKey);
+      }
+    }
+    return adapted;
+  }
+
+  @pragma('vm:never-inline')
+  ({CheckedTypeDef entry, TypeInfo adapted}) _readTypeDefWithHeaderForTarget(
+    Buffer buffer,
+    TypeHeader header, {
+    required int wireTypeId,
+    required TypeInfo expected,
+  }) {
+    final wireTypeDef = _decodeWireTypeDef(buffer, header);
+    _validateWireTypeDefForTarget(
+      wireTypeDef,
+      expected,
+      wireTypeId: wireTypeId,
+    );
+    final localTypeDef = expected.typeDef;
+    if (localTypeDef != null &&
+        localTypeDef.encoded.isNotEmpty &&
+        TypeHeader.sameHash(localTypeDef.header, header.value)) {
+      return (entry: expected.localCheckedTypeDef!, adapted: expected);
+    }
+    final owner = _tryLookupRegisteredOwner(wireTypeDef);
+    final remoteSchemaKey = _typeDefCacheKey(
+      wireTypeDef: wireTypeDef,
+      target: expected,
+    );
+    final adapted = _adaptWireTypeDefForTarget(
+      wireTypeDef,
+      expected,
+      persistent: remoteSchemaKey != null,
+    );
+    final entry = CheckedTypeDef(
+      wireTypeDef: wireTypeDef,
+      owner: owner,
+      initialTarget: expected,
+      initialAdapted: adapted,
+    );
+    if (remoteSchemaKey != null) {
+      _parsedTypeMetaCache.remember(header, entry);
+      _recordRemoteTypeDef(remoteSchemaKey);
+    }
+    return (entry: entry, adapted: adapted);
+  }
+
+  @pragma('vm:never-inline')
+  ({CheckedTypeDef entry, TypeInfo resolved})
+  _readDynamicOrSkipTypeDefWithHeader(
+    Buffer buffer,
+    TypeHeader header, {
+    required int wireTypeId,
+    required bool allowSkipUnknown,
+  }) {
+    final wireTypeDef = _decodeWireTypeDef(buffer, header);
+    if (wireTypeDef.wireTypeId != wireTypeId) {
+      throw StateError(
+        'TypeDef wire kind ${wireTypeDef.wireTypeId} does not match frame type $wireTypeId.',
+      );
+    }
+    final owner = _tryLookupRegisteredOwner(wireTypeDef);
+    if (owner != null) {
+      _validateWireTypeDefForTarget(wireTypeDef, owner, wireTypeId: wireTypeId);
+      final localTypeDef = owner.typeDef;
+      if (localTypeDef != null &&
+          localTypeDef.encoded.isNotEmpty &&
+          TypeHeader.sameHash(localTypeDef.header, header.value)) {
+        return (entry: owner.localCheckedTypeDef!, resolved: owner);
+      }
+      final remoteSchemaKey = _typeDefCacheKey(
+        wireTypeDef: wireTypeDef,
+        target: owner,
+      );
+      final adapted = _adaptWireTypeDefForTarget(
+        wireTypeDef,
+        owner,
+        persistent: remoteSchemaKey != null,
+      );
+      final entry = CheckedTypeDef(
+        wireTypeDef: wireTypeDef,
+        owner: owner,
+        initialTarget: owner,
+        initialAdapted: adapted,
+      );
+      if (remoteSchemaKey != null) {
+        _parsedTypeMetaCache.remember(header, entry);
+        _recordRemoteTypeDef(remoteSchemaKey);
+      }
+      return (entry: entry, resolved: adapted);
+    }
+    if (!allowSkipUnknown) {
+      _throwUnregisteredDynamicTypeDef(wireTypeDef);
+    }
+    final entry = CheckedTypeDef(wireTypeDef: wireTypeDef, owner: null);
+    final skipped = _skippedTypeInfoForChecked(entry, wireTypeId: wireTypeId);
+    if (wireTypeDef.identityKind == TypeIdentityKind.unbound) {
+      if (_anonymousUnboundSchemaVersions < config.maxSchemaVersionsPerType) {
+        _parsedTypeMetaCache.remember(header, entry);
+        _anonymousUnboundSchemaVersions += 1;
+      }
+    } else {
+      final remoteSchemaKey = _typeDefCacheKey(
+        wireTypeDef: wireTypeDef,
+        target: null,
+      );
+      if (remoteSchemaKey != null) {
+        _parsedTypeMetaCache.remember(header, entry);
+        _recordRemoteTypeDef(remoteSchemaKey);
+      }
+    }
+    return (entry: entry, resolved: skipped);
+  }
+
+  @pragma('vm:never-inline')
+  String? _typeDefCacheKey({
+    required TypeDef wireTypeDef,
+    required TypeInfo? target,
+  }) {
+    final String key;
+    switch (wireTypeDef.identityKind) {
+      case TypeIdentityKind.byId:
+        key = 'i${wireTypeDef.userTypeId}';
+      case TypeIdentityKind.byName:
+        final ns = wireTypeDef.encodedNamespace;
+        final name = wireTypeDef.encodedTypeName;
+        final nsStr =
+            ns == null ? '' : decodePackageMetaString(ns.bytes, ns.encoding);
+        final nameStr =
+            name == null
+                ? ''
+                : decodeTypeNameMetaString(name.bytes, name.encoding);
+        key = 'n$nsStr\u0000$nameStr';
+      case TypeIdentityKind.unbound:
+        if (target == null) {
+          return null;
+        }
+        key = 'u${identityHashCode(target)}';
+    }
     final versionsForType = _remoteSchemaVersionsByType[key] ?? 0;
     if (versionsForType >= config.maxSchemaVersionsPerType) {
       return null;
@@ -1603,9 +2457,13 @@ final class TypeResolver {
     }
     return FieldType(
       type:
-          typeId == TypeIds.enumById
+          typeId == TypeIds.enumType ||
+                  typeId == TypeIds.typedEnum ||
+                  typeId == TypeIds.namedEnum
               ? _RemoteEnumField
-              : typeId == TypeIds.union
+              : typeId == TypeIds.union ||
+                  typeId == TypeIds.typedUnion ||
+                  typeId == TypeIds.namedUnion
               ? _RemoteUnionField
               : Object,
       declaredTypeName: null,
@@ -1752,6 +2610,7 @@ final class TypeResolver {
       fields: const <FieldInfo>[],
       serializer: _builtinSerializerFor(typeId, type),
       structSerializer: null,
+      identityKind: TypeIdentityKind.unbound,
       userTypeId: null,
       namespace: null,
       typeName: null,
@@ -1940,39 +2799,60 @@ final class TypeResolver {
   void _rememberResolved(
     Type type,
     TypeInfo resolved, {
+    required TypeIdentityKind identityKind,
     required int? id,
     required String? namespace,
     required String? typeName,
+    required List<RootContainerSpec> rootContainers,
   }) {
     _typeInfoByType[type] = resolved;
-    if (id != null) {
-      _registeredById[id] = resolved;
-      return;
+    _runtimeTypeValueCache.remove(type);
+    for (final spec in rootContainers) {
+      _rootContainersByType[spec.containerType] = spec;
     }
-    _registeredByName[_nameKey(namespace!, typeName!)] = resolved;
-    (_registeredByEncodedName[resolved.encodedNamespace!] ??=
-            LinkedHashMap<EncodedMetaString, TypeInfo>.identity())[resolved
-            .encodedTypeName!] =
-        resolved;
+    switch (identityKind) {
+      case TypeIdentityKind.unbound:
+        // Never publish UNBOUND types into dynamic id/name lookup tables.
+        return;
+      case TypeIdentityKind.byId:
+        _registeredById[id!] = resolved;
+        return;
+      case TypeIdentityKind.byName:
+        _registeredByName[_nameKey(namespace!, typeName!)] = resolved;
+        (_registeredByEncodedName[resolved.encodedNamespace!] ??=
+                LinkedHashMap<EncodedMetaString, TypeInfo>.identity())[resolved
+                .encodedTypeName!] =
+            resolved;
+    }
   }
 
-  ({String? namespace, String? typeName}) _resolveRegistrationName({
+  ({TypeIdentityKind identityKind, String? namespace, String? typeName})
+  _resolveRegistrationName({
     required int? id,
     required String? namespace,
     required String? typeName,
   }) {
     final hasNumeric = id != null;
     final hasNamed = namespace != null || typeName != null;
-    if (hasNumeric == hasNamed) {
-      throw ArgumentError(
-        'Exactly one registration mode is required: id, or name.',
+    if (hasNumeric && hasNamed) {
+      throw ArgumentError('Cannot specify both id and name.');
+    }
+    if (!hasNumeric && !hasNamed) {
+      return (
+        identityKind: TypeIdentityKind.unbound,
+        namespace: null,
+        typeName: null,
       );
     }
     if (namespace != null && typeName == null) {
       throw ArgumentError('typeName is required when namespace is provided.');
     }
     if (typeName == null) {
-      return (namespace: null, typeName: null);
+      return (
+        identityKind: TypeIdentityKind.byId,
+        namespace: null,
+        typeName: null,
+      );
     }
     var resolvedNamespace = namespace;
     var resolvedTypeName = typeName;
@@ -1988,7 +2868,11 @@ final class TypeResolver {
     if (resolvedTypeName.isEmpty) {
       throw ArgumentError('name must include a non-empty type name.');
     }
-    return (namespace: resolvedNamespace, typeName: resolvedTypeName);
+    return (
+      identityKind: TypeIdentityKind.byName,
+      namespace: resolvedNamespace,
+      typeName: resolvedTypeName,
+    );
   }
 
   static String _nameKey(String namespace, String typeName) =>

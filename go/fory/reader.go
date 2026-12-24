@@ -256,6 +256,9 @@ func (c *ReadContext) getTypeInfoByType(type_ reflect.Type) *TypeInfo {
 		return c.lastTypeInfo
 	}
 	info := c.typeResolver.getTypeInfoByType(type_)
+	if info == nil && type_.Kind() != reflect.Interface {
+		info, _ = c.typeResolver.getOrCreateTypeInfoByType(type_)
+	}
 	if info != nil {
 		c.lastTypePtr = typePtr
 		c.lastTypeInfo = info
@@ -826,11 +829,9 @@ func (c *ReadContext) ReadValue(value reflect.Value, refMode RefMode, readType b
 		// Create a new instance of the actual type
 		actualType := typeInfo.Type
 		if actualType == nil {
-			// Unknown type - skip the data using the serializer (skipStructSerializer)
-			if typeInfo.Serializer != nil {
-				typeInfo.Serializer.ReadData(c, reflect.Value{})
-			}
-			// Leave interface value as nil for unknown types
+			c.SetError(DeserializationErrorf(
+				"cannot deserialize unregistered or unbound wire type %d into dynamic interface %v",
+				typeInfo.TypeID, valueType))
 			return
 		}
 		if typeInfo.Serializer == nil {
@@ -844,12 +845,10 @@ func (c *ReadContext) ReadValue(value reflect.Value, refMode RefMode, readType b
 		var valueToSet reflect.Value
 		internalTypeID := TypeId(typeInfo.TypeID)
 
-		// For named struct types, create a pointer type to support circular references.
+		// For struct types, create a pointer type to support circular references.
 		// In Java/xlang serialization, objects are always by reference, so when deserializing
 		// into any, we need to use pointers to maintain reference semantics.
-		isNamedStruct := actualType.Kind() == reflect.Struct &&
-			(internalTypeID == NAMED_STRUCT || internalTypeID == NAMED_COMPATIBLE_STRUCT ||
-				internalTypeID == COMPATIBLE_STRUCT || internalTypeID == STRUCT)
+		isNamedStruct := actualType.Kind() == reflect.Struct && isStructTypeId(internalTypeID)
 
 		if isNamedStruct {
 			resultType := reflect.PtrTo(actualType)

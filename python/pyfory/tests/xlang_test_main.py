@@ -533,6 +533,44 @@ def test_simple_struct():
         f.write(new_bytes)
 
 
+def _run_unregistered_simple_struct():
+    data_file = get_data_file()
+    with open(data_file, "rb") as f:
+        data_bytes = f.read()
+
+    fory = pyfory.Fory(xlang=True, compatible=True)
+
+    expected = SimpleStruct(
+        f1={1: 1.0, 2: 2.0},
+        f2=39,
+        f3=Item(name="item"),
+        f4="f4",
+        f5=Color.White,
+        f6=["f6"],
+        f7=40,
+        f8=41,
+        last=42,
+    )
+
+    obj = fory.deserialize(data_bytes, SimpleStruct)
+    assert obj == expected, f"Mismatch: {obj} != {expected}"
+
+    new_bytes = fory.serialize(obj)
+    new_value = fory.deserialize(new_bytes, SimpleStruct)
+    assert new_value == expected, f"new_value: {new_value},\n expected: {expected}"
+
+    with open(data_file, "wb") as f:
+        f.write(new_bytes)
+
+
+def test_unregistered_simple_struct():
+    _run_unregistered_simple_struct()
+
+
+def test_asymmetric_simple_struct():
+    _run_unregistered_simple_struct()
+
+
 def test_exact_field_tags():
     """Round-trip the complete field-tag boundary set in schema-consistent mode."""
     data_file = get_data_file()

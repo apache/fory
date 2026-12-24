@@ -537,7 +537,7 @@ func primitiveArrayTypeIDs() throws {
 
     let int32Data = try fory.serialize([Int32(7), 9])
     let int32Bytes = [UInt8](int32Data)
-    #expect(int32Bytes[0] == ForyHeaderFlag.isXlang)
+    #expect(int32Bytes[0] == ForyHeaderFlag.xlangV2)
     #expect(Int8(bitPattern: int32Bytes[1]) == RefFlag.notNullValue.rawValue)
     #expect(UInt32(int32Bytes[2]) == TypeId.list.rawValue)
 
@@ -550,7 +550,7 @@ func primitiveArrayTypeIDs() throws {
 func typeMetaFieldLimitRejectsLargeStruct() throws {
     let fieldType = TypeMeta.FieldType(typeID: TypeId.int32.rawValue, nullable: false)
     let meta = try TypeMeta(
-        typeID: TypeId.structType.rawValue,
+        typeID: TypeId.compatibleStruct.rawValue,
         userTypeID: 901,
         namespace: .empty(specialChar1: ".", specialChar2: "_"),
         typeName: .empty(specialChar1: "$", specialChar2: "_"),
@@ -570,7 +570,7 @@ func typeMetaFieldLimitRejectsLargeStruct() throws {
 @Test
 func typeMetaBodyLimitRejectsLargeMetadata() throws {
     let meta = try TypeMeta(
-        typeID: TypeId.structType.rawValue,
+        typeID: TypeId.compatibleStruct.rawValue,
         userTypeID: 901,
         namespace: .empty(specialChar1: ".", specialChar2: "_"),
         typeName: .empty(specialChar1: "$", specialChar2: "_"),
@@ -645,7 +645,7 @@ func schemaLimitTracksStructTypesSeparately() throws {
 
     func remoteTypeMeta(userTypeID: UInt32, fieldName: String) throws -> TypeMeta {
         try TypeMeta(
-            typeID: TypeId.structType.rawValue,
+            typeID: TypeId.compatibleStruct.rawValue,
             userTypeID: userTypeID,
             namespace: .empty(specialChar1: ".", specialChar2: "_"),
             typeName: .empty(specialChar1: "$", specialChar2: "_"),
@@ -662,15 +662,15 @@ func schemaLimitTracksStructTypesSeparately() throws {
 
     func cache(_ typeMeta: TypeMeta) throws {
         let encoded = try typeMeta.encode()
-        let headerReader = ByteBuffer(bytes: encoded)
-        let header = try headerReader.readUInt64()
         let buffer = ByteBuffer(bytes: encoded)
         let decoded = try TypeMeta.decode(buffer)
         let localTypeInfo = try resolver.requireTypeInfo(for: decoded)
-        _ = try resolver.cacheTypeInfo(
+        let adapted = try resolver.adaptWireTypeMeta(decoded, for: localTypeInfo)
+        _ = resolver.storeRemoteCheckedTypeMeta(
             decoded,
-            forHeaderHash: typeMetaHashFromHeader(header),
-            localTypeInfo: localTypeInfo,
+            owner: localTypeInfo,
+            targetTypeInfo: localTypeInfo,
+            adaptedTypeInfo: adapted,
             config: config
         )
     }
@@ -680,7 +680,7 @@ func schemaLimitTracksStructTypesSeparately() throws {
     let overflow = try remoteTypeMeta(userTypeID: 901, fieldName: "remoteB")
     try cache(overflow)
     let header = try ByteBuffer(bytes: overflow.encode()).readUInt64()
-    #expect(resolver.getTypeInfo(forHeaderHash: typeMetaHashFromHeader(header)) == nil)
+    #expect(resolver.getCheckedTypeMeta(forHeaderHash: typeMetaHashFromHeader(header)) == nil)
 }
 
 @Test
@@ -705,15 +705,15 @@ func nonStructTypeMetaUsesSchemaLimit() throws {
 
     func cache(_ typeMeta: TypeMeta) throws {
         let encoded = try typeMeta.encode()
-        let headerReader = ByteBuffer(bytes: encoded)
-        let header = try headerReader.readUInt64()
         let buffer = ByteBuffer(bytes: encoded)
         let decoded = try TypeMeta.decode(buffer)
         let localTypeInfo = try resolver.requireTypeInfo(for: decoded)
-        _ = try resolver.cacheTypeInfo(
+        let adapted = try resolver.adaptWireTypeMeta(decoded, for: localTypeInfo)
+        _ = resolver.storeRemoteCheckedTypeMeta(
             decoded,
-            forHeaderHash: typeMetaHashFromHeader(header),
-            localTypeInfo: localTypeInfo,
+            owner: localTypeInfo,
+            targetTypeInfo: localTypeInfo,
+            adaptedTypeInfo: adapted,
             config: config
         )
     }
@@ -722,7 +722,7 @@ func nonStructTypeMetaUsesSchemaLimit() throws {
     let overflow = try remoteTypeMeta(.namedUnion)
     try cache(overflow)
     let header = try ByteBuffer(bytes: overflow.encode()).readUInt64()
-    #expect(resolver.getTypeInfo(forHeaderHash: typeMetaHashFromHeader(header)) == nil)
+    #expect(resolver.getCheckedTypeMeta(forHeaderHash: typeMetaHashFromHeader(header)) == nil)
 }
 
 @Test
@@ -751,15 +751,15 @@ func localNonStructMetaBypassesLimit() throws {
         fields: []
     )
     let encoded = try remote.encode()
-    let headerReader = ByteBuffer(bytes: encoded)
-    let header = try headerReader.readUInt64()
     let buffer = ByteBuffer(bytes: encoded)
     let decoded = try TypeMeta.decode(buffer)
     let resolved = try resolver.requireTypeInfo(for: decoded)
-    _ = try resolver.cacheTypeInfo(
+    let adapted = try resolver.adaptWireTypeMeta(decoded, for: resolved)
+    _ = resolver.storeRemoteCheckedTypeMeta(
         decoded,
-        forHeaderHash: typeMetaHashFromHeader(header),
-        localTypeInfo: resolved,
+        owner: resolved,
+        targetTypeInfo: resolved,
+        adaptedTypeInfo: adapted,
         config: config
     )
 }
@@ -785,7 +785,7 @@ func typeMetaUsesFinalRegistration() throws {
 
     let typeMeta = try TypeMeta.decode(ByteBuffer(bytes: holderFirst))
     #expect(typeMeta.fields.count == 1)
-    #expect(typeMeta.fields[0].fieldType.typeID == TypeId.namedExt.rawValue)
+    #expect(typeMeta.fields[0].fieldType.typeID == TypeId.ext.rawValue)
 }
 
 @Test
@@ -798,7 +798,7 @@ func failedSchemaDoesNotConsumeLimit() throws {
 
     func remoteTypeMeta(fieldName: String, fieldType: TypeMeta.FieldType) throws -> TypeMeta {
         try TypeMeta(
-            typeID: TypeId.structType.rawValue,
+            typeID: TypeId.compatibleStruct.rawValue,
             userTypeID: 901,
             namespace: .empty(specialChar1: ".", specialChar2: "_"),
             typeName: .empty(specialChar1: "$", specialChar2: "_"),
@@ -815,15 +815,15 @@ func failedSchemaDoesNotConsumeLimit() throws {
 
     func cache(_ typeMeta: TypeMeta) throws {
         let encoded = try typeMeta.encode()
-        let headerReader = ByteBuffer(bytes: encoded)
-        let header = try headerReader.readUInt64()
         let buffer = ByteBuffer(bytes: encoded)
         let decoded = try TypeMeta.decode(buffer)
         let localTypeInfo = try resolver.requireTypeInfo(for: decoded)
-        _ = try resolver.cacheTypeInfo(
+        let adapted = try resolver.adaptWireTypeMeta(decoded, for: localTypeInfo)
+        _ = resolver.storeRemoteCheckedTypeMeta(
             decoded,
-            forHeaderHash: typeMetaHashFromHeader(header),
-            localTypeInfo: localTypeInfo,
+            owner: localTypeInfo,
+            targetTypeInfo: localTypeInfo,
+            adaptedTypeInfo: adapted,
             config: config
         )
     }
@@ -875,7 +875,7 @@ func staticTypeRejectsWrongMetaOwner() throws {
     #expect(throws: (any Error).self) {
         _ = try context.readTypeInfo(for: Address.self)
     }
-    #expect(resolver.getTypeInfo(forHeaderHash: typeMetaHashFromHeader(wrongHeader)) == nil)
+    #expect(resolver.getCheckedTypeMeta(forHeaderHash: typeMetaHashFromHeader(wrongHeader)) == nil)
 
     let addressInfo = try resolver.requireTypeInfo(for: Address.self)
     let addressBytes = try #require(addressInfo.typeDefBytes)
@@ -886,7 +886,7 @@ func staticTypeRejectsWrongMetaOwner() throws {
     exactBuffer.writeBytes(addressBytes)
     let exactContext = ReadContext(buffer: exactBuffer, typeResolver: resolver, config: config)
     _ = try exactContext.readTypeInfo(for: Address.self)
-    #expect(resolver.getTypeInfo(forHeaderHash: typeMetaHashFromHeader(addressHeader)) == nil)
+    #expect(resolver.getCheckedTypeMeta(forHeaderHash: typeMetaHashFromHeader(addressHeader)) == nil)
 }
 
 @Test
@@ -1831,7 +1831,7 @@ func typeMetaRoundTripByName() throws {
     ]
 
     let meta = try TypeMeta(
-        typeID: TypeId.namedStruct.rawValue,
+        typeID: TypeId.compatibleStruct.rawValue,
         userTypeID: nil,
         namespace: namespace,
         typeName: typeName,
@@ -1845,7 +1845,7 @@ func typeMetaRoundTripByName() throws {
     #expect(decoded.registerByName == true)
     #expect(decoded.namespace.value == "com.example")
     #expect(decoded.typeName.value == "UserProfile")
-    #expect(decoded.typeID == TypeId.namedStruct.rawValue)
+    #expect(decoded.typeID == TypeId.compatibleStruct.rawValue)
     #expect(decoded.userTypeID == nil)
     #expect(decoded.fields.count == 4)
     #expect(decoded.fields[0].fieldName == "created_at")
@@ -1858,7 +1858,7 @@ func typeMetaRoundTripByID() throws {
     let emptyTypeName = MetaString.empty(specialChar1: "$", specialChar2: "_")
 
     let meta = try TypeMeta(
-        typeID: TypeId.structType.rawValue,
+        typeID: TypeId.compatibleStruct.rawValue,
         userTypeID: 101,
         namespace: emptyNamespace,
         typeName: emptyTypeName,
@@ -1870,7 +1870,7 @@ func typeMetaRoundTripByID() throws {
     let decoded = try TypeMeta.decode(encoded)
 
     #expect(decoded.registerByName == false)
-    #expect(decoded.typeID == TypeId.structType.rawValue)
+    #expect(decoded.typeID == TypeId.compatibleStruct.rawValue)
     #expect(decoded.userTypeID == 101)
     #expect(decoded.fields.isEmpty)
 }
@@ -1881,7 +1881,7 @@ func typeMetaHeaderHashIncludesHeaderLowBits() throws {
     let emptyTypeName = MetaString.empty(specialChar1: "$", specialChar2: "_")
 
     let meta = try TypeMeta(
-        typeID: TypeId.structType.rawValue,
+        typeID: TypeId.compatibleStruct.rawValue,
         userTypeID: 102,
         namespace: emptyNamespace,
         typeName: emptyTypeName,

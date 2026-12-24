@@ -580,7 +580,7 @@ public class TypeDefEncoderTest {
     Assert.assertEquals(matchedFields.get(65551), "field4");
 
     MemoryBuffer body = MemoryBuffer.newHeapBuffer(32);
-    body.writeByte(TypeDefEncoder.STRUCT_FLAG | TypeDefEncoder.COMPATIBLE_FLAG | 1);
+    body.writeByte(TypeDefEncoder.EVOLVING_STRUCT_FLAG | (Types.IDENTITY_BY_ID << 5) | 1);
     body.writeVarUInt32(6004);
     FieldTypes.FieldType fieldType = local.getFieldsInfo().get(0).getFieldType();
     int header = (3 << 6) | (TypeDefEncoder.FIELD_NAME_SIZE_THRESHOLD << 2);
@@ -692,7 +692,7 @@ public class TypeDefEncoderTest {
     byte bodyHeader = typeDef.getEncoded()[typeDefBodyOffset(typeDef.getEncoded())];
 
     Assert.assertEquals(bodyHeader & TypeDefEncoder.SMALL_NUM_FIELDS_THRESHOLD, 31);
-    Assert.assertEquals(bodyHeader & TypeDefEncoder.REGISTER_BY_NAME_FLAG, 0);
+    Assert.assertEquals((bodyHeader >>> 5) & 0b11, Types.IDENTITY_BY_ID);
     TypeDef decoded =
         TypeDef.readTypeDef(
             fory.getTypeResolver(), MemoryBuffer.fromByteArray(typeDef.getEncoded()));
@@ -832,7 +832,7 @@ public class TypeDefEncoderTest {
   public void testRejectsNamespaceEncoding() {
     Fory fory = Fory.builder().withXlang(true).withCompatible(false).withMetaShare(true).build();
     MemoryBuffer body = MemoryBuffer.newHeapBuffer(2);
-    body.writeByte(TypeDefEncoder.STRUCT_FLAG | TypeDefEncoder.REGISTER_BY_NAME_FLAG);
+    body.writeByte(TypeDefEncoder.EVOLVING_STRUCT_FLAG | (Types.IDENTITY_BY_NAME << 5));
     body.writeByte(0b11);
     MemoryBuffer encoded = NativeTypeDefEncoder.prependHeader(body, false);
 
@@ -848,7 +848,7 @@ public class TypeDefEncoderTest {
     Fory fory = Fory.builder().withXlang(true).withCompatible(false).withMetaShare(true).build();
     for (int extendedSize : new int[] {-1, Integer.MAX_VALUE}) {
       MemoryBuffer body = MemoryBuffer.newHeapBuffer(8);
-      body.writeByte(TypeDefEncoder.STRUCT_FLAG | TypeDefEncoder.REGISTER_BY_NAME_FLAG);
+      body.writeByte(TypeDefEncoder.EVOLVING_STRUCT_FLAG | (Types.IDENTITY_BY_NAME << 5));
       body.writeByte(NativeTypeDefEncoder.BIG_NAME_THRESHOLD << 2);
       body.writeVarUInt32Small7(extendedSize);
       MemoryBuffer encoded = NativeTypeDefEncoder.prependHeader(body, false);
@@ -866,7 +866,7 @@ public class TypeDefEncoderTest {
     Fory fory = Fory.builder().withXlang(true).withCompatible(false).withMetaShare(true).build();
     for (int extendedSize : new int[] {-1, Integer.MAX_VALUE}) {
       MemoryBuffer body = MemoryBuffer.newHeapBuffer(16);
-      body.writeByte(TypeDefEncoder.STRUCT_FLAG | 1);
+      body.writeByte(TypeDefEncoder.EVOLVING_STRUCT_FLAG | (Types.IDENTITY_BY_ID << 5) | 1);
       body.writeVarUInt32(0);
       body.writeByte(TypeDefEncoder.FIELD_NAME_SIZE_THRESHOLD << 2);
       body.writeVarUInt32Small7(extendedSize);
@@ -895,7 +895,7 @@ public class TypeDefEncoderTest {
     Fory fory = Fory.builder().withXlang(true).withCompatible(false).withMetaShare(true).build();
     fory.register(EmptyStruct.class, 6001);
     MemoryBuffer body = MemoryBuffer.newHeapBuffer(8);
-    body.writeByte(0);
+    body.writeByte(TypeDefEncoder.EVOLVING_STRUCT_FLAG | (0b11 << 5));
     body.writeVarUInt32(6001);
     MemoryBuffer encoded = NativeTypeDefEncoder.prependHeader(body, false);
 
@@ -908,7 +908,7 @@ public class TypeDefEncoderTest {
     Fory fory = Fory.builder().withXlang(true).withCompatible(false).withMetaShare(true).build();
     fory.register(EmptyStruct.class, 6001);
     MemoryBuffer body = MemoryBuffer.newHeapBuffer(8);
-    body.writeByte(TypeDefEncoder.STRUCT_FLAG | TypeDefEncoder.COMPATIBLE_FLAG);
+    body.writeByte(TypeDefEncoder.EVOLVING_STRUCT_FLAG | (Types.IDENTITY_BY_ID << 5));
     body.writeVarUInt32(6001);
     MemoryBuffer encoded = NativeTypeDefEncoder.prependHeader(body, false);
 

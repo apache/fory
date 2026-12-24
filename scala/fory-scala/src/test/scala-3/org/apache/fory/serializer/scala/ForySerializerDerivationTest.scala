@@ -37,6 +37,7 @@ import org.apache.fory.meta.TypeDef
 import org.apache.fory.reflect.{FieldAccessor, ObjectInstantiators}
 import org.apache.fory.scala.ForySerializer
 import org.apache.fory.scala.ForyScala
+import org.apache.fory.scala.deserialize
 import org.apache.fory.scala.register
 import org.apache.fory.serializer.{GraphMemoryEstimates, StaticGeneratedStructSerializer}
 import org.apache.fory.`type`.{Types, TypeUtils}
@@ -748,6 +749,20 @@ import org.apache.fory.scala.ForyScala
       copied.value.typeId() shouldBe unknown.value.typeId()
       copied.value.value() shouldEqual unknown.value.value()
       copied.value.value() should not be theSameInstanceAs(unknown.value.value())
+    }
+
+    "serialize and deserialize unregistered case classes with target class" in {
+      for (xlang <- Seq(true, false)) {
+        val fory = ForyScala
+          .builder()
+          .withXlang(xlang)
+          .withCompatible(true)
+          .requireClassRegistration(true)
+          .build()
+        val item = SearchUser("Unregistered-Ada")
+        val bytes = fory.serialize(item)
+        fory.deserialize[SearchUser](bytes) shouldEqual item
+      }
     }
   }
 }

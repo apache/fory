@@ -24,7 +24,7 @@ private struct CLI {
             Usage: swift-benchmark [OPTIONS]
 
             Options:
-              --data <struct|sample|mediacontent|structlist|samplelist|mediacontentlist>
+              --data <struct|sample|mediacontent|mediacontent_unregistered|structlist|samplelist|mediacontentlist|mediacontentlist_unregistered>
                                    Filter benchmark by data type
               --serializer <fory|protobuf|json>
                                    Filter benchmark by serializer

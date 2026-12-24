@@ -59,10 +59,7 @@ struct PersonV2 {
 }
 
 let writer = Fory()
-try writer.register(PersonV1.self, id: 1)
-
 let reader = Fory()
-try reader.register(PersonV2.self, id: 1)
 
 let v1 = PersonV1(name: "alice", age: 30, address: "main st")
 let bytes = try writer.serialize(v1)
@@ -87,11 +84,9 @@ struct UserV2Serializer {
 }
 ```
 
-Register the serializer with the same logical ID or name used by the peer, then
-select it at the root:
+Select the external serializer directly at the root (register it with the peer's ID or name only when used in dynamic or untyped reads):
 
 ```swift
-try reader.register(UserV2Serializer.self, id: 1)
 let user = try reader.deserialize(
     bytes,
     with: UserV2Serializer.self
@@ -112,7 +107,7 @@ The serializer declaration name does not affect the wire schema.
 
 - Arbitrary type changes for an existing field, including scalar values that are out of range,
   rounded, non-finite, or not accepted by the compatible numeric string grammar
-- Inconsistent registration mapping across peers
+- Inconsistent registration mapping across peers when using registered dynamic or untyped reads
 
 ## Same-Schema Optimization
 

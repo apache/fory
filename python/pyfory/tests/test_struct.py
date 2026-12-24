@@ -654,8 +654,12 @@ class ChildClass1(SuperClass1):
 def test_strict():
     fory = Fory(xlang=False, ref=True, compatible=False)
     obj = ChildClass1(f1="a", f2=-10, f3={"a": -10.0, "b": 1 / 3})
+    data = fory.serialize(obj)
+    # In Fory 2.0, unregistered plain dataclasses serialize as UNBOUND:
+    # untyped deserialization rejects UNBOUND in strict mode, while target-typed succeeds.
     with pytest.raises(TypeUnregisteredError):
-        fory.serialize(obj)
+        fory.deserialize(data)
+    assert fory.deserialize(data, ChildClass1) == obj
 
 
 def test_inheritance():
@@ -966,7 +970,10 @@ def test_struct_evolving_override():
     fory.register_type(FixedStruct, name="test.FixedStruct")
     evolving_info = fory.type_resolver.get_type_info(EvolvingStruct)
     fixed_info = fory.type_resolver.get_type_info(FixedStruct)
-    assert evolving_info.type_id == TypeId.NAMED_COMPATIBLE_STRUCT
+    from pyfory.types import IdentityKind
+
+    assert evolving_info.type_id == TypeId.COMPATIBLE_STRUCT
+    assert evolving_info.identity_kind == IdentityKind.BY_NAME
     assert fixed_info.type_id == TypeId.NAMED_STRUCT
 
     evolving = EvolvingStruct(f1=123)

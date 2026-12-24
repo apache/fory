@@ -26,6 +26,7 @@ import 'package:fory/src/context/ref_reader.dart';
 import 'package:fory/src/context/ref_writer.dart';
 import 'package:fory/src/meta/field_type.dart';
 import 'package:fory/src/meta/type_ids.dart';
+import 'package:fory/src/meta/type_meta.dart';
 import 'package:fory/src/resolver/type_resolver.dart';
 import 'package:fory/src/serializer/collection_serializers.dart';
 import 'package:fory/src/serializer/map_serializers.dart';
@@ -52,7 +53,7 @@ final class ReadContext {
   final MetaStringReader _metaStringReader;
 
   late Buffer _buffer;
-  final List<TypeInfo> _sharedTypes = <TypeInfo>[];
+  final List<CheckedTypeDef> _sharedTypes = <CheckedTypeDef>[];
   int _depth = 0;
   int _remainingGraphMemoryBytes = 0;
   int _remainingUnbackedContainerItems = 0;
@@ -155,6 +156,11 @@ final class ReadContext {
   @pragma('vm:prefer-inline')
   TypeInfo readTypeMetaValue([TypeInfo? expectedNamedType]) =>
       _readTypeMeta(expectedNamedType);
+
+  @internal
+  @pragma('vm:prefer-inline')
+  TypeInfo readSkipTypeMetaValue([TypeInfo? expectedNamedType]) =>
+      _readTypeMeta(expectedNamedType, true);
 
   @internal
   @pragma('vm:prefer-inline')
@@ -269,7 +275,17 @@ final class ReadContext {
 
   /// Reads a nullable value using Ref semantics and wire type metadata.
   Object? readRef() {
-    return _readRefWithResolved((resolved) => resolved);
+    return _readRefWithExpected(null, allowSkipUnknown: false);
+  }
+
+  @internal
+  Object? readRefWithExpected(TypeInfo? expectedTarget) {
+    return _readRefWithExpected(expectedTarget, allowSkipUnknown: false);
+  }
+
+  @internal
+  Object? readSkipRef() {
+    return _readRefWithExpected(null, allowSkipUnknown: true);
   }
 
   /// Reads a root value using Ref semantics and expected root type [T].
@@ -283,6 +299,10 @@ final class ReadContext {
       return _refReader.getReadRef();
     }
     final expectedRootType = _typeResolver.expectedRootType<T>();
+    final rootContainer =
+        expectedRootType == null
+            ? _typeResolver.expectedRootContainer<T>()
+            : null;
     final typeMetaResolved =
         expectedRootType == null
             ? _readTypeMeta()
@@ -319,11 +339,22 @@ final class ReadContext {
         )) {
       return _readRootStructValue(resolved, compatible: true);
     }
-    final value = readResolvedValue(
+    final declaredFieldType =
+        rootContainer != null &&
+                resolved.typeId == rootContainer.containerTypeId
+            ? _typeResolver.fieldTypeForRootContainer(rootContainer)
+            : null;
+    var value = readResolvedValue(
       resolved,
-      null,
+      declaredFieldType,
       hasPreservedRef: preservedRefId != null || rootPreservedRefId != null,
     );
+    if (rootContainer != null &&
+        declaredFieldType != null &&
+        value != null &&
+        value is! T) {
+      value = rootContainer.castContainer(value);
+    }
     if (preservedRefId != null &&
         resolved.supportsRef &&
         _refReader.readRefAt(preservedRefId) == null) {
@@ -349,7 +380,10 @@ final class ReadContext {
     return value;
   }
 
-  Object? _readRefWithResolved(TypeInfo Function(TypeInfo) resolveRootType) {
+  Object? _readRefWithExpected(
+    TypeInfo? expectedTarget, {
+    required bool allowSkipUnknown,
+  }) {
     final flag = _refReader.tryPreserveRefId(_buffer);
     final preservedRefId = flag >= RefWriter.refValueFlag ? flag : null;
     if (flag == RefWriter.nullFlag) {
@@ -358,7 +392,7 @@ final class ReadContext {
     if (flag == RefWriter.refFlag) {
       return _refReader.getReadRef();
     }
-    final resolved = resolveRootType(_readTypeMeta());
+    final resolved = _readTypeMeta(expectedTarget, allowSkipUnknown);
     final rootPreservedRefId =
         preservedRefId == null &&
                 flag == RefWriter.notNullValueFlag &&
@@ -389,6 +423,18 @@ final class ReadContext {
     return readResolvedValue(resolved, null) as Object;
   }
 
+  @internal
+  Object readNonRefWithExpected(TypeInfo? expectedTarget) {
+    final resolved = _readTypeMeta(expectedTarget);
+    return readResolvedValue(resolved, null) as Object;
+  }
+
+  @internal
+  Object readSkipNonRef() {
+    final resolved = _readTypeMeta(null, true);
+    return readResolvedValue(resolved, null) as Object;
+  }
+
   /// Reads a nullable value using the standard Fory nullable framing.
   Object? readNullable() {
     final flag = _buffer.readByte();
@@ -402,6 +448,30 @@ final class ReadContext {
   }
 
   @internal
+  Object? readNullableWithExpected(TypeInfo? expectedTarget) {
+    final flag = _buffer.readByte();
+    if (flag == RefWriter.nullFlag) {
+      return null;
+    }
+    if (flag != RefWriter.notNullValueFlag) {
+      throw StateError('Unexpected nullable flag $flag.');
+    }
+    return readNonRefWithExpected(expectedTarget);
+  }
+
+  @internal
+  Object? readSkipNullable() {
+    final flag = _buffer.readByte();
+    if (flag == RefWriter.nullFlag) {
+      return null;
+    }
+    if (flag != RefWriter.notNullValueFlag) {
+      throw StateError('Unexpected nullable flag $flag.');
+    }
+    return readSkipNonRef();
+  }
+
+  @internal
   Object readPrimitiveValue(int typeId) =>
       PrimitiveSerializer.readPayload(this, typeId);
 
@@ -411,12 +481,14 @@ final class ReadContext {
     TypeInfo resolved,
     FieldType? declaredFieldType, {
     bool hasPreservedRef = false,
+    bool allowSkipUnknown = false,
   }) {
     if (!_tracksDepth(resolved)) {
       return _readPayloadValue(
         resolved,
         declaredFieldType,
         hasPreservedRef: hasPreservedRef,
+        allowSkipUnknown: allowSkipUnknown,
       );
     }
     increaseDepth();
@@ -424,6 +496,7 @@ final class ReadContext {
       resolved,
       declaredFieldType,
       hasPreservedRef: hasPreservedRef,
+      allowSkipUnknown: allowSkipUnknown,
     );
     decreaseDepth();
     return value;
@@ -433,6 +506,7 @@ final class ReadContext {
     TypeInfo resolved,
     FieldType? declaredFieldType, {
     required bool hasPreservedRef,
+    required bool allowSkipUnknown,
   }) {
     if (TypeIds.isPrimitive(resolved.typeId)) {
       return convertResolvedPrimitiveValue(
@@ -481,6 +555,7 @@ final class ReadContext {
               ? null
               : declaredFieldType!.arguments.first,
           hasPreservedRef: hasPreservedRef,
+          allowSkipUnknown: allowSkipUnknown,
         );
       case TypeIds.set:
         return SetSerializer.readPayload(
@@ -489,6 +564,7 @@ final class ReadContext {
               ? null
               : declaredFieldType!.arguments.first,
           hasPreservedRef: hasPreservedRef,
+          allowSkipUnknown: allowSkipUnknown,
         );
       case TypeIds.map:
         return MapSerializer.readPayload(
@@ -500,6 +576,7 @@ final class ReadContext {
               ? null
               : declaredFieldType.arguments[1],
           hasPreservedRef: hasPreservedRef,
+          allowSkipUnknown: allowSkipUnknown,
         );
       case TypeIds.date:
         return const LocalDateSerializer().read(this);
@@ -512,6 +589,12 @@ final class ReadContext {
         }
         return const DateTimeSerializer().read(this);
       default:
+        if (resolved.isSkippedStruct) {
+          return resolved.readSkippedStruct(
+            this,
+            hasPreservedRef: hasPreservedRef,
+          );
+        }
         if (resolved.kind == RegistrationKind.struct) {
           return resolved.structSerializer!.readValue(
             this,
@@ -528,14 +611,16 @@ final class ReadContext {
   }
 
   @pragma('vm:prefer-inline')
-  TypeInfo _readTypeMeta([TypeInfo? expectedNamedType]) {
-    return _typeResolver.readTypeMeta(
-      _buffer,
-      expectedNamedType: expectedNamedType,
-      sharedTypes: _sharedTypes,
-      metaStringReader: _metaStringReader,
-    );
-  }
+  TypeInfo _readTypeMeta([
+    TypeInfo? expectedNamedType,
+    bool allowSkipUnknown = false,
+  ]) => _typeResolver.readTypeMeta(
+    _buffer,
+    expectedNamedType: expectedNamedType,
+    sharedTypes: _sharedTypes,
+    metaStringReader: _metaStringReader,
+    allowSkipUnknown: allowSkipUnknown,
+  );
 
   @pragma('vm:prefer-inline')
   bool _tracksDepth(TypeInfo resolved) {

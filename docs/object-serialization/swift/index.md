@@ -75,7 +75,6 @@ struct User: Equatable {
 }
 
 let fory = Fory()
-try fory.register(User.self, id: 1)
 
 let input = User(name: "alice", age: 30)
 let data = try fory.serialize(input)

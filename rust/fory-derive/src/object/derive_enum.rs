@@ -679,10 +679,8 @@ fn compatible_variant_writes(
                     quote! {
                         #target_path::#ident { #(#field_idents),* } => {
                             context.writer.write_var_u32((#tag_value << 2) | 0b10);
-                            // Write type meta inline using streaming protocol
-                            context.write_type_meta(
-                                ::std::any::TypeId::of::<#meta_type_ident #ty_generics>(),
-                            )?;
+                            // Write type meta inline using streaming protocol (registered or UNBOUND)
+                            context.write_variant_type_meta::<#meta_type_ident #ty_generics>()?;
                             // Write fields same as struct
                             #(#write_fields)*
                         }
@@ -749,31 +747,9 @@ pub fn gen_write_data(
     }
 }
 
-pub fn gen_write_type_info(data_enum: &DataEnum) -> TokenStream {
-    let is_union_compatible = is_union_compatible_enum(data_enum);
-    let has_data_variants = data_enum
-        .variants
-        .iter()
-        .any(|v| !matches!(v.fields, Fields::Unit));
-
-    if is_union_compatible && has_data_variants {
-        // Union-compatible with data: write typed/named union type info in xlang mode
-        quote! {
-            if context.is_xlang() {
-                let provider_type_id = ::std::any::TypeId::of::<Self>();
-                context.write_provider_type_info(
-                    fory_core::type_id::UNKNOWN,
-                    provider_type_id,
-                )?;
-                Ok(())
-            } else {
-                fory_core::serializer::enum_::write_type_info::<Self>(context)
-            }
-        }
-    } else {
-        quote! {
-            fory_core::serializer::enum_::write_type_info::<Self>(context)
-        }
+pub fn gen_write_type_info(_data_enum: &DataEnum) -> TokenStream {
+    quote! {
+        fory_core::serializer::enum_::write_type_info::<Self>(context)
     }
 }
 

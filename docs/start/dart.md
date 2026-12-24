@@ -60,7 +60,7 @@ class Person {
 
 void main() {
   final fory = Fory();
-  PersonForyModule.register(fory, Person, name: 'example.Person');
+  PersonForyModule.register(fory, Person);
 
   final input = Person()
     ..id = 1
@@ -78,6 +78,11 @@ dart pub get
 dart run build_runner build
 dart run lib/person.dart
 ```
+
+Because Dart AOT has no reflection, `PersonForyModule.register(fory, Person)` (without `id:` or
+`name:`) binds the generated codec for typed reads without assigning a wire ID or name; see
+[type registration](../object-serialization/dart/type-registration.md) when adding an `id:` or
+`name:` for polymorphic fields, dynamic reads, or custom serializers.
 
 Dart uses xlang mode. Continue with
 [Dart Object Serialization](../object-serialization/dart/index.md),

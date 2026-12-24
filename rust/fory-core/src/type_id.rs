@@ -49,41 +49,43 @@ pub enum TypeId {
     SET = 23,
     MAP = 24,
     ENUM = 25,
-    NAMED_ENUM = 26,
-    STRUCT = 27,
-    COMPATIBLE_STRUCT = 28,
-    NAMED_STRUCT = 29,
-    NAMED_COMPATIBLE_STRUCT = 30,
-    EXT = 31,
-    NAMED_EXT = 32,
+    TYPED_ENUM = 26,
+    NAMED_ENUM = 27,
+    STRUCT = 28,
+    TYPED_STRUCT = 29,
+    NAMED_STRUCT = 30,
+    COMPATIBLE_STRUCT = 31,
+    EXT = 32,
+    TYPED_EXT = 33,
+    NAMED_EXT = 34,
     // A tagged union value whose schema identity is not embedded.
-    UNION = 33,
+    UNION = 35,
     // A union value with embedded numeric union type ID.
-    TYPED_UNION = 34,
+    TYPED_UNION = 36,
     // A union value with embedded union type name/TypeDef.
-    NAMED_UNION = 35,
+    NAMED_UNION = 37,
     // Represents an empty/unit value with no data.
-    NONE = 36,
-    DURATION = 37,
-    TIMESTAMP = 38,
-    DATE = 39,
-    DECIMAL = 40,
-    BINARY = 41,
-    ARRAY = 42,
-    BOOL_ARRAY = 43,
-    INT8_ARRAY = 44,
-    INT16_ARRAY = 45,
-    INT32_ARRAY = 46,
-    INT64_ARRAY = 47,
-    UINT8_ARRAY = 48,
-    UINT16_ARRAY = 49,
-    UINT32_ARRAY = 50,
-    UINT64_ARRAY = 51,
-    FLOAT8_ARRAY = 52,
-    FLOAT16_ARRAY = 53,
-    BFLOAT16_ARRAY = 54,
-    FLOAT32_ARRAY = 55,
-    FLOAT64_ARRAY = 56,
+    NONE = 38,
+    DURATION = 39,
+    TIMESTAMP = 40,
+    DATE = 41,
+    DECIMAL = 42,
+    BINARY = 43,
+    ARRAY = 44,
+    BOOL_ARRAY = 45,
+    INT8_ARRAY = 46,
+    INT16_ARRAY = 47,
+    INT32_ARRAY = 48,
+    INT64_ARRAY = 49,
+    UINT8_ARRAY = 50,
+    UINT16_ARRAY = 51,
+    UINT32_ARRAY = 52,
+    UINT64_ARRAY = 53,
+    FLOAT8_ARRAY = 54,
+    FLOAT16_ARRAY = 55,
+    BFLOAT16_ARRAY = 56,
+    FLOAT32_ARRAY = 57,
+    FLOAT64_ARRAY = 58,
     // Rust-specific types (not part of xlang spec, for internal use)
     U128 = 64,
     INT128 = 65,
@@ -125,12 +127,14 @@ pub const FLOAT32: u32 = TypeId::FLOAT32 as u32;
 pub const FLOAT64: u32 = TypeId::FLOAT64 as u32;
 pub const STRING: u32 = TypeId::STRING as u32;
 pub const ENUM: u32 = TypeId::ENUM as u32;
+pub const TYPED_ENUM: u32 = TypeId::TYPED_ENUM as u32;
 pub const NAMED_ENUM: u32 = TypeId::NAMED_ENUM as u32;
 pub const STRUCT: u32 = TypeId::STRUCT as u32;
-pub const COMPATIBLE_STRUCT: u32 = TypeId::COMPATIBLE_STRUCT as u32;
+pub const TYPED_STRUCT: u32 = TypeId::TYPED_STRUCT as u32;
 pub const NAMED_STRUCT: u32 = TypeId::NAMED_STRUCT as u32;
-pub const NAMED_COMPATIBLE_STRUCT: u32 = TypeId::NAMED_COMPATIBLE_STRUCT as u32;
+pub const COMPATIBLE_STRUCT: u32 = TypeId::COMPATIBLE_STRUCT as u32;
 pub const EXT: u32 = TypeId::EXT as u32;
+pub const TYPED_EXT: u32 = TypeId::TYPED_EXT as u32;
 pub const NAMED_EXT: u32 = TypeId::NAMED_EXT as u32;
 pub const LIST: u32 = TypeId::LIST as u32;
 pub const SET: u32 = TypeId::SET as u32;
@@ -181,15 +185,44 @@ pub const BOUND: u32 = TypeId::BOUND as u32;
 /// can be represented as Union in xlang mode when they have data-carrying variants.
 #[inline]
 pub const fn is_enum_type_id(type_id: TypeId) -> bool {
-    matches!(type_id, TypeId::ENUM | TypeId::NAMED_ENUM | TypeId::UNION)
+    matches!(
+        type_id,
+        TypeId::ENUM
+            | TypeId::TYPED_ENUM
+            | TypeId::NAMED_ENUM
+            | TypeId::UNION
+            | TypeId::TYPED_UNION
+            | TypeId::NAMED_UNION
+    )
 }
 
 #[inline(always)]
 pub(crate) const fn is_struct_type_id(type_id: u32) -> bool {
     matches!(
         type_id,
-        STRUCT | COMPATIBLE_STRUCT | NAMED_STRUCT | NAMED_COMPATIBLE_STRUCT
+        STRUCT | TYPED_STRUCT | NAMED_STRUCT | COMPATIBLE_STRUCT
     )
+}
+
+#[inline(always)]
+pub(crate) const fn is_ext_type_id(type_id: u32) -> bool {
+    matches!(type_id, EXT | TYPED_EXT | NAMED_EXT)
+}
+
+#[inline(always)]
+pub(crate) const fn is_named_type_id(type_id: u32) -> bool {
+    matches!(type_id, NAMED_ENUM | NAMED_STRUCT | NAMED_EXT | NAMED_UNION)
+}
+
+#[inline(always)]
+pub(crate) const fn strip_user_type_identity(type_id: u32) -> u32 {
+    match type_id {
+        ENUM | TYPED_ENUM | NAMED_ENUM => ENUM,
+        STRUCT | TYPED_STRUCT | NAMED_STRUCT => STRUCT,
+        EXT | TYPED_EXT | NAMED_EXT => EXT,
+        UNION | TYPED_UNION | NAMED_UNION => UNION,
+        _ => type_id,
+    }
 }
 
 pub static BASIC_TYPES: [TypeId; 35] = [
@@ -358,24 +391,13 @@ pub const fn is_primitive_type_id(type_id: TypeId) -> bool {
 }
 
 /// Keep as const fn for compile time evaluation or constant folding
-/// Internal types are all types in `0 < id < BOUND` that are not struct/ext/enum types.
+/// Internal types are all types in `0 < id < BOUND` that are not user-defined types.
 #[inline(always)]
 pub const fn is_internal_type(type_id: u32) -> bool {
     if type_id == UNKNOWN || type_id >= BOUND {
         return false;
     }
-    !matches!(
-        type_id,
-        ENUM | NAMED_ENUM
-            | STRUCT
-            | COMPATIBLE_STRUCT
-            | NAMED_STRUCT
-            | NAMED_COMPATIBLE_STRUCT
-            | EXT
-            | NAMED_EXT
-            | TYPED_UNION
-            | NAMED_UNION
-    )
+    !is_user_type(type_id)
 }
 
 /// Keep as const fn for compile time evaluation or constant folding.
@@ -388,10 +410,11 @@ pub const fn need_to_write_type_for_field(type_id: TypeId) -> bool {
     matches!(
         type_id,
         TypeId::STRUCT
-            | TypeId::COMPATIBLE_STRUCT
+            | TypeId::TYPED_STRUCT
             | TypeId::NAMED_STRUCT
-            | TypeId::NAMED_COMPATIBLE_STRUCT
+            | TypeId::COMPATIBLE_STRUCT
             | TypeId::EXT
+            | TypeId::TYPED_EXT
             | TypeId::NAMED_EXT
             | TypeId::UNKNOWN
     )
@@ -402,30 +425,33 @@ pub const fn need_to_write_type_for_field(type_id: TypeId) -> bool {
 pub const fn is_user_type(type_id: u32) -> bool {
     matches!(
         type_id,
-        ENUM | NAMED_ENUM
+        ENUM | TYPED_ENUM
+            | NAMED_ENUM
+            | STRUCT
+            | TYPED_STRUCT
+            | NAMED_STRUCT
+            | COMPATIBLE_STRUCT
+            | EXT
+            | TYPED_EXT
+            | NAMED_EXT
             | UNION
             | TYPED_UNION
             | NAMED_UNION
-            | STRUCT
-            | COMPATIBLE_STRUCT
-            | NAMED_STRUCT
-            | NAMED_COMPATIBLE_STRUCT
-            | EXT
-            | NAMED_EXT
     )
 }
 
 #[inline(always)]
 pub const fn needs_user_type_id(type_id: u32) -> bool {
-    matches!(
-        type_id,
-        ENUM | STRUCT | COMPATIBLE_STRUCT | EXT | TYPED_UNION
-    )
+    matches!(type_id, TYPED_ENUM | TYPED_STRUCT | TYPED_EXT | TYPED_UNION)
 }
 
 pub mod config_flags {
     pub const IS_CROSS_LANGUAGE_FLAG: u8 = 1 << 0;
     pub const IS_OUT_OF_BAND_FLAG: u8 = 1 << 1;
+    pub const PROTOCOL_VERSION_SHIFT: u8 = 6;
+    pub const PROTOCOL_VERSION_MASK: u8 = 0b11 << PROTOCOL_VERSION_SHIFT;
+    pub const PROTOCOL_VERSION_2: u8 = 0b01 << PROTOCOL_VERSION_SHIFT;
+    pub const HEADER_RESERVED_MASK: u8 = 0b0011_1100;
 }
 
 // every object start with i8 i16 reference flag and type flag
@@ -462,37 +488,39 @@ pub fn format_type_id(type_id: u32) -> String {
         23 => "SET",
         24 => "MAP",
         25 => "ENUM",
-        26 => "NAMED_ENUM",
-        27 => "STRUCT",
-        28 => "COMPATIBLE_STRUCT",
-        29 => "NAMED_STRUCT",
-        30 => "NAMED_COMPATIBLE_STRUCT",
-        31 => "EXT",
-        32 => "NAMED_EXT",
-        33 => "UNION",
-        34 => "TYPED_UNION",
-        35 => "NAMED_UNION",
-        36 => "NONE",
-        37 => "DURATION",
-        38 => "TIMESTAMP",
-        39 => "DATE",
-        40 => "DECIMAL",
-        41 => "BINARY",
-        42 => "ARRAY",
-        43 => "BOOL_ARRAY",
-        44 => "INT8_ARRAY",
-        45 => "INT16_ARRAY",
-        46 => "INT32_ARRAY",
-        47 => "INT64_ARRAY",
-        48 => "UINT8_ARRAY",
-        49 => "UINT16_ARRAY",
-        50 => "UINT32_ARRAY",
-        51 => "UINT64_ARRAY",
-        52 => "FLOAT8_ARRAY",
-        53 => "FLOAT16_ARRAY",
-        54 => "BFLOAT16_ARRAY",
-        55 => "FLOAT32_ARRAY",
-        56 => "FLOAT64_ARRAY",
+        26 => "TYPED_ENUM",
+        27 => "NAMED_ENUM",
+        28 => "STRUCT",
+        29 => "TYPED_STRUCT",
+        30 => "NAMED_STRUCT",
+        31 => "COMPATIBLE_STRUCT",
+        32 => "EXT",
+        33 => "TYPED_EXT",
+        34 => "NAMED_EXT",
+        35 => "UNION",
+        36 => "TYPED_UNION",
+        37 => "NAMED_UNION",
+        38 => "NONE",
+        39 => "DURATION",
+        40 => "TIMESTAMP",
+        41 => "DATE",
+        42 => "DECIMAL",
+        43 => "BINARY",
+        44 => "ARRAY",
+        45 => "BOOL_ARRAY",
+        46 => "INT8_ARRAY",
+        47 => "INT16_ARRAY",
+        48 => "INT32_ARRAY",
+        49 => "INT64_ARRAY",
+        50 => "UINT8_ARRAY",
+        51 => "UINT16_ARRAY",
+        52 => "UINT32_ARRAY",
+        53 => "UINT64_ARRAY",
+        54 => "FLOAT8_ARRAY",
+        55 => "FLOAT16_ARRAY",
+        56 => "BFLOAT16_ARRAY",
+        57 => "FLOAT32_ARRAY",
+        58 => "FLOAT64_ARRAY",
         // Rust-specific types
         64 => "U128",
         65 => "INT128",
@@ -508,11 +536,11 @@ pub fn format_type_id(type_id: u32) -> String {
     type_name.to_string()
 }
 
-/// Returns the internal type ID for extension types.
+/// Returns the internal type ID for registered extension types.
 pub fn get_ext_actual_type_id(_type_id: u32, register_by_name: bool) -> u32 {
     if register_by_name {
         TypeId::NAMED_EXT as u32
     } else {
-        TypeId::EXT as u32
+        TypeId::TYPED_EXT as u32
     }
 }

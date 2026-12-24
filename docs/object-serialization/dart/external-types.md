@@ -82,15 +82,11 @@ dart run build_runner build
 
 ## Register and Use the Target
 
-Register the external target through the generated module:
+Bind the external target through the generated module before the first root operation. For declared-type serialization, omit `id:` and `name:`:
 
 ```dart
 final fory = Fory();
-ExternalSerializersForyModule.register(
-  fory,
-  third_party.User,
-  name: 'example.User',
-);
+ExternalSerializersForyModule.register(fory, third_party.User);
 
 final bytes = fory.serialize(
   const third_party.User(name: 'Ada', age: 36),
@@ -98,9 +94,16 @@ final bytes = fory.serialize(
 final user = fory.deserialize<third_party.User>(bytes);
 ```
 
-Numeric IDs work the same way:
+Pass `id:` or `name:` only when `third_party.User` appears in dynamic `Object?` payloads, polymorphic fields, or untyped cross-peer deserialization:
 
 ```dart
+ExternalSerializersForyModule.register(
+  fory,
+  third_party.User,
+  name: 'example.User',
+);
+
+// Or with a numeric ID:
 ExternalSerializersForyModule.register(
   fory,
   third_party.User,
@@ -222,12 +225,17 @@ by its registered type:
 Object? value;
 ```
 
-Register every concrete external type that can appear dynamically.
+Register every concrete external type that can appear dynamically with an explicit `id:` or `name:`.
 
-Non-empty root lists, sets, and maps decode their elements, keys, and values as
-the registered external targets. Dart root collections retain their existing
-untyped outer shapes, so read a root collection as `Object?` and cast its outer
-carrier:
+For the five built-in typed root container shapes (`List<T>`, `List<T?>`, `Set<T>`, `Map<String, T>`, and `Map<int, T>`), you can deserialize directly without wire-identity registration:
+
+```dart
+final users = fory.deserialize<List<third_party.User>>(
+  fory.serialize(<third_party.User>[user]),
+);
+```
+
+For untyped dynamic root collections or container shapes outside those five, register the element type with `id:` or `name:` and decode as `Object?`:
 
 ```dart
 final decoded =
@@ -238,7 +246,7 @@ final decoded =
 final first = decoded.first as third_party.User;
 ```
 
-An empty root collection contains no element type identity.
+An empty untyped root collection contains no element type identity.
 
 ## Closed Generic Targets
 
@@ -269,11 +277,7 @@ use that exact target type directly:
 
 ```dart
 final fory = Fory();
-ExternalSerializersForyModule.register(
-  fory,
-  third_party.Box<String>,
-  id: 102,
-);
+ExternalSerializersForyModule.register(fory, third_party.Box<String>);
 
 final input = const third_party.Box<String>('hello');
 final bytes = fory.serialize(input);
@@ -302,7 +306,7 @@ abstract final class UserSerializer {
 }
 ```
 
-Keep field IDs and the registered type identity stable across peers. A field
+Keep field IDs stable across versions (and keep any explicit wire `id` or `name` stable when the target is registered for dynamic or untyped reads). A field
 name must still match the corresponding property on the local target class.
 
 ## When to Use a Custom Serializer

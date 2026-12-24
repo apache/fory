@@ -56,31 +56,37 @@ class SlotMessage:
 
 ## Schema Evolution Example
 
-```python
-import pyfory
-from dataclasses import dataclass
+Pass the evolved dataclass as `target_type` to deserialize older payloads without registration:
 
-# Version 1: Original class
+```python
+from dataclasses import dataclass
+import pyfory
+
+# Version 1: Writer schema
 @dataclass
-class User:
+class UserV1:
     name: str
     age: pyfory.Int32
 
-f = pyfory.Fory(xlang=True)
-f.register(User, name="User")
-data = f.dumps(User("Alice", 30))
-
-# Version 2: Add new field (backward compatible)
+# Version 2: Reader schema with a new field
 @dataclass
-class User:
+class UserV2:
     name: str
     age: pyfory.Int32
     email: str = "unknown@example.com"  # New field with default
 
-# Can still deserialize old data
-user = f.loads(data)
-print(user.email)  # "unknown@example.com"
+writer = pyfory.Fory(xlang=True)
+data = writer.dumps(UserV1("Alice", 30))
+
+# Deserialize V1 payload directly into V2
+reader = pyfory.Fory(xlang=True)
+user = reader.loads(data, UserV2)
+print(user.name, user.age, user.email)  # Alice 30 unknown@example.com
 ```
+
+Schema evolution also works with untyped reads (`reader.loads(data)`) when the
+writer and reader register their respective versions under the same `name` or
+`type_id`.
 
 ## Supported Changes
 
@@ -90,10 +96,11 @@ print(user.email)  # "unknown@example.com"
 
 ## Unknown Remote Structs
 
-When compatible metadata describes a Struct that has no local registration,
-Python returns `pyfory.UnknownStruct`. This fixed data-only carrier exposes the
-remote fields through mapping-style access and can be serialized again with its
-original schema:
+When an untyped `reader.deserialize(data)` encounters compatible metadata for a
+remote Struct written with a registered wire identity (by ID or by name) that
+has no local registration, Python returns `pyfory.UnknownStruct`. This fixed
+data-only carrier exposes the remote fields through mapping-style access and can
+be serialized again with its original schema:
 
 ```python
 value = reader.deserialize(data)
@@ -104,8 +111,10 @@ forwarded = reader.serialize(value)
 ```
 
 This behavior also applies with `strict=True`: Fory does not import, generate,
-or instantiate the sender-named Python class. Register the matching class on a
-reader that should materialize the application type instead.
+or instantiate the sender-named Python class. Remote structs written without
+registration carry no wire identity and raise `TypeUnregisteredError` on untyped
+reads unless a `target_type` is supplied. Pass `target_type` (or register the
+matching class) on a reader that should materialize the application type instead.
 
 ## Same-Schema Class Optimization
 
@@ -130,7 +139,7 @@ class SameSchemaMessage:
 ## Best Practices
 
 1. **Always provide default values** for new fields
-2. **Use name for cross-language compatibility**
+2. **Pass `target_type` for fixed evolving schemas**, and register matching `name` or `type_id` values when readers perform untyped or polymorphic reads
 3. **Test schema changes** before deploying
 4. **Document schema versions** for your team
 

@@ -21,6 +21,7 @@ package org.apache.fory.serializer;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.IdentityHashMap;
@@ -30,6 +31,7 @@ import java.util.function.Function;
 import org.apache.fory.meta.TypeExtMeta;
 import org.apache.fory.reflect.FieldAccessor;
 import org.apache.fory.reflect.TypeRef;
+import org.apache.fory.resolver.ClassResolver;
 import org.apache.fory.resolver.RefMode;
 import org.apache.fory.resolver.TypeInfo;
 import org.apache.fory.resolver.TypeInfoHolder;
@@ -42,6 +44,7 @@ import org.apache.fory.type.DispatchId;
 import org.apache.fory.type.GenericType;
 import org.apache.fory.type.TypeAnnotationUtils;
 import org.apache.fory.type.TypeUtils;
+import org.apache.fory.type.Types;
 import org.apache.fory.util.StringUtils;
 
 public class FieldGroups {
@@ -190,6 +193,9 @@ public class FieldGroups {
     public final TypeInfo containerTypeInfo;
     public final Serializer<?> containerSerializerOverride;
     public final FieldCodecCategory codecCategory;
+    public final Type genericFieldType;
+    public final boolean hasTypeVariable;
+    public final boolean hasGenericParameters;
     final boolean requiresFieldValueTypeCheck;
 
     public SerializationFieldInfo(TypeResolver resolver, Descriptor d) {
@@ -208,15 +214,22 @@ public class FieldGroups {
       boolean primitiveListCollection =
           TypeUtils.isPrimitiveListClass(typeRef.getRawType())
               && resolver.isCollectionDescriptor(d);
-      // invoke `copy` to avoid ObjectSerializer construct clear serializer by `clearSerializer`.
       if (resolver.isMonomorphic(descriptor)) {
-        typeInfo = resolver.getTypeInfo(typeRef.getRawType());
+        TypeInfo resolvedTypeInfo = resolver.getTypeInfo(type);
+        // Generated fields use the canonical codec, including its class token, for EXT types.
         if (!resolver.isShareMeta()
             && !resolver.isCompatible()
-            && typeInfo.getSerializer() instanceof ReplaceResolveSerializer) {
-          // overwrite replace resolve serializer for final field
-          typeInfo.setSerializer(
-              new FinalFieldReplaceResolveSerializer(resolver, typeInfo.getType()));
+            && resolvedTypeInfo.getSerializer() instanceof ReplaceResolveSerializer
+            && !Types.isExtType(resolvedTypeInfo.getTypeId())) {
+          // The field codec omits class metadata; root values must retain the resolver's codec.
+          ClassResolver classResolver = (ClassResolver) resolver;
+          typeInfo =
+              classResolver.newTypeInfo(
+                  type,
+                  new FinalFieldReplaceResolveSerializer(resolver, type),
+                  resolvedTypeInfo.getTypeId());
+        } else {
+          typeInfo = resolvedTypeInfo;
         }
       } else {
         typeInfo = null;
@@ -267,7 +280,16 @@ public class FieldGroups {
       }
       Class<?> cls = t.getCls();
       genericType = t;
+      hasGenericParameters = t.hasGenericParameters();
       Field field = descriptor.getField();
+      Type rawGenericFieldType = field != null ? field.getGenericType() : null;
+      boolean fieldHasTypeVar =
+          rawGenericFieldType != null
+              && AbstractObjectSerializer.containsTypeVariable(rawGenericFieldType)
+              && (field.getDeclaringClass().getTypeParameters().length > 0
+                  || AbstractObjectSerializer.containsTypeVariable(typeRef.getType()));
+      genericFieldType = fieldHasTypeVar ? rawGenericFieldType : null;
+      hasTypeVariable = fieldHasTypeVar;
       if (field != null) {
         TypeUtils.applyFieldRefTrackingOverride(t, field, resolver.trackingRef());
       }

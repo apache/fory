@@ -133,7 +133,7 @@ function remoteStruct(
   name,
   fieldName,
   fieldType = Type.int32({ encoding: "fixed" }),
-  typeId = TypeId.NAMED_STRUCT,
+  typeId = TypeId.COMPATIBLE_STRUCT,
   userTypeId = -1,
 ) {
   return new TypeMeta(
@@ -433,7 +433,7 @@ runTest("TypeMeta field limit rejects large struct metadata", () => {
     ],
     {
       namespace: "example",
-      typeId: TypeId.NAMED_STRUCT,
+      typeId: TypeId.COMPATIBLE_STRUCT,
       typeName: "TooManyFields",
       userTypeId: -1,
     },
@@ -538,7 +538,7 @@ runTest("exact local TypeMeta bypasses schema limit", () => {
   const localMeta = TypeMeta.fromTypeInfo(localTypeInfo);
   const exactOriginal = {
     [localTypeMetaSymbol]: localMeta,
-    [checkedTypeMetaWireTypeIdSymbol]: TypeId.NAMED_STRUCT,
+    [checkedTypeMetaWireTypeIdSymbol]: TypeId.COMPATIBLE_STRUCT,
     getHash() {
       return localMeta.getHash();
     },

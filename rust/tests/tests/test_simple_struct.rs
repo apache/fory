@@ -108,7 +108,7 @@ fn test_struct_evolving_override() {
     let fixed = Fixed { id: 123 };
     let fixed_bytes = fory.serialize(&fixed).unwrap();
     assert!(fixed_bytes.len() > 2);
-    assert_eq!(fixed_bytes[2], TypeId::STRUCT as u8);
+    assert_eq!(fixed_bytes[2], TypeId::TYPED_STRUCT as u8);
     assert!(fixed_bytes.len() < evolving_bytes.len());
 
     let evolving_result: Evolving = fory.deserialize(&evolving_bytes).unwrap();

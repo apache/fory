@@ -20,8 +20,11 @@ license: |
 ---
 
 This page covers C++ Fory instance configuration. `Fory::builder()` creates xlang
-payloads by default. Compatible mode is also enabled by default. Select native
-mode only when the payload stays in C++.
+payloads by default, with compatible schema evolution and reference tracking
+enabled. Concrete declared types serialize and deserialize without explicit
+registration; if you register types for polymorphism, `std::any`, or explicit
+wire identities, complete all registrations before the first root `serialize` or
+`deserialize` call. Select native mode only when the payload stays in C++.
 
 ## Builder Pattern
 
@@ -237,7 +240,7 @@ Single-threaded `Fory` is the fastest option, but NOT thread-safe. Use one insta
 auto fory = Fory::builder().build_thread_safe();  // Returns ThreadSafeFory
 ```
 
-`ThreadSafeFory` uses a pool of Fory instances to provide thread-safe serialization. Slightly slower due to pool overhead, but safe to use from multiple threads concurrently.
+`ThreadSafeFory` uses a pool of Fory instances to provide thread-safe serialization. Slightly slower due to pool overhead, but safe to use from multiple threads concurrently. Complete any type registrations before the first `serialize` or `deserialize` call and before sharing across threads; registration freezes permanently on the first root operation.
 
 ## Configuration Summary
 

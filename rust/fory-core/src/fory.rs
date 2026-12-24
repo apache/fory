@@ -23,7 +23,10 @@ use crate::error::Error;
 use crate::resolver::RefMode;
 use crate::resolver::TypeResolver;
 use crate::serializer::{Serializer, StructSerializer};
-use crate::type_id::config_flags::{IS_CROSS_LANGUAGE_FLAG, IS_OUT_OF_BAND_FLAG};
+use crate::type_id::config_flags::{
+    HEADER_RESERVED_MASK, IS_CROSS_LANGUAGE_FLAG, IS_OUT_OF_BAND_FLAG, PROTOCOL_VERSION_2,
+    PROTOCOL_VERSION_MASK,
+};
 use crate::type_id::SIZE_OF_REF_AND_TYPE;
 use std::cell::UnsafeCell;
 use std::mem;
@@ -1000,11 +1003,12 @@ impl Fory {
     pub fn write_head<S: Serializer>(&self, writer: &mut Writer) {
         const HEAD_SIZE: usize = 10;
         writer.reserve(S::reserved_space() + SIZE_OF_REF_AND_TYPE + HEAD_SIZE);
-        let bitmap = if self.config.xlang {
-            IS_CROSS_LANGUAGE_FLAG
-        } else {
-            0
-        };
+        let bitmap = PROTOCOL_VERSION_2
+            | if self.config.xlang {
+                IS_CROSS_LANGUAGE_FLAG
+            } else {
+                0
+            };
         writer.write_u8(bitmap);
     }
 
@@ -1196,19 +1200,20 @@ impl Fory {
         } else {
             RefMode::NullOnly
         };
-        let result = S::read(context, ref_mode, true);
-        context.ref_reader.resolve_callbacks();
-        result
+        let result = S::read(context, ref_mode, true)?;
+        context.ref_reader.resolve_callbacks()?;
+        Ok(result)
     }
 
     #[inline(always)]
     fn read_head(&self, reader: &mut Reader) -> Result<(), Error> {
         let bitmap = reader.read_u8()?;
-        let expected = if self.config.xlang {
-            IS_CROSS_LANGUAGE_FLAG
-        } else {
-            0
-        };
+        let expected = PROTOCOL_VERSION_2
+            | if self.config.xlang {
+                IS_CROSS_LANGUAGE_FLAG
+            } else {
+                0
+            };
         if bitmap != expected {
             return self.read_head_slow(bitmap, expected);
         }
@@ -1218,9 +1223,19 @@ impl Fory {
     #[cold]
     #[inline(never)]
     fn read_head_slow(&self, bitmap: u8, expected: u8) -> Result<(), Error> {
-        const KNOWN_FLAGS: u8 = IS_CROSS_LANGUAGE_FLAG | IS_OUT_OF_BAND_FLAG;
+        let version = bitmap & PROTOCOL_VERSION_MASK;
+        if version != PROTOCOL_VERSION_2 {
+            if version == 0 {
+                return Err(Error::invalid_data(
+                    "Fory 1.x wire format is not supported by Fory 2.0",
+                ));
+            }
+            return Err(Error::invalid_data(format!(
+                "unsupported Fory protocol version in header bitmap: 0x{bitmap:02x}"
+            )));
+        }
         ensure!(
-            (bitmap & !KNOWN_FLAGS) == 0 && (bitmap & IS_OUT_OF_BAND_FLAG) == 0,
+            (bitmap & HEADER_RESERVED_MASK) == 0 && (bitmap & IS_OUT_OF_BAND_FLAG) == 0,
             Error::invalid_data("unsupported root header bitmap")
         );
         ensure!(

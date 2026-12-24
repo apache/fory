@@ -99,7 +99,6 @@ public class CodeGenerator {
   }
 
   private ClassLoader classLoader;
-  private boolean generatedClassLoaderInitialized;
   private final Object classLoaderLock;
   private final ConcurrentHashMap<String, CompileState> parallelCompileState;
   private final ConcurrentHashMap<String, DefineState> parallelDefineStatusLock;
@@ -181,55 +180,38 @@ public class CodeGenerator {
     return defineClasses(classes);
   }
 
-  /**
-   * Define classes in classloader, create a new classloader if classes can' be loaded into previous
-   * classloader.
-   */
   private ClassLoader defineClasses(Map<String, byte[]> classes) {
-    if (classes.isEmpty()) {
-      return getClassLoader();
-    }
-    ClassLoader resultClassLoader;
+    ByteArrayClassLoader loader;
     synchronized (classLoaderLock) {
-      // The supplied parent may itself be a ByteArrayClassLoader; it is not our generated loader.
-      // Initialize our own loader only once so shared definition state has one owner.
-      if (!generatedClassLoaderInitialized) {
-        // Emitted auxiliary classes must take precedence over same-named parent classes.
-        ByteArrayClassLoader bytesClassLoader =
-            new ByteArrayClassLoader(classes, classLoader, true);
-        for (String k : classes.keySet()) {
-          String className = fullClassNameFromClassFilePath(k);
-          DefineState defineState = getDefineState(className);
-          defineState.defined = true; // avoid duplicate def throws LinkError.
-        }
-        classLoader = bytesClassLoader;
-        generatedClassLoaderInitialized = true;
-        return bytesClassLoader;
+      if (classes.isEmpty()) {
+        return classLoader;
       }
-      resultClassLoader = classLoader;
+      // DefineState is shared by all compilations. Publish the first batch and its loader
+      // together so no caller can observe a definition recorded for a different loader.
+      if (!(classLoader instanceof ByteArrayClassLoader)) {
+        loader = new ByteArrayClassLoader(classes, classLoader);
+        for (String path : classes.keySet()) {
+          getDefineState(fullClassNameFromClassFilePath(path)).defined = true;
+        }
+        classLoader = loader;
+        return loader;
+      }
+      loader = (ByteArrayClassLoader) classLoader;
     }
-    // Publish the whole batch before a subclass can trigger loading its generated superclass.
-    ((ByteArrayClassLoader) resultClassLoader).addClasses(classes);
+    // Overlapping batches can define unrelated classes in parallel.
     for (Map.Entry<String, byte[]> entry : classes.entrySet()) {
       String className = fullClassNameFromClassFilePath(entry.getKey());
       DefineState defineState = getDefineState(className);
-      // Avoid multi-compile unit classes define operation collision with single compile unit.
-      if (!defineState.defined) { // class not defined yet.
+      if (!defineState.defined) {
         synchronized (defineState.lock) {
-          if (!defineState.defined) { // class not defined yet.
-            // Class loading may define a superclass from this batch before its own entry is
-            // visited. Reuse that class instead of trying to define it a second time.
-            try {
-              resultClassLoader.loadClass(className);
-            } catch (ClassNotFoundException e) {
-              throw new IllegalStateException("Impossible because we just compiled class", e);
-            }
+          if (!defineState.defined) {
+            loader.defineClassPublic(className, entry.getValue());
             defineState.defined = true;
           }
         }
       }
     }
-    return resultClassLoader;
+    return loader;
   }
 
   public CompletableFuture<Class<?>[]> asyncCompile(CompileUnit... compileUnits) {

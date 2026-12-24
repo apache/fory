@@ -19,7 +19,24 @@ license: |
   limitations under the License.
 ---
 
-This page covers how to register user types in Apache Fory™ C#.
+This page covers when wire-identity registration is needed in Apache Fory™ C# and how to register user types and custom serializers.
+
+## When Registration Is Optional vs Required
+
+Declared-type serialization (`Serialize<T>` and `Deserialize<T>`) works **without** calling `Register` for:
+
+- `[ForyStruct]` classes and structs (including flattened class inheritance hierarchies and external `[ForyStruct(Target = ...)]` serializers),
+- C# enums (plain enums and `[ForyEnum]` targets),
+- `[ForyUnion]` and `Union2<...>` types,
+- Generic collections, dictionaries, and arrays containing those types,
+- Shared and circular object graphs when `TrackRef(true)` is enabled.
+
+Explicit registration with `Register` is required for:
+
+- Dynamic `object` / `object?` roots, fields, and dynamic collections (`List<object?>`, `Dictionary<object, object?>`),
+- Hand-written custom `Serializer<T>` implementations (`Register<T, TSerializer>(...)`),
+- `[ForyUnion]` unknown cases (`UnknownCase`) carrying dynamic user-defined payloads,
+- Cross-peer dynamic or untyped deserialization where the reader does not specify a concrete target type.
 
 ## Register by Numeric Type ID
 
@@ -77,10 +94,18 @@ fory.Register<User>(100);
 fory.Register<Order>(101);
 ```
 
+## Asymmetric Registration
+
+Concrete declared-type reads (`Deserialize<T>`) interoperate asymmetrically: a reader using an unregistered `[ForyStruct]`, enum, or `[ForyUnion]` type can decode payloads produced by a writer that registered the type by ID or name, and a registered reader can decode payloads produced by an unregistered writer. Dynamic `object?` reads always require the payload's type to be registered with a matching wire identity.
+
+## Registration Freezing
+
+All `Register` calls must complete before the first root `Serialize` or `Deserialize` call on a `Fory` or `ThreadSafeFory` instance. Starting either operation permanently freezes the registry—even if that operation throws—and any later `Register` call throws `InvalidOperationException`.
+
 ## Registration Rules
 
-- Register user-defined types on both writer and reader sides.
-- Keep ID/name mappings consistent across services and languages.
+- Register user-defined types on both writer and reader sides whenever dynamic `object?` or untyped deserialization is used.
+- Keep ID/name mappings consistent across services and languages when registering.
 - For external-type serialization, register the third-party target, such as
   `fory.Register<ThirdParty.User>(100)`, not the local serializer declaration.
 - Register a concrete derived class by its concrete type. Annotated abstract
@@ -90,7 +115,7 @@ fory.Register<Order>(101);
   Registering a derived class does not make an unannotated base class
   serializable.
 - For the split overloads, `typeName` must be non-empty and must not contain dots.
-- Register before high-volume serialization workloads to avoid missing type metadata.
+- Complete all registrations during initialization before the first `Serialize` or `Deserialize` call.
 
 ## Related Topics
 

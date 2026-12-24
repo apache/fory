@@ -89,7 +89,8 @@ module that owns the struct. The generated Kotlin serializer is also internal,
 so it can call the internal constructor and expose the internal type in
 overrides while still producing a JVM class that Fory Java can load.
 Application code outside that Kotlin module still cannot refer to the internal
-struct directly, so registration must happen from code that can see the class.
+struct directly, so declared-type deserialization or registration must happen
+from code that can see the class.
 
 The processor rejects these declarations:
 
@@ -250,15 +251,36 @@ packaged output keeps the case name and qualifies the payload type. If a target
 output mode cannot express a legal qualifier for a conflict, the IDL compiler
 appends `Case` to the generated case class name.
 
-Generated schema modules register sealed unions through `KotlinSerializers.registerUnion`.
-Fory discovers the generated `<Target>_ForySerializer` automatically, so
-callers do not pass a serializer instance.
+`@ForyUnion` sealed classes require explicit registration through
+`KotlinSerializers.registerUnion(...)` (which registers the union serializer and
+case runtime aliases). Generated schema modules call
+`KotlinSerializers.registerUnion` automatically. Fory discovers the generated
+`<Target>_ForySerializer` automatically, so callers do not pass a serializer
+instance.
 
-## Register Classes
+## Declared-Type Reads And Registration
 
-Register Kotlin struct classes with the Kotlin `register<T>` extension. You
-choose the xlang namespace and type name; generated serializers do not choose
-IDs or names for you.
+For `@ForyStruct` classes, declared-type deserialization works without
+registration. Fory auto-discovers `<Target>_ForySerializer` from the target
+class on `fory.deserialize<User>(bytes)` and `fory.deserialize<List<User>>(bytes)`:
+
+```kotlin
+import org.apache.fory.kotlin.ForyKotlin
+import org.apache.fory.kotlin.deserialize
+
+val fory = ForyKotlin.builder()
+    .withXlang(true)
+    .build()
+
+val bytes = fory.serialize(user)
+val decoded = fory.deserialize<User>(bytes)
+```
+
+Register Kotlin struct classes with the Kotlin `register<T>` extension when
+using polymorphic fields (`Any`, interfaces, sealed/abstract types), untyped
+`fory.deserialize(bytes)`, explicit ID/name wire contracts, or GraalVM Native
+Image AOT. You choose the xlang namespace and type name; generated serializers
+do not choose IDs or names for you:
 
 ```kotlin
 import org.apache.fory.kotlin.ForyKotlin
@@ -266,18 +288,17 @@ import org.apache.fory.kotlin.register
 
 val fory = ForyKotlin.builder()
     .withXlang(true)
-    .requireClassRegistration(true)
     .build()
 
 fory.register<User>("example.User")
 ```
 
 `ForyKotlin.builder()` installs the Kotlin serializer bootstrap for the Fory
-instance. The `fory.register<T>(...)` extension registers your xlang schema type
-name and resolves the generated serializer from the target class.
+instance. Complete all registrations before the first `serialize`, `deserialize`,
+or `copy` call; registration freezes permanently on first use.
 
 Do not register or reference generated serializer classes in application code.
-Fory resolves them from the registered target class.
+Fory resolves them from the target class.
 
 Generated Schema IDL modules use the same path. They call
 `KotlinSerializers.registerType`, `registerSerializer`, `registerEnum`, and
@@ -290,11 +311,12 @@ Its name is `<target>_ForySerializer`. For nested binary names, `$` is encoded
 as `_d_`; source underscores are encoded as `_u_`.
 
 These names are an implementation detail. They matter for diagnostics and
-Android shrinking, but user code should only register target classes.
+Android shrinking, but user code should only reference target classes.
 
-If a constructor-owned Kotlin xlang struct is registered but its KSP generated
-serializer is missing, Fory fails with a configuration error. Compile generated
-IDL sources with KSP before registering generated Kotlin classes.
+If a constructor-owned Kotlin xlang struct is used or registered while its KSP
+generated serializer is missing, Fory fails with a configuration error. Compile
+generated IDL sources with KSP before using or registering generated Kotlin
+classes.
 
 ## Android And R8
 

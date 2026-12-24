@@ -94,7 +94,7 @@ func TestUnionConcreteTypeOwner(t *testing.T) {
 
 		readErr := &Error{}
 		info := fory.typeResolver.readSharedTypeMeta(
-			sharedTypeDefFrame(header, localB.encoded[8:]), nil, readErr)
+			sharedTypeDefFrame(header, localB.encoded[8:]), NAMED_UNION, nil, false, readErr)
 		require.NoError(t, readErr.CheckError())
 		require.Equal(t, reflect.TypeOf(concreteUnionB{}), info.Type)
 		require.Empty(t, fory.typeResolver.defIdToTypeDef)

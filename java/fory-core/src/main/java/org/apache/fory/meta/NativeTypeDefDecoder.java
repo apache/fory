@@ -128,24 +128,41 @@ class NativeTypeDefDecoder {
     List<FieldInfo> classFields = new ArrayList<>();
     ClassSpec classSpec = null;
     Class<?> rootClass = null;
-    boolean rootClassLayerRegistered = false;
+    byte rootIdentityKind = Types.IDENTITY_UNBOUND;
     int maxTypeFields = resolver.getConfig().maxTypeFields();
     long totalFields = 0;
     for (int i = 0; i < numClasses; i++) {
-      // | num fields + register flag | header + package name | header + class name
-      // | header + type id + field name | next field info | ... |
+      // Fory 2.0 layer header: (num_fields << 2) | identity_kind (00=UNBOUND, 01=BY_ID, 10=BY_NAME)
       int currentClassHeader = typeDefBuf.readVarUInt32Small7();
       if (currentClassHeader < 0) {
         throw new DeserializationException("Invalid TypeDef field count");
       }
-      boolean isRegistered = (currentClassHeader & 0b1) != 0;
-      int numFields = currentClassHeader >>> 1;
+      int identityKindInt = currentClassHeader & 0b11;
+      if (identityKindInt == 3) {
+        throw new DeserializationException("Invalid TypeDef layer identity kind 3");
+      }
+      byte identityKind = (byte) identityKindInt;
+      int numFields = currentClassHeader >>> 2;
       totalFields += numFields;
       checkTypeMetaFieldCount(totalFields, maxTypeFields);
       Class<?> currentClass = null;
-      if (isRegistered) {
+      if (identityKind == Types.IDENTITY_UNBOUND) {
+        className = TypeDef.UNBOUND_LAYER_PREFIX + i;
+        if (i == numClasses - 1) {
+          classSpec =
+              new ClassSpec(
+                  className,
+                  Types.isEnumType(rootTypeId),
+                  false,
+                  0,
+                  rootTypeId,
+                  Types.INVALID_USER_TYPE_ID,
+                  Types.IDENTITY_UNBOUND);
+          classSpec.type = UnknownClass.UnknownStruct.class;
+        }
+      } else if (identityKind == Types.IDENTITY_BY_ID) {
         int typeId = typeDefBuf.readUInt8();
-        int userTypeId = -1;
+        int userTypeId = Types.INVALID_USER_TYPE_ID;
         if (Types.isUserTypeRegisteredById(typeId)) {
           userTypeId = typeDefBuf.readVarUInt32();
         }
@@ -155,11 +172,14 @@ class NativeTypeDefDecoder {
               new ClassSpec(
                   UnknownClass.UnknownStruct.class,
                   i == numClasses - 1 ? rootTypeId : typeId,
-                  userTypeId);
+                  userTypeId,
+                  Types.IDENTITY_BY_ID);
           className = classSpec.entireClassName;
         } else {
           className = cls.getName();
-          classSpec = new ClassSpec(cls, i == numClasses - 1 ? rootTypeId : typeId, userTypeId);
+          classSpec =
+              new ClassSpec(
+                  cls, i == numClasses - 1 ? rootTypeId : typeId, userTypeId, Types.IDENTITY_BY_ID);
           currentClass = cls;
         }
       } else {
@@ -175,12 +195,15 @@ class NativeTypeDefDecoder {
                   decodedSpec.isArray,
                   decodedSpec.dimension,
                   rootTypeId,
-                  -1);
+                  Types.INVALID_USER_TYPE_ID,
+                  Types.IDENTITY_BY_NAME);
         } else if (resolver.isRegisteredByName(className)) {
           Class<?> cls = resolver.getRegisteredClass(className);
           className = cls.getName();
           int typeId = i == numClasses - 1 ? rootTypeId : resolver.getTypeIdForTypeDef(cls);
-          classSpec = new ClassSpec(cls, typeId, resolver.getUserTypeIdForTypeDef(cls));
+          classSpec =
+              new ClassSpec(
+                  cls, typeId, resolver.getUserTypeIdForTypeDef(cls), Types.IDENTITY_BY_NAME);
           currentClass = cls;
         } else if (i == numClasses - 1) {
           // Only the root layer represents a dynamic object type. Non-root layers only label field
@@ -196,7 +219,7 @@ class NativeTypeDefDecoder {
               decodedTypeId = Types.NAMED_ENUM;
             } else {
               decodedTypeId =
-                  resolver.isCompatible() ? Types.NAMED_COMPATIBLE_STRUCT : Types.NAMED_STRUCT;
+                  resolver.isCompatible() ? Types.COMPATIBLE_STRUCT : Types.NAMED_STRUCT;
             }
             int typeId = i == numClasses - 1 ? rootTypeId : decodedTypeId;
             classSpec =
@@ -206,12 +229,15 @@ class NativeTypeDefDecoder {
                     decodedSpec.isArray,
                     decodedSpec.dimension,
                     typeId,
-                    -1);
+                    Types.INVALID_USER_TYPE_ID,
+                    Types.IDENTITY_BY_NAME);
             classSpec.type = cls;
             className = classSpec.entireClassName;
           } else {
             int typeId = i == numClasses - 1 ? rootTypeId : resolver.getTypeIdForTypeDef(cls);
-            classSpec = new ClassSpec(cls, typeId, resolver.getUserTypeIdForTypeDef(cls));
+            classSpec =
+                new ClassSpec(
+                    cls, typeId, resolver.getUserTypeIdForTypeDef(cls), Types.IDENTITY_BY_NAME);
             className = classSpec.entireClassName;
             currentClass = cls;
           }
@@ -219,7 +245,7 @@ class NativeTypeDefDecoder {
       }
       if (i == numClasses - 1) {
         rootClass = resolveRootClass ? currentClass : null;
-        rootClassLayerRegistered = isRegistered;
+        rootIdentityKind = identityKind;
       }
       List<FieldInfo> fieldInfos = readFieldsInfo(typeDefBuf, resolver, className, numFields);
       classFields.addAll(fieldInfos);
@@ -237,7 +263,8 @@ class NativeTypeDefDecoder {
         resolver.getTypeInfo(rootClass);
       }
       int expectedRootTypeId = resolver.getTypeDefRootTypeId(rootClass, hasFieldMetadata);
-      if (!isCompatibleRootKind(expectedRootTypeId, rootTypeId, !rootClassLayerRegistered)) {
+      if (!isCompatibleRootKind(
+          expectedRootTypeId, rootTypeId, rootIdentityKind == Types.IDENTITY_BY_NAME)) {
         throw new DeserializationException(
             "TypeDef root kind does not match the decoded class: class="
                 + rootClass.getName()
@@ -245,8 +272,8 @@ class NativeTypeDefDecoder {
                 + expectedRootTypeId
                 + ", actual="
                 + rootTypeId
-                + ", registeredClassLayer="
-                + rootClassLayerRegistered);
+                + ", identityKind="
+                + rootIdentityKind);
       }
     }
     if (typeDefBuf.remaining() != 0) {
@@ -257,29 +284,20 @@ class NativeTypeDefDecoder {
   }
 
   private static boolean isCompatibleRootKind(
-      int expectedTypeId, int actualTypeId, boolean allowNamednessDifference) {
+      int expectedTypeId, int actualTypeId, boolean allowIdentityDifference) {
     if (expectedTypeId == actualTypeId) {
       return true;
     }
-    if (allowNamednessDifference) {
-      return Types.isStructType(expectedTypeId) && Types.isStructType(actualTypeId);
+    if (allowIdentityDifference) {
+      return Types.stripUserIdentity(expectedTypeId) == Types.stripUserIdentity(actualTypeId)
+          || (Types.isStructType(expectedTypeId) && Types.isStructType(actualTypeId));
     }
     return isStructCompatibilityVariant(expectedTypeId, actualTypeId);
   }
 
   private static boolean isStructCompatibilityVariant(int expectedTypeId, int actualTypeId) {
-    boolean expectedIdStruct =
-        expectedTypeId == Types.STRUCT || expectedTypeId == Types.COMPATIBLE_STRUCT;
-    boolean actualIdStruct =
-        actualTypeId == Types.STRUCT || actualTypeId == Types.COMPATIBLE_STRUCT;
-    if (expectedIdStruct || actualIdStruct) {
-      return expectedIdStruct && actualIdStruct;
-    }
-    boolean expectedNamedStruct =
-        expectedTypeId == Types.NAMED_STRUCT || expectedTypeId == Types.NAMED_COMPATIBLE_STRUCT;
-    boolean actualNamedStruct =
-        actualTypeId == Types.NAMED_STRUCT || actualTypeId == Types.NAMED_COMPATIBLE_STRUCT;
-    return expectedNamedStruct && actualNamedStruct;
+    return (expectedTypeId == Types.TYPED_STRUCT || expectedTypeId == Types.COMPATIBLE_STRUCT)
+        && (actualTypeId == Types.TYPED_STRUCT || actualTypeId == Types.COMPATIBLE_STRUCT);
   }
 
   static int nativeTypeId(int kindCode) {
@@ -287,22 +305,28 @@ class NativeTypeDefDecoder {
       case 0:
         return Types.STRUCT;
       case 1:
-        return Types.COMPATIBLE_STRUCT;
+        return Types.TYPED_STRUCT;
       case 2:
         return Types.NAMED_STRUCT;
       case 3:
-        return Types.NAMED_COMPATIBLE_STRUCT;
+        return Types.COMPATIBLE_STRUCT;
       case 4:
         return Types.ENUM;
       case 5:
-        return Types.NAMED_ENUM;
+        return Types.TYPED_ENUM;
       case 6:
-        return Types.EXT;
+        return Types.NAMED_ENUM;
       case 7:
-        return Types.NAMED_EXT;
+        return Types.EXT;
       case 8:
-        return Types.TYPED_UNION;
+        return Types.TYPED_EXT;
       case 9:
+        return Types.NAMED_EXT;
+      case 10:
+        return Types.UNION;
+      case 11:
+        return Types.TYPED_UNION;
+      case 12:
         return Types.NAMED_UNION;
       default:
         throw new DeserializationException("Unsupported TypeDef kind code " + kindCode);

@@ -337,6 +337,16 @@ internal static class Program
                 decoded.Media.Width == expected.Media.Width
                 && decoded.Images.Count > 0
                 && decoded.Images[0].Width == expected.Images[0].Width);
+        AddCases<MediaContent, MediaContentV2>(
+            "mediacontent_unregistered",
+            BenchmarkDataFactory.CreateMediaContent(),
+            options,
+            cases,
+            (decoded, expected) =>
+                decoded.Media.Width == expected.Media.Width
+                && decoded.Images.Count > 0
+                && decoded.Images[0].Width == expected.Images[0].Width,
+            registerTypes: false);
         AddCases<NumericStructList, NumericStructListV2>(
             "structlist",
             BenchmarkDataFactory.CreateNumericStructList(),
@@ -362,6 +372,17 @@ internal static class Program
                 && decoded.Values[0].Media.Width == expected.Values[0].Media.Width
                 && decoded.Values[0].Images.Count > 0
                 && decoded.Values[0].Images[0].Width == expected.Values[0].Images[0].Width);
+        AddCases<MediaContentList, MediaContentListV2>(
+            "mediacontentlist_unregistered",
+            BenchmarkDataFactory.CreateMediaContentList(),
+            options,
+            cases,
+            (decoded, expected) =>
+                decoded.Values.Count > 0
+                && decoded.Values[0].Media.Width == expected.Values[0].Media.Width
+                && decoded.Values[0].Images.Count > 0
+                && decoded.Values[0].Images[0].Width == expected.Values[0].Images[0].Width,
+            registerTypes: false);
 
         return cases;
     }
@@ -371,7 +392,8 @@ internal static class Program
         TWrite value,
         BenchmarkOptions options,
         List<BenchmarkCase> cases,
-        Func<TRead, TWrite, bool> validateMismatch)
+        Func<TRead, TWrite, bool> validateMismatch,
+        bool registerTypes = true)
     {
         if (!options.IsDataEnabled(dataType))
         {
@@ -383,20 +405,20 @@ internal static class Program
         {
             if (options.SchemaMismatch)
             {
-                serializers.Add(new ForySerializer<TWrite, TRead>(schemaMismatch: true));
+                serializers.Add(new ForySerializer<TWrite, TRead>(schemaMismatch: true, registerTypes: registerTypes));
             }
             else
             {
-                serializers.Add(new ForySerializer<TWrite, TWrite>(schemaMismatch: false));
+                serializers.Add(new ForySerializer<TWrite, TWrite>(schemaMismatch: false, registerTypes: registerTypes));
             }
         }
 
-        if (!options.SchemaMismatch && options.IsSerializerEnabled("protobuf"))
+        if (registerTypes && !options.SchemaMismatch && options.IsSerializerEnabled("protobuf"))
         {
             serializers.Add(new ProtobufSerializer<TWrite>());
         }
 
-        if (!options.SchemaMismatch && options.IsSerializerEnabled("msgpack"))
+        if (registerTypes && !options.SchemaMismatch && options.IsSerializerEnabled("msgpack"))
         {
             serializers.Add(new MessagePackRuntimeSerializer<TWrite>());
         }

@@ -31,11 +31,17 @@ The writer is sending a native-mode payload. Make sure every peer writes the xla
 
 ## `Type ... is not registered.`
 
-Fory does not know how to serialize or deserialize this type. Fix it by:
+Fory does not know how to serialize or deserialize this type, or a dynamic read received an unbound type. Fix it by:
 
 1. Running code generation if you haven't: `dart run build_runner build`
-2. Calling the generated `register` function (or `registerSerializer`) for the type **before** calling `serialize` or `deserialize`.
-3. Registering **all** types that appear in a message, not just the root type. For example, if `Order` contains an `Address`, register both.
+2. Binding the generated type onto `Fory` **before** the first root operation:
+   - For declared-type `deserialize<T>(bytes)` (including `List<T>`, `List<T?>`, `Set<T>`, `Map<String, T>`, `Map<int, T>`), call `<FileName>ForyModule.register(fory, MyType)` (cascades nested same-library generated structs/enums) or `<FileName>ForyModule.registerAll(fory)`, or `fory.registerSerializer(MyType, const MySerializer())` without `id:` or `name:`.
+   - For types declared in another library, bind them through that library's generated module too.
+3. Passing an explicit `id:` or `name:` if the type is read dynamically (`deserialize<Object?>`, `List<Object?>`, `Map<Object?, Object?>`, `@ForyField(dynamic: true)`, or an untyped cross-peer reader). Dynamic reads reject unbound payloads.
+
+## `Types and serializers must be registered before the first root serialization or deserialization operation.`
+
+Calling `register`, `registerAll`, or `registerSerializer` after the first `serialize`, `serializeTo`, `serializeBuiltin`, `serializeBuiltinTo`, `deserialize`, or `deserializeFrom` call throws `StateError`. Registration permanently freezes on the first root operation, even if that operation throws. Complete all module binding and custom serializer registration during setup, or create a new `Fory` instance when a different registry is needed.
 
 ## Generated part file is missing or stale
 
@@ -132,7 +138,7 @@ Symptoms: fields come back as default values or wrong types after a round trip t
 
 Checklist:
 
-1. Same registration identity on both sides (same numeric ID **or** same `name`).
+1. Matching declared target types on both sides—or, when using dynamic/untyped reads, the same registration identity (same numeric `id` **or** same `name`).
 2. Stable `@ForyField(id: ...)` assigned before the first payload was produced.
 3. Compatible numeric widths — use `@ForyField(type: Int32Type())` in Dart when the peer field is `int` (Java), `int32` (Go), or `int` (C#).
 4. `Timestamp` / `LocalDate` instead of raw `DateTime` for date/time fields.

@@ -25,11 +25,18 @@ schema evolution behavior.
 
 ## Type Identity
 
-Structs and enums can use a numeric ID or a name. Pick one identity strategy for a type and use it
-consistently in every implementation that reads or writes the payload.
+Omit `typeId` and `typeName` for declared-type serialization without `fory.register(...)`.
+Add a numeric ID or a name when the schema is used in dynamic `Type.any()` slots, untyped
+`fory.deserialize(bytes)` calls, or explicit registered wire contracts (and register that schema
+with `fory.register(...)` before first use):
 
 ```ts
 import { Type } from "@apache-fory/core";
+
+const unbound = Type.struct({
+  id: Type.int64(),
+  name: Type.string(),
+});
 
 const byId = Type.struct(
   { typeId: 1001 },
@@ -55,13 +62,10 @@ Use `.` inside `typeName` to add a namespace prefix.
 Call `setId(id)` on a field type to assign a stable numeric field identity:
 
 ```ts
-const userType = Type.struct(
-  { typeId: 1001 },
-  {
-    id: Type.int64().setId(0),
-    name: Type.string().setId(1),
-  },
-);
+const userType = Type.struct({
+  id: Type.int64().setId(0),
+  name: Type.string().setId(1),
+});
 ```
 
 Configured IDs must be unique within the struct schema and satisfy
@@ -73,7 +77,7 @@ not reuse them for different fields. Fields without an ID use their names.
 Decorators keep the schema next to a TypeScript class declaration:
 
 ```ts
-@Type.struct({ typeName: "example.user" })
+@Type.struct()
 class User {
   @Type.int64()
   id!: bigint;
@@ -83,7 +87,10 @@ class User {
 }
 ```
 
-The decorator metadata is equivalent to the builder metadata registered with `fory.register(...)`.
+Pass `@Type.struct()` without arguments for declared-type serialization without `fory.register(User)`
+(using `fory.deserialize(bytes, User)`). Pass `{ typeId }` or `{ typeName }` and call
+`fory.register(User)` when using `User` in dynamic `Type.any()` or untyped `fory.deserialize(bytes)`
+paths.
 
 ## Field Types
 

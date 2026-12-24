@@ -37,9 +37,21 @@ only values. Use [Row Format](../row-format/index.md) for trusted analytical row
 ## Fory instances and registration
 
 A Fory instance owns its mode, schema behavior, reference settings, registered types, custom
-serializers, and read limits. Configure and register the instance before its first root
-serialization or deserialization operation, then reuse it. Registration is frozen after the first
-root operation so the same instance always resolves a type in the same way.
+serializers, and read limits. You can serialize and deserialize concrete declared target types
+immediately without registering them while keeping strict security defaults enabled
+(`requireClassRegistration(true)` in Java, `strict=True` in Python).
+
+Register types explicitly only when you need:
+
+- polymorphic fields or heterogeneous collections (`Object`, `Any`, interfaces, abstract classes,
+  trait objects, or protocol existentials);
+- untyped or dynamic root deserialization (calling `deserialize` without a target type);
+- custom or extension serializers bound on a `Fory` instance; or
+- special non-data native classes under strict mode, or AOT targets such as GraalVM Native Image.
+
+Configure and perform any needed registration before the instance's first root serialization or
+deserialization operation, then reuse the instance. Starting the first root operation permanently
+freezes registration so the instance always resolves types consistently.
 
 Thread-safety differs by Fory implementation. Some implementations provide a thread-safe wrapper or pool; others use
 one instance per thread or task. Follow the selected language guide instead of sharing an ordinary
@@ -47,19 +59,31 @@ instance without checking its concurrency contract.
 
 ## Types and type identity
 
-Built-in types have identities owned by Fory. Application structs, classes, enums, unions, and
-extension types use a registered numeric ID or name. Type identity answers _which serializer and
-model should read this value_; a field schema describes _what data that model contains_.
+Built-in types have identities owned by Fory. For application structs, classes, enums, unions, and
+extension types, Fory supports both unbound declared-type serialization and explicitly registered
+identities:
 
-A statically known field can use its declared type directly. A dynamic field also carries the
-concrete type needed for interfaces, abstract classes, trait objects, broad object types,
-or heterogeneous values. Dynamic typing is more flexible but requires every possible concrete type
-to be registered and supported by the selected mode.
+- **Declared target types (default)**: When the reader provides the expected target type—at the
+  root deserialization call or through statically declared struct fields, container/map element
+  types, or union cases—application models serialize and deserialize directly without a wire ID or
+  name.
+- **Registered identities (numeric ID or name)**: When the wire payload itself must identify the
+  concrete type (polymorphic positions, untyped root reads, or explicit wire contracts), register
+  each concrete type with a numeric ID or namespace and type name.
 
-In xlang mode, peers must coordinate the same portable type identity and mapping. Native mode may
-use implementation-specific identities and language-specific types. See
-[Xlang Serialization](xlang.md) for the portable rules and each language's Type Registration page
-for its exact API.
+Type identity answers _which serializer and model should read this value_; a field schema describes
+_what data that model contains_. Under a declared static target type, unregistered, ID-registered,
+and name-registered peers interoperate cleanly.
+
+A statically known field uses its declared type directly. A dynamic field also carries the concrete
+type needed for interfaces, abstract classes, trait objects, broad object types, or heterogeneous
+values. Dynamic typing requires every possible concrete type to be registered and supported by the
+selected mode.
+
+In xlang mode, peers only need to coordinate matching numeric IDs or names for dynamic, polymorphic,
+or untyped positions. Native mode may use implementation-specific identities and language-specific
+types. See [Xlang Serialization](xlang.md) for the portable rules and each language's Type
+Registration page for its exact API.
 
 ## Schemas and evolution
 
@@ -67,9 +91,10 @@ A schema describes the fields and nested types of a structured value. Compatible
 metadata that lets a reader handle supported additions, removals, reordering, and type adaptations.
 Use it when readers and writers may deploy independently.
 
-Same-schema mode assumes both sides use the same type identity, fields, nested types, nullability,
-and reference metadata. It reduces metadata and payload size, but a schema mismatch is an error.
-Use it only when one release process keeps every reader and writer aligned.
+Same-schema mode assumes both sides use the same fields, nested types, nullability, and reference
+metadata (plus matching type identities for dynamic or polymorphic positions). It reduces metadata
+and payload size, but a schema mismatch is an error. Use it only when one release process keeps
+every reader and writer aligned.
 
 Field IDs or names should remain stable after a contract is published. Renaming or reusing an
 identity can turn an intended evolution into a different field or type.
@@ -96,8 +121,9 @@ metadata, so use the language-specific References or Basic Serialization page fo
 
 ## Polymorphism
 
-Polymorphism stores the concrete type of a value whose declared position is broader. The reader
-must know and accept that concrete type, and the type must be representable in the selected mode.
+Polymorphism stores the concrete type of a value whose declared position is broader. Every concrete
+alternative must be registered (with a matching numeric ID or name across xlang peers) before the
+first root operation, and the type must be representable in the selected mode.
 
 Host-language inheritance alone does not create a portable contract. For cross-language data,
 model only alternatives that have xlang mappings on every peer. For data within one Fory
@@ -107,9 +133,9 @@ behavior.
 ## Custom serializers
 
 Use a custom serializer when a type needs a representation that built-in schema inference cannot
-provide. Registration connects the custom serializer to the application type. A custom serializer
-must follow the selected mode's rules: xlang serializers need a portable representation, while
-native serializers may use language-specific data and hooks.
+provide. Register the custom serializer on the `Fory` instance before the first root operation. A
+custom serializer must follow the selected mode's rules: xlang serializers need a portable
+representation, while native serializers may use language-specific data and hooks.
 
 Prefer built-in serializers and generated models when they already describe the type. They keep
 schema evolution, reference handling, and cross-language behavior easier to reason about.

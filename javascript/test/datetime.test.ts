@@ -24,7 +24,7 @@ import { BinaryWriter } from "../packages/core/lib/writer";
 
 function temporalBytes(typeId: number, writeBody: (writer: BinaryWriter) => void) {
   const writer = new BinaryWriter({});
-  writer.writeUint8(1);
+  writer.writeUint8(0x41);
   writer.writeInt8(-1);
   writer.writeUint8(typeId);
   writeBody(writer);
@@ -58,7 +58,7 @@ describe("datetime", () => {
     const value = new Date(1969, 11, 31);
 
     const encoded = fory.serialize(value, serializer);
-    expect(Array.from(encoded)).toEqual([0x01, 0xff, TypeId.DATE, 0x01]);
+    expect(Array.from(encoded)).toEqual([0x41, 0xff, TypeId.DATE, 0x01]);
     expect(fory.deserialize(encoded, serializer)).toEqual(value);
   });
 

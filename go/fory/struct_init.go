@@ -173,7 +173,7 @@ func (s *structSerializer) initFields(typeResolver *TypeResolver) error {
 			if cachedType.Kind() == reflect.Ptr {
 				cachedType = cachedType.Elem()
 			}
-			cachedTypeInfo = typeResolver.getTypeInfoByType(cachedType)
+			cachedTypeInfo, _ = typeResolver.getOrCreateTypeInfoByType(cachedType)
 		}
 
 		// Pre-compute DispatchId, with special handling for enum fields and pointer-to-numeric.
@@ -430,7 +430,7 @@ func (s *structSerializer) initFieldsFromTypeDef(typeResolver *TypeResolver) err
 			isPolymorphicField := def.typeSpec.TypeId() == UNKNOWN
 			defTypeId := def.typeSpec.TypeId()
 			internalDefTypeId := defTypeId
-			isEnumField := internalDefTypeId == ENUM
+			isEnumField := isEnumTypeId(internalDefTypeId)
 			if !isEnumField && fieldSerializer != nil {
 				_, isEnumField = fieldSerializer.(*enumSerializer)
 			}
@@ -478,6 +478,9 @@ func (s *structSerializer) initFieldsFromTypeDef(typeResolver *TypeResolver) err
 						baseType = localType.Elem()
 					}
 					fieldSerializer, _ = typeResolver.getSerializerByType(baseType, true)
+					if _, ok := fieldSerializer.(*enumSerializer); !ok {
+						fieldSerializer = &enumSerializer{type_: baseType, typeID: uint32(ENUM)}
+					}
 				}
 			} else if typeLookupFailed && isStructLikeField {
 				localKind := localType.Kind()
@@ -585,7 +588,12 @@ func (s *structSerializer) initFieldsFromTypeDef(typeResolver *TypeResolver) err
 			} else if defTypeId == LIST && localFieldSpec != nil &&
 				isPrimitiveArrayType(localFieldSpec.Type.TypeID) {
 				shouldRead = false
-			} else if !refTrackedScalarSchemaMismatch && !typeLookupFailed && typesCompatible(localType, remoteType) && (!scalarPair || scalarExactSchema) {
+			} else if !refTrackedScalarSchemaMismatch && !typeLookupFailed &&
+				(typesCompatible(localType, remoteType) ||
+					(scalarExactSchema &&
+						compatibleScalarValueType(localType).Kind() == compatibleScalarValueType(remoteType).Kind() &&
+						compatibleScalarTargetMatches(localFieldSpec.Type.TypeId(), compatibleScalarValueType(localType)))) &&
+				(!scalarPair || scalarExactSchema) {
 				shouldRead = true
 				fieldType = localType
 			}
@@ -626,6 +634,9 @@ func (s *structSerializer) initFieldsFromTypeDef(typeResolver *TypeResolver) err
 				if isEnumField && localType.Kind() == reflect.Ptr {
 					baseType := localType.Elem()
 					fieldSerializer, _ = typeResolver.getSerializerByType(baseType, true)
+					if _, ok := fieldSerializer.(*enumSerializer); !ok {
+						fieldSerializer = &enumSerializer{type_: baseType, typeID: uint32(ENUM)}
+					}
 					if DebugOutputEnabled {
 						fmt.Printf("[fory-debug] pointer enum field %s: localType=%v baseType=%v serializer=%T\n",
 							def.name, localType, baseType, fieldSerializer)
@@ -715,7 +726,7 @@ func (s *structSerializer) initFieldsFromTypeDef(typeResolver *TypeResolver) err
 			if cachedType.Kind() == reflect.Ptr {
 				cachedType = cachedType.Elem()
 			}
-			cachedTypeInfo = typeResolver.getTypeInfoByType(cachedType)
+			cachedTypeInfo, _ = typeResolver.getOrCreateTypeInfoByType(cachedType)
 		}
 
 		var dispatchId DispatchId
@@ -984,13 +995,7 @@ func primitiveArrayElementTypeID(arrayTypeID TypeId) (TypeId, bool) {
 }
 
 func typeIdEqualForDiff(remoteTypeId TypeId, localTypeId TypeId) bool {
-	if remoteTypeId == localTypeId {
-		return true
-	}
-	if remoteTypeId == UNION && (localTypeId == TYPED_UNION || localTypeId == NAMED_UNION) {
-		return true
-	}
-	if localTypeId == UNION && (remoteTypeId == TYPED_UNION || remoteTypeId == NAMED_UNION) {
+	if stripUserTypeIdentity(remoteTypeId) == stripUserTypeIdentity(localTypeId) {
 		return true
 	}
 	// bytes and array<uint8> share a byte payload shape and can be assigned in compatible mode.
@@ -1021,13 +1026,8 @@ func (s *structSerializer) computeHash() int32 {
 					typeId = UNKNOWN
 				}
 			}
-			// Unions use UNION type ID in fingerprints, regardless of typed/named variants.
-			if typeId == TYPED_UNION || typeId == NAMED_UNION || typeId == UNION {
-				typeId = UNION
-			}
-			// For user-defined types (struct, ext types), use UNKNOWN in fingerprint
-			// This matches Java's behavior where user-defined types return UNKNOWN
-			// to ensure consistent fingerprint computation across languages
+			// All user-defined types (enum, struct, ext, union) map to UNKNOWN in fingerprints
+			// so registered and unregistered schemas produce identical fingerprints across languages.
 			if isUserDefinedType(typeId) {
 				typeId = UNKNOWN
 			}

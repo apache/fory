@@ -42,22 +42,38 @@ dependencies {
 }
 ```
 
-Register target classes with the Kotlin `register<T>` extension:
+Deserialize `@ForyStruct` models directly with the Kotlin `deserialize<T>`
+extension—Fory auto-discovers the generated `<Target>_ForySerializer` from the
+target class even without registration:
 
 ```kotlin
 import org.apache.fory.kotlin.ForyKotlin
-import org.apache.fory.kotlin.register
+import org.apache.fory.kotlin.deserialize
 
 val fory = ForyKotlin.builder()
   .withXlang(true)
-  .requireClassRegistration(true)
   .build()
+
+val bytes = fory.serialize(user)
+val decoded = fory.deserialize<User>(bytes)
+```
+
+Register target classes with `fory.register<T>(...)` when using polymorphic
+fields (`Any`, interfaces, sealed/abstract types), untyped `fory.deserialize(bytes)`,
+or explicit ID/name wire contracts:
+
+```kotlin
+import org.apache.fory.kotlin.register
 
 fory.register<User>("example.User")
 ```
 
+For `@ForyUnion` sealed classes, register the union through
+`KotlinSerializers.registerUnion(...)` so the union serializer and case runtime
+aliases are installed.
+
 Application code should not reference generated serializer classes directly.
-The runtime resolves generated serializers from the registered target class.
+The runtime resolves generated serializers from the target class.
 
 ## Scope
 

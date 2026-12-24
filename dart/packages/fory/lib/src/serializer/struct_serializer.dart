@@ -129,6 +129,29 @@ final class StructSerializer extends Serializer<Object?> {
   }
 
   @pragma('vm:never-inline')
+  bool isIsomorphicRemoteTypeDef(TypeDef remoteTypeDef) {
+    final localFields = _typeDef.fields;
+    final remoteFields = remoteTypeDef.fields;
+    if (localFields.length != remoteFields.length) {
+      return false;
+    }
+    for (var i = 0; i < localFields.length; i += 1) {
+      final local = localFields[i];
+      final remote = remoteFields[i];
+      if (local.id != remote.id) {
+        return false;
+      }
+      if (local.id < 0 && local.identifier != remote.identifier) {
+        return false;
+      }
+      if (!_sameFieldType(local.fieldType, remote.fieldType)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  @pragma('vm:never-inline')
   void validateCompatibleTypeInfo(TypeInfo resolved) {
     if (resolved.remoteTypeDef != null) {
       _compatibleReadLayoutForResolved(resolved);
@@ -392,12 +415,13 @@ bool _hasUnsupportedListArrayMismatch(
 
 bool _isStructTypeId(int typeId) =>
     typeId == TypeIds.struct ||
-    typeId == TypeIds.compatibleStruct ||
+    typeId == TypeIds.typedStruct ||
     typeId == TypeIds.namedStruct ||
-    typeId == TypeIds.namedCompatibleStruct;
+    typeId == TypeIds.compatibleStruct;
 
 bool _isCustomUserTypeId(int typeId) =>
     typeId == TypeIds.ext ||
+    typeId == TypeIds.typedExt ||
     typeId == TypeIds.namedExt ||
     typeId == TypeIds.union ||
     typeId == TypeIds.typedUnion ||

@@ -30,8 +30,8 @@ import Fory from "@apache-fory/core";
 const fory = new Fory();
 ```
 
-Create one `Fory` instance per application area and reuse it. Registration generates and caches
-serializer code for each schema.
+Create one `Fory` instance per application area and reuse it. Fory generates and caches
+serializer code per schema on the instance.
 
 ## Constructor Options
 
@@ -81,8 +81,7 @@ Global reference tracking must be enabled before field-level reference metadata 
 const fory = new Fory({ ref: true });
 ```
 
-Then mark reference-tracked fields in the schema, for example with
-`Type.struct("example.node").setTrackingRef(true)`. See [References](references.md) and
+Then mark reference-tracked fields in the schema with `.setTrackingRef(true)`. See [References](references.md) and
 [Schema Metadata](schema-metadata.md).
 
 ## Compatible Schema Evolution

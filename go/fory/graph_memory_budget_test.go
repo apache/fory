@@ -387,7 +387,7 @@ func TestGraphBudgetFixedArray(t *testing.T) {
 
 func TestGraphBudgetByteChecks(t *testing.T) {
 	buf := NewByteBuffer(nil)
-	buf.WriteByte_(XLangFlag)
+	buf.WriteByte_(ProtocolVersion2Flag | XLangFlag)
 	buf.WriteInt8(NotNullValueFlag)
 	buf.WriteUint8(uint8(LIST))
 	buf.WriteLength(1024)
@@ -400,7 +400,7 @@ func TestGraphBudgetByteChecks(t *testing.T) {
 	require.Contains(t, err.Error(), "buffer out of bound")
 
 	buf = NewByteBuffer(nil)
-	buf.WriteByte_(XLangFlag)
+	buf.WriteByte_(ProtocolVersion2Flag | XLangFlag)
 	buf.WriteInt8(NotNullValueFlag)
 	buf.WriteUint8(uint8(INT32_ARRAY))
 	buf.WriteLength(4096)

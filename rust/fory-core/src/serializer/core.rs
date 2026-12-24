@@ -136,6 +136,9 @@ pub trait Serializer: Sized + 'static {
     #[doc(hidden)]
     #[inline(always)]
     fn write_type_info(context: &mut WriteContext) -> Result<(), Error> {
+        if !Self::IS_WRAPPER && Self::static_type_id() == TypeId::EXT {
+            return context.write_ext_type_info::<Self>();
+        }
         context.write_provider_type_info(
             Self::static_type_id() as u32,
             std::any::TypeId::of::<Self>(),
@@ -148,10 +151,27 @@ pub trait Serializer: Sized + 'static {
     fn read_type_info(context: &mut ReadContext) -> Result<(), Error> {
         if Self::IS_POLYMORPHIC {
             context.read_any_type_info()?;
+        } else if !Self::IS_WRAPPER && Self::static_type_id() == TypeId::EXT {
+            context.read_ext_type_info_for::<Self>()?;
         } else {
             context.read_type_info_for(Self::metadata_target_type_id())?;
         }
         Ok(())
+    }
+
+    /// Read wire type metadata for a homogeneous collection/map/array group or compatible field.
+    ///
+    /// Returns `Ok(None)` when the body can be decoded directly via `read_data` (built-ins,
+    /// non-compatible mode, L0 local hash hit, or L2 isomorphic promotion). Returns
+    /// `Ok(Some(type_info))` when body reads must use `read_with_type_info`.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn read_group_type_info(context: &mut ReadContext) -> Result<Option<Rc<TypeInfo>>, Error> {
+        if Self::IS_POLYMORPHIC {
+            return context.read_any_type_info().map(Some);
+        }
+        Self::read_type_info(context)?;
+        Ok(None)
     }
 
     /// Read directly into the final owner for sync dynamic carriers.
@@ -192,6 +212,11 @@ pub trait Serializer: Sized + 'static {
     #[doc(hidden)]
     const REQUIRES_SCOPED_ACCESS: bool = false;
 
+    /// Whether a structural serializer evolves schema in compatible mode.
+    /// `#[fory(evolving = false)]` overrides this to `false`.
+    #[doc(hidden)]
+    const IS_EVOLVING: bool = true;
+
     /// Return the concrete registered owner represented by this serializer's wire metadata.
     #[doc(hidden)]
     #[inline(always)]
@@ -228,17 +253,7 @@ pub trait Serializer: Sized + 'static {
 pub(super) fn read_value_type_info<S: Serializer, const ALLOW_STRUCTURAL_META: bool>(
     context: &mut ReadContext,
 ) -> Result<Option<Rc<TypeInfo>>, Error> {
-    // Static built-in carrier headers are compact type IDs, not registered
-    // serializers. Compatible metadata and native polymorphic collection/map
-    // groups require a retained TypeInfo for their body reads; native static
-    // serializers keep their direct validated path.
-    if (context.is_compatible() || S::IS_POLYMORPHIC)
-        && !type_id::is_internal_type(S::static_type_id() as u32)
-    {
-        return read_group_type_info::<S, ALLOW_STRUCTURAL_META>(context).map(Some);
-    }
-    S::read_type_info(context)?;
-    Ok(None)
+    S::read_group_type_info(context)
 }
 
 #[inline(always)]
@@ -250,15 +265,14 @@ fn group_allows_structural<const ALLOW_STRUCTURAL_META: bool>(static_type_id: Ty
 pub(super) fn read_group_type_info<S: Serializer, const ALLOW_STRUCTURAL_META: bool>(
     context: &mut ReadContext,
 ) -> Result<Rc<TypeInfo>, Error> {
-    // Polymorphic serializers select the wire owner dynamically. Only Struct-compatible
-    // mapping may retain an unregistered remote schema for structural remapping; enums and
-    // extensions must bind their declared concrete owner before cache publication.
+    // Used by tuple deserialization when reading a homogeneous wire list into heterogeneous
+    // tuple positions, so every subsequent tuple element must validate against the single wire
+    // TypeInfo header.
     let static_type_id = S::static_type_id();
     if S::IS_POLYMORPHIC {
-        context.read_any_type_info()
-    } else if group_allows_structural::<ALLOW_STRUCTURAL_META>(static_type_id) {
-        context.read_struct_type_info_for(S::metadata_target_type_id())
-    } else if type_id::is_internal_type(static_type_id as u32) && static_type_id != TypeId::UNION {
+        return context.read_any_type_info();
+    }
+    if type_id::is_internal_type(static_type_id as u32) {
         let type_info = context.read_any_type_info()?;
         if type_info.get_type_id() != static_type_id {
             return Err(Error::type_mismatch(
@@ -266,10 +280,83 @@ pub(super) fn read_group_type_info<S: Serializer, const ALLOW_STRUCTURAL_META: b
                 type_info.get_type_id() as u32,
             ));
         }
-        Ok(type_info)
-    } else {
-        context.read_type_info_for(S::metadata_target_type_id())
+        return Ok(type_info);
     }
+    if context
+        .get_type_resolver()
+        .get_registered_target_type_info(&S::metadata_target_type_id())
+        .is_some()
+    {
+        if group_allows_structural::<ALLOW_STRUCTURAL_META>(static_type_id) {
+            return context.read_struct_type_info_for(S::metadata_target_type_id());
+        }
+        return context.read_type_info_for(S::metadata_target_type_id());
+    }
+    read_unregistered_group_type_info::<S>(context)
+}
+
+#[inline(never)]
+fn read_unregistered_group_type_info<S: Serializer>(
+    context: &mut ReadContext,
+) -> Result<Rc<TypeInfo>, Error> {
+    let static_type_id = S::static_type_id();
+    let wire_type_id = context.reader.read_u8()? as u32;
+    if wire_type_id == type_id::COMPATIBLE_STRUCT {
+        if !type_id::is_struct_type_id(static_type_id as u32) {
+            return Err(Error::type_mismatch(static_type_id as u32, wire_type_id));
+        }
+        return context.read_type_meta();
+    }
+    if type_id::is_named_type_id(wire_type_id) {
+        if context.is_share_meta() {
+            return context.read_type_meta();
+        }
+        let namespace = context.read_meta_string()?.to_owned();
+        let type_name = context.read_meta_string()?.to_owned();
+        if let Some(resolved) = context
+            .get_type_resolver()
+            .get_type_info_by_name(&namespace.original, &type_name.original)
+        {
+            return Ok(resolved);
+        }
+        let meta = crate::meta::TypeMeta::new(
+            wire_type_id,
+            u32::MAX,
+            namespace,
+            type_name,
+            true,
+            Vec::new(),
+        )?;
+        return Ok(Rc::new(TypeInfo::from_remote_meta(
+            Rc::new(meta),
+            None,
+            Some(wire_type_id),
+            None,
+        )));
+    }
+    if type_id::needs_user_type_id(wire_type_id) {
+        let user_type_id = context.reader.read_var_u32()?;
+        if let Some(resolved) = context
+            .get_type_resolver()
+            .get_user_type_info_by_id(user_type_id)
+        {
+            return Ok(resolved);
+        }
+    }
+    let meta = crate::meta::TypeMeta::new(
+        type_id::strip_user_type_identity(wire_type_id),
+        u32::MAX,
+        crate::meta::MetaString::get_empty().clone(),
+        crate::meta::MetaString::get_empty().clone(),
+        false,
+        Vec::new(),
+    )?;
+    Ok(Rc::new(TypeInfo::from_remote_meta(
+        Rc::new(meta),
+        None,
+        Some(type_id::strip_user_type_identity(wire_type_id)),
+        None,
+    )))
 }
 
 #[inline(always)]
@@ -280,8 +367,9 @@ pub(super) fn check_group_type_info<S: Serializer, const ALLOW_STRUCTURAL_META: 
     if S::IS_POLYMORPHIC {
         return Ok(());
     }
-    if group_allows_structural::<ALLOW_STRUCTURAL_META>(static_type_id) {
-        if !type_id::is_struct_type_id(type_info.get_type_meta_ref().get_type_id()) {
+    if type_id::is_struct_type_id(static_type_id as u32) {
+        let wire_tid = type_info.get_type_id() as u32;
+        if !type_id::is_struct_type_id(wire_tid) {
             return Err(Error::type_error(
                 "resolved TypeInfo is not structural metadata",
             ));
@@ -294,7 +382,7 @@ pub(super) fn check_group_type_info<S: Serializer, const ALLOW_STRUCTURAL_META: 
             "resolved TypeInfo target does not match declared target",
         ));
     }
-    if type_id::is_internal_type(static_type_id as u32) && static_type_id != TypeId::UNION {
+    if type_id::is_internal_type(static_type_id as u32) {
         if type_info.get_type_id() != static_type_id {
             return Err(Error::type_mismatch(
                 static_type_id as u32,
@@ -303,12 +391,19 @@ pub(super) fn check_group_type_info<S: Serializer, const ALLOW_STRUCTURAL_META: 
         }
         return Ok(());
     }
-    if type_info.get_harness().target_type_id() != Some(S::metadata_target_type_id()) {
-        return Err(Error::type_error(
-            "resolved TypeInfo target does not match declared target",
-        ));
+    let resolved_target = type_info.get_harness().target_type_id();
+    if resolved_target == Some(S::metadata_target_type_id()) {
+        return Ok(());
     }
-    Ok(())
+    if resolved_target.is_none()
+        && type_id::strip_user_type_identity(type_info.get_type_id() as u32)
+            == type_id::strip_user_type_identity(static_type_id as u32)
+    {
+        return Ok(());
+    }
+    Err(Error::type_error(
+        "resolved TypeInfo target does not match declared target",
+    ))
 }
 
 /// Schema metadata and compatible reads for derive-generated serializers.

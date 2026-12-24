@@ -80,16 +80,9 @@ class Person {
 void main() {
   final fory = Fory();
 
-  PersonForyModule.register(
-    fory,
-    Color,
-    name: 'example.Color',
-  );
-  PersonForyModule.register(
-    fory,
-    Person,
-    name: 'example.Person',
-  );
+  // Bind Person (automatically cascades nested same-library types such as Color).
+  // No wire id: or name: is required for declared-type deserialize<Person>(bytes).
+  PersonForyModule.register(fory, Person);
 
   final person = Person()
     ..name = 'Ada'
@@ -156,18 +149,17 @@ The declaration is schema-only.
 Use `@ForyField(ignore: true)` for declaration-only storage that should count
 toward the graph-memory budget without being serialized.
 
-Register and serialize the target:
+Bind and serialize the target:
 
 ```dart
-ExternalSerializersForyModule.register(
-  fory,
-  third_party.User,
-  name: 'example.User',
-);
+ExternalSerializersForyModule.register(fory, third_party.User);
 
 final bytes = fory.serialize(user);
 final decoded = fory.deserialize<third_party.User>(bytes);
 ```
+
+Pass `id:` or `name:` only if `third_party.User` appears in dynamic `Object?`
+payloads, polymorphic fields, or untyped cross-peer deserialization.
 
 Fields and nested `List`, `Set`, and `Map` values use the same target
 registration. Select a public named generative constructor with
@@ -179,35 +171,54 @@ hierarchy automatically. Neither `exposePrivateFields` nor
 
 ## Type Registration
 
-Generated types register through the generated Fory module. The module
-class is named `<FileName>ForyModule` based on the source file that contains the
-annotated types.
+Because Dart and Flutter AOT do not support runtime reflection (`dart:mirrors`),
+bind generated types onto a `Fory` instance through the generated module
+(`<FileName>ForyModule`) before the first root operation.
+
+For declared-type serialization (`deserialize<T>(bytes)` and typed root
+containers `List<T>`, `List<T?>`, `Set<T>`, `Map<String, T>`, `Map<int, T>`),
+omit both `id:` and `name:`:
 
 ```dart
+// Bind one type and cascade nested same-library generated structs and enums:
+PersonForyModule.register(fory, Person);
+
+// Or bind every generated type in the library:
+PersonForyModule.registerAll(fory);
+```
+
+Provide a wire identity (`id:` or `name:`, not both) only when a type is used
+dynamically:
+
+- Dynamic `Object?` roots, fields, or collections (`deserialize<Object?>(bytes)`,
+  `List<Object?>`, `Map<Object?, Object?>`)
+- Polymorphic fields (`@ForyField(dynamic: true)`)
+- Root containers outside the five built-in typed root shapes when elements are
+  read dynamically
+- Cross-peer dynamic or untyped deserialization
+
+```dart
+// Numeric wire ID
 PersonForyModule.register(fory, Person, id: 100);
+
+// Or named wire identity (use `.` for a namespace prefix)
+PersonForyModule.register(fory, Person, name: 'example.Person');
 ```
 
-Or use named registration:
+Registration modes (do not combine `id:` and `name:`):
 
-```dart
-PersonForyModule.register(
-  fory,
-  Person,
-  name: 'example.Person',
-);
-```
+- omit both `id:` and `name:` for unbound declared-type binding (default)
+- `id: ...` for numeric wire identity
+- `name: ...` for name-based wire identity
 
-Exactly one registration mode is required:
+Typed `deserialize<T>(bytes)` reads interoperate asymmetrically between
+registered and unregistered peers. When using explicit wire identities for
+dynamic or untyped reads, keep the same `id` or `name` on every peer.
 
-- `id: ...`
-- `name: ...`
-
-Use `.` inside `name` to add a namespace prefix, for example `example.Person`.
-
-Keep the same registration identity on every peer that exchanges the type.
 Finish all generated and custom serializer registration before the first root
-read or write. A `Fory` instance permanently rejects registration after that
-point; create a new instance for a different registry.
+read or write. A `Fory` instance permanently freezes registration on the first
+root operation (even if that operation fails); create a new instance for a
+different registry.
 
 ## Configuration
 
@@ -308,11 +319,8 @@ final class PersonSerializer extends Serializer<Person> {
 
 void main() {
   final fory = Fory();
-  fory.registerSerializer(
-    Person,
-    const PersonSerializer(),
-    name: 'example.Person',
-  );
+  // Omit id:/name: for declared-type serialization, or pass id:/name: for dynamic use.
+  fory.registerSerializer(Person, const PersonSerializer());
 
   final bytes = fory.serialize(Person('Ada', 36));
   final roundTrip = fory.deserialize<Person>(bytes);
@@ -391,9 +399,11 @@ The main exported API includes:
 ## Cross-Language Notes
 
 - Fory Dart only supports xlang payloads.
-- Register user-defined types before serialization or deserialization.
-- Keep numeric IDs or `name` mappings consistent across
-  languages.
+- Bind generated types (via `<FileName>ForyModule.register` / `registerAll`) or
+  custom serializers before the first root operation.
+- Omit `id:` and `name:` when both peers serialize and deserialize with concrete
+  declared types; use matching `id:` or `name:` across peers whenever any peer
+  deserializes dynamically or without a declared target type.
 - Use Dart `int` plus `@ForyField(type: ...)` for 8/16/32-bit integer fields,
   Dart `double` plus `Float16Type` or `Bfloat16Type` for 16-bit
   floating-point fields, and `Int64` / `Uint64` when full-range 64-bit values

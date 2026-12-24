@@ -51,6 +51,21 @@ template <>
 struct Serializer<MyExt> {
   // Declare as extension type for custom serialization
   static constexpr TypeId type_id = TypeId::EXT;
+  // Set true when read_data always consumes at least one input byte
+  static constexpr bool read_data_always_advances = true;
+
+  // Write extension type info (supports both registered and unregistered targets)
+  static void write_type_info(WriteContext &ctx) {
+    auto result = ctx.write_ext_type_info<MyExt>();
+    if (!result.ok()) {
+      ctx.set_error(std::move(result).error());
+    }
+  }
+
+  // Read and validate extension type info for concrete target MyExt
+  static void read_type_info(ReadContext &ctx) {
+    ctx.read_ext_type_info_for<MyExt>(ctx.error());
+  }
 
   // Main write method - handles null checking and type info
   static void write(const MyExt &value, WriteContext &ctx, RefMode ref_mode,
@@ -58,11 +73,8 @@ struct Serializer<MyExt> {
     (void)has_generics;
     write_not_null_ref_flag(ctx, ref_mode);
     if (write_type) {
-      auto result = ctx.write_any_type_info(
-          static_cast<uint32_t>(TypeId::UNKNOWN),
-          std::type_index(typeid(MyExt)));
-      if (!result.ok()) {
-        ctx.set_error(std::move(result).error());
+      write_type_info(ctx);
+      if (ctx.has_error()) {
         return;
       }
     }
@@ -88,12 +100,8 @@ struct Serializer<MyExt> {
       return MyExt{};
     }
     if (read_type) {
-      const TypeInfo *type_info = ctx.read_any_type_info(ctx.error());
+      read_type_info(ctx);
       if (ctx.has_error()) {
-        return MyExt{};
-      }
-      if (!type_info) {
-        ctx.set_error(Error::type_error("TypeInfo for MyExt not found"));
         return MyExt{};
       }
     }
@@ -129,42 +137,45 @@ struct Serializer<MyExt> {
 
 A custom serializer must implement these static methods:
 
-| Method                | Purpose                                         |
-| --------------------- | ----------------------------------------------- |
-| `write`               | Main serialization entry point with type info   |
-| `write_data`          | Serialize data only (no type info)              |
-| `write_data_generic`  | Serialize data with generics support            |
-| `read`                | Main deserialization entry point with type info |
-| `read_data`           | Deserialize data only (no type info)            |
-| `read_data_generic`   | Deserialize data with generics support          |
-| `read_with_type_info` | Deserialize with pre-resolved TypeInfo          |
+| Method                | Purpose                                                                        |
+| --------------------- | ------------------------------------------------------------------------------ |
+| `write_type_info`     | Write extension wire type info via `write_ext_type_info<T>()`                  |
+| `read_type_info`      | Validate extension wire type info via `read_ext_type_info_for<T>(ctx.error())` |
+| `write`               | Main serialization entry point with type info                                  |
+| `write_data`          | Serialize data only (no type info)                                             |
+| `write_data_generic`  | Serialize data with generics support                                           |
+| `read`                | Main deserialization entry point with type info                                |
+| `read_data`           | Deserialize data only (no type info)                                           |
+| `read_data_generic`   | Deserialize data with generics support                                         |
+| `read_with_type_info` | Deserialize with pre-resolved TypeInfo                                         |
 
-The `type_id` constant should be set to `TypeId::EXT` for custom extension types.
+The `type_id` constant should be set to `TypeId::EXT` for custom extension types. Using `ctx.write_ext_type_info<T>()` and `ctx.read_ext_type_info_for<T>(ctx.error())` enables unregistered serialization and deserialization for concrete declared targets while also supporting registered wire IDs and names.
 
 ## Registering Custom Serializers
 
-Register your custom serializer with Fory before use:
+Custom `EXT` serializers that use `ctx.write_ext_type_info<T>()` and `ctx.read_ext_type_info_for<T>(ctx.error())` work **without registration** for concrete declared targets (`fory.serialize(val)` / `fory.deserialize<MyExt>(bytes)`), including as struct fields and inside containers.
+
+Register your custom serializer before the first root `serialize` or `deserialize` call when the type must be resolved dynamically—for example, inside `std::any` (along with `register_any_type<MyExt>(fory.type_resolver())`), when a cross-language peer reads without a declared target type, or when you want an explicit wire ID or name:
 
 ```cpp
 auto fory = Fory::builder().xlang(true).build();
 
-// Register with numeric type ID (must match across languages)
+// Register with numeric type ID (must match across dynamic peers)
 auto result = fory.register_extension_type<MyExt>(103);
 if (!result.ok()) {
   std::cerr << "Failed to register: " << result.error().to_string() << std::endl;
 }
 
-// Or register with type name for named type systems
-fory.register_extension_type<MyExt>("my_ext");
-
-// Or with a namespace prefix
-fory.register_extension_type<MyExt>("com.example.MyExt");
+// Or, on a separate Fory instance, register by name:
+// fory.register_extension_type<MyExt>("my_ext");
+// fory.register_extension_type<MyExt>("com.example.MyExt");
 ```
 
 ## Complete Example
 
 ```cpp
 #include "fory/serialization/fory.h"
+#include <cassert>
 #include <iostream>
 
 using namespace fory::serialization;
@@ -184,17 +195,26 @@ namespace serialization {
 template <>
 struct Serializer<CustomType> {
   static constexpr TypeId type_id = TypeId::EXT;
+  static constexpr bool read_data_always_advances = true;
+
+  static void write_type_info(WriteContext &ctx) {
+    auto result = ctx.write_ext_type_info<CustomType>();
+    if (!result.ok()) {
+      ctx.set_error(std::move(result).error());
+    }
+  }
+
+  static void read_type_info(ReadContext &ctx) {
+    ctx.read_ext_type_info_for<CustomType>(ctx.error());
+  }
 
   static void write(const CustomType &value, WriteContext &ctx,
                     RefMode ref_mode, bool write_type, bool has_generics = false) {
     (void)has_generics;
     write_not_null_ref_flag(ctx, ref_mode);
     if (write_type) {
-      auto result = ctx.write_any_type_info(
-          static_cast<uint32_t>(type_id),
-          std::type_index(typeid(CustomType)));
-      if (!result.ok()) {
-        ctx.set_error(std::move(result).error());
+      write_type_info(ctx);
+      if (ctx.has_error()) {
         return;
       }
     }
@@ -220,12 +240,8 @@ struct Serializer<CustomType> {
       return CustomType{};
     }
     if (read_type) {
-      const TypeInfo *type_info = ctx.read_any_type_info(ctx.error());
+      read_type_info(ctx);
       if (ctx.has_error()) {
-        return CustomType{};
-      }
-      if (!type_info) {
-        ctx.set_error(Error::type_error("TypeInfo for CustomType not found"));
         return CustomType{};
       }
     }
@@ -256,7 +272,6 @@ struct Serializer<CustomType> {
 
 int main() {
   auto fory = Fory::builder().xlang(true).build();
-  fory.register_extension_type<CustomType>(100);
 
   CustomType original{42, "test"};
 
@@ -360,7 +375,7 @@ static MyType read_data(ReadContext &ctx) {
 2. **Check errors after read operations** using `ctx.has_error()`
 3. **Return default values on error** to maintain consistent behavior
 4. **Delegate to built-in serializers** for standard types
-5. **Match type IDs across languages** for cross-language compatibility
+5. **Match type IDs or names across languages** when registering for dynamic or cross-language type resolution
 6. **Use `(void)param`** to suppress unused parameter warnings
 
 ## Related Topics

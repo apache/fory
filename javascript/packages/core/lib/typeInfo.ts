@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { ForyTypeInfoSymbol, TypeId } from "./type";
+import { ForyTypeInfoSymbol, TypeId, TypeIdentityKind } from "./type";
 import { BFloat16Array } from "./types/bfloat16";
 import { BoolArray } from "./types/boolArray";
 import { Float16Array } from "./types/float16";
@@ -112,6 +112,39 @@ interface TypeInfoOptions {
   scalarEncoding?: ScalarEncoding;
 }
 
+function isTypeInfoRecord(value: unknown): value is Record<string, TypeInfo> {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const values = Object.values(value);
+  return values.length > 0 && values.every((v) => v instanceof TypeInfo);
+}
+
+function isEnumNameInfoObject(
+  value: unknown,
+): value is { typeId?: number; namespace?: string; typeName?: string } {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const keys = Object.keys(value);
+  if (keys.length === 0) {
+    return true;
+  }
+  for (const key of keys) {
+    if (key !== "typeId" && key !== "namespace" && key !== "typeName") {
+      return false;
+    }
+  }
+  const obj = value as { typeId?: unknown; namespace?: unknown; typeName?: unknown };
+  if ("typeName" in obj || "namespace" in obj) {
+    return (
+      (obj.typeName === undefined || typeof obj.typeName === "string") &&
+      (obj.namespace === undefined || typeof obj.namespace === "string")
+    );
+  }
+  return typeof obj.typeId === "number";
+}
+
 /**
  * T is for type matching
  */
@@ -122,10 +155,12 @@ export class TypeInfo<T = unknown> extends ExtensibleFunction {
   namespace = "";
   typeName = "";
   userTypeId = -1;
+  identityKind: TypeIdentityKind = TypeIdentityKind.UNBOUND;
   evolving = true;
   options?: TypeInfoOptions;
   _typeId: number;
   nullable: boolean = false;
+  schemaOwner: TypeInfo;
 
   setNullable(v: boolean) {
     this.nullable = v;
@@ -181,10 +216,12 @@ export class TypeInfo<T = unknown> extends ExtensibleFunction {
       namespace: { writable: false, configurable: false },
       typeName: { writable: false, configurable: false },
       userTypeId: { writable: false, configurable: false },
+      identityKind: { writable: false, configurable: false },
       evolving: { writable: false, configurable: false },
       options: { writable: false, configurable: false },
       _typeId: { writable: false, configurable: false },
       nullable: { writable: false, configurable: false },
+      schemaOwner: { writable: false, configurable: false },
     });
     Object.freeze(this.options);
     if (this.options?.props) {
@@ -213,9 +250,13 @@ export class TypeInfo<T = unknown> extends ExtensibleFunction {
       if (!Number.isInteger(userTypeId) || userTypeId < 0 || userTypeId > 0xfffffffe) {
         throw new Error("userTypeId must be in range [0, 0xfffffffe]");
       }
+      this.identityKind = TypeIdentityKind.BY_ID;
+    } else if (TypeId.isNamedType(typeId)) {
+      this.identityKind = TypeIdentityKind.BY_NAME;
     }
     this._typeId = typeId;
     this.userTypeId = userTypeId;
+    this.schemaOwner = this;
   }
 
   clone() {
@@ -223,6 +264,7 @@ export class TypeInfo<T = unknown> extends ExtensibleFunction {
     result.named = this.named;
     result.namespace = this.namespace;
     result.typeName = this.typeName;
+    result.identityKind = this.identityKind;
     result.evolving = this.evolving;
     result.options = { ...this.options };
     result.dynamicTypeId = this.dynamicTypeId;
@@ -230,6 +272,7 @@ export class TypeInfo<T = unknown> extends ExtensibleFunction {
     result.trackingRef = this.trackingRef;
     result.id = this.id;
     result.dynamic = this.dynamic;
+    result.schemaOwner = this.schemaOwner;
     return result;
   }
 
@@ -238,7 +281,11 @@ export class TypeInfo<T = unknown> extends ExtensibleFunction {
   }
 
   isNamedType() {
-    return TypeId.isNamedType(this._typeId);
+    return this.identityKind === TypeIdentityKind.BY_NAME;
+  }
+
+  isRegistered() {
+    return this.identityKind !== TypeIdentityKind.UNBOUND;
   }
 
   static fromNonParam<T>(typeId: number) {
@@ -248,11 +295,12 @@ export class TypeInfo<T = unknown> extends ExtensibleFunction {
   }
 
   static fromExt<T = any>(
-    nameInfo:
+    nameInfo?:
       | {
           typeId?: number;
           namespace?: string;
           typeName?: string;
+          withConstructor?: boolean;
         }
       | string
       | number,
@@ -265,55 +313,70 @@ export class TypeInfo<T = unknown> extends ExtensibleFunction {
     let typeId: number | undefined;
     let namespace: string | undefined;
     let typeName: string | undefined;
+    let resolvedWithConstructor = withConstructor;
     if (typeof nameInfo === "string") {
       typeName = nameInfo;
     } else if (typeof nameInfo === "number") {
       typeId = nameInfo;
-    } else {
+    } else if (nameInfo !== undefined) {
       namespace = nameInfo.namespace;
       typeName = nameInfo.typeName;
       typeId = nameInfo.typeId;
+      if (nameInfo.withConstructor !== undefined) {
+        resolvedWithConstructor = nameInfo.withConstructor;
+      }
     }
-    if (typeId !== undefined && typeName !== undefined) {
+    if (typeId !== undefined && (typeName !== undefined || namespace !== undefined)) {
       throw new Error(`type name ${typeName} and id ${typeId} should not be set at the same time`);
     }
-    if (typeId === undefined && !typeName) {
-      throw new Error(`type name and type id should be set at least one`);
+    if (namespace !== undefined && !typeName) {
+      throw new Error("type name should include a non-empty type name");
     }
-    if (typeId === undefined) {
-      const resolved = resolveNameParts(namespace, typeName!);
+    let finalTypeId: number;
+    let userTypeId = -1;
+    let identityKind = TypeIdentityKind.UNBOUND;
+    if (typeId !== undefined) {
+      finalTypeId = TypeId.TYPED_EXT;
+      userTypeId = typeId;
+      identityKind = TypeIdentityKind.BY_ID;
+    } else if (typeName !== undefined) {
+      const resolved = resolveNameParts(namespace, typeName);
       namespace = resolved.namespace;
       typeName = resolved.typeName;
-    }
-    let finalTypeId = 0;
-    let userTypeId = -1;
-    if (typeId !== undefined) {
-      finalTypeId = TypeId.EXT;
-      userTypeId = typeId;
-    } else {
       finalTypeId = TypeId.NAMED_EXT;
+      identityKind = TypeIdentityKind.BY_NAME;
+    } else {
+      finalTypeId = TypeId.EXT;
     }
     const typeInfo = new TypeInfo<T>(finalTypeId, userTypeId);
+    typeInfo.identityKind = identityKind;
     typeInfo.options = {
-      withConstructor,
+      withConstructor: resolvedWithConstructor,
     };
     typeInfo.namespace = namespace || "";
-    typeInfo.typeName = typeId !== undefined ? "" : typeName!;
-    typeInfo.named = `${typeInfo.namespace}$${typeInfo.typeName}`;
+    typeInfo.typeName = identityKind === TypeIdentityKind.BY_NAME ? typeName! : "";
+    typeInfo.named =
+      identityKind === TypeIdentityKind.BY_NAME ? `${typeInfo.namespace}$${typeInfo.typeName}` : "";
     return typeInfo as TypeInfo<T>;
   }
 
   static fromStruct<T = any>(
-    nameInfo:
+    nameInfo?:
       | {
           typeId?: number;
           namespace?: string;
           typeName?: string;
           evolving?: boolean;
         }
+      | Record<string, TypeInfo>
       | string
       | number,
-    props?: Record<string, TypeInfo>,
+    propsOrOpts?:
+      | Record<string, TypeInfo>
+      | {
+          withConstructor?: boolean;
+          evolving?: boolean;
+        },
     {
       withConstructor = false,
     }: {
@@ -324,44 +387,73 @@ export class TypeInfo<T = unknown> extends ExtensibleFunction {
     let namespace: string | undefined;
     let typeName: string | undefined;
     let evolving = true;
+    let props: Record<string, TypeInfo> | undefined;
+    let resolvedWithConstructor = withConstructor;
+
     if (typeof nameInfo === "string") {
       typeName = nameInfo;
+      props = propsOrOpts as Record<string, TypeInfo> | undefined;
     } else if (typeof nameInfo === "number") {
       typeId = nameInfo;
-    } else {
-      namespace = nameInfo.namespace;
-      typeName = nameInfo.typeName;
-      typeId = nameInfo.typeId;
-      evolving = nameInfo.evolving ?? true;
+      props = propsOrOpts as Record<string, TypeInfo> | undefined;
+    } else if (isTypeInfoRecord(nameInfo)) {
+      props = nameInfo;
+      const opts = propsOrOpts as { withConstructor?: boolean; evolving?: boolean } | undefined;
+      if (opts !== undefined) {
+        if (opts.withConstructor !== undefined) {
+          resolvedWithConstructor = opts.withConstructor;
+        }
+        if (opts.evolving !== undefined) {
+          evolving = opts.evolving;
+        }
+      }
+    } else if (nameInfo !== undefined) {
+      const info = nameInfo as {
+        typeId?: number;
+        namespace?: string;
+        typeName?: string;
+        evolving?: boolean;
+      };
+      namespace = info.namespace;
+      typeName = info.typeName;
+      typeId = info.typeId;
+      evolving = info.evolving ?? true;
+      props = propsOrOpts as Record<string, TypeInfo> | undefined;
     }
-    if (typeId !== undefined && typeName !== undefined) {
+
+    if (typeId !== undefined && (typeName !== undefined || namespace !== undefined)) {
       throw new Error(`type name ${typeName} and id ${typeId} should not be set at the same time`);
     }
-    if (typeId === undefined && !typeName) {
-      throw new Error(`type name and type id should be set at least one`);
+    if (namespace !== undefined && !typeName) {
+      throw new Error("type name should include a non-empty type name");
     }
-    if (typeId === undefined) {
-      const resolved = resolveNameParts(namespace, typeName!);
+    let finalTypeId: number;
+    let userTypeId = -1;
+    let identityKind = TypeIdentityKind.UNBOUND;
+    if (typeId !== undefined) {
+      finalTypeId = TypeId.TYPED_STRUCT;
+      userTypeId = typeId;
+      identityKind = TypeIdentityKind.BY_ID;
+    } else if (typeName !== undefined) {
+      const resolved = resolveNameParts(namespace, typeName);
       namespace = resolved.namespace;
       typeName = resolved.typeName;
-    }
-    let finalTypeId = 0;
-    let userTypeId = -1;
-    if (typeId !== undefined) {
-      finalTypeId = TypeId.STRUCT;
-      userTypeId = typeId;
-    } else {
       finalTypeId = TypeId.NAMED_STRUCT;
+      identityKind = TypeIdentityKind.BY_NAME;
+    } else {
+      finalTypeId = TypeId.STRUCT;
     }
     const typeInfo = new TypeInfo<T>(finalTypeId, userTypeId);
+    typeInfo.identityKind = identityKind;
     typeInfo.options = {
       props: props || {},
-      withConstructor,
+      withConstructor: resolvedWithConstructor,
     };
     typeInfo.evolving = evolving;
     typeInfo.namespace = namespace || "";
-    typeInfo.typeName = typeId !== undefined ? "" : typeName!;
-    typeInfo.named = `${typeInfo.namespace}$${typeInfo.typeName}`;
+    typeInfo.typeName = identityKind === TypeIdentityKind.BY_NAME ? typeName! : "";
+    typeInfo.named =
+      identityKind === TypeIdentityKind.BY_NAME ? `${typeInfo.namespace}$${typeInfo.typeName}` : "";
     return typeInfo as TypeInfo<T>;
   }
 
@@ -375,12 +467,13 @@ export class TypeInfo<T = unknown> extends ExtensibleFunction {
   }
 
   static fromEnum<T>(
-    nameInfo:
+    nameInfo?:
       | {
           typeId?: number;
           namespace?: string;
           typeName?: string;
         }
+      | { [key: string]: any }
       | string
       | number,
     props?: { [key: string]: any },
@@ -388,35 +481,52 @@ export class TypeInfo<T = unknown> extends ExtensibleFunction {
     let typeId: number | undefined;
     let namespace: string | undefined;
     let typeName: string | undefined;
+    let enumProps = props;
     if (typeof nameInfo === "string") {
       typeName = nameInfo;
     } else if (typeof nameInfo === "number") {
       typeId = nameInfo;
-    } else {
-      namespace = nameInfo.namespace;
-      typeName = nameInfo.typeName;
-      typeId = nameInfo.typeId;
+    } else if (nameInfo !== undefined) {
+      if (props !== undefined || isEnumNameInfoObject(nameInfo)) {
+        const info = nameInfo as { typeId?: number; namespace?: string; typeName?: string };
+        namespace = info.namespace;
+        typeName = info.typeName;
+        typeId = info.typeId;
+      } else {
+        enumProps = nameInfo as { [key: string]: any };
+      }
     }
-    if (typeId !== undefined && typeName !== undefined) {
+    if (typeId !== undefined && (typeName !== undefined || namespace !== undefined)) {
       throw new Error(`type name ${typeName} and id ${typeId} should not be set at the same time`);
     }
-    if (typeId === undefined && !typeName) {
-      throw new Error(`type name and type id should be set at least one`);
+    if (namespace !== undefined && !typeName) {
+      throw new Error("type name should include a non-empty type name");
     }
-    if (typeId === undefined) {
-      const resolved = resolveNameParts(namespace, typeName!);
+    let finalTypeId: number;
+    let userTypeId = -1;
+    let identityKind = TypeIdentityKind.UNBOUND;
+    if (typeId !== undefined) {
+      finalTypeId = TypeId.TYPED_ENUM;
+      userTypeId = typeId;
+      identityKind = TypeIdentityKind.BY_ID;
+    } else if (typeName !== undefined) {
+      const resolved = resolveNameParts(namespace, typeName);
       namespace = resolved.namespace;
       typeName = resolved.typeName;
+      finalTypeId = TypeId.NAMED_ENUM;
+      identityKind = TypeIdentityKind.BY_NAME;
+    } else {
+      finalTypeId = TypeId.ENUM;
     }
-    const finalTypeId = typeId !== undefined ? TypeId.ENUM : TypeId.NAMED_ENUM;
-    const userTypeId = typeId !== undefined ? typeId : -1;
     const typeInfo = new TypeInfo<T>(finalTypeId, userTypeId);
+    typeInfo.identityKind = identityKind;
     typeInfo.options = {
-      enumProps: props,
+      enumProps,
     };
     typeInfo.namespace = namespace || "";
-    typeInfo.typeName = typeId !== undefined ? "" : typeName!;
-    typeInfo.named = `${typeInfo.namespace}$${typeInfo.typeName}`;
+    typeInfo.typeName = identityKind === TypeIdentityKind.BY_NAME ? typeName! : "";
+    typeInfo.named =
+      identityKind === TypeIdentityKind.BY_NAME ? `${typeInfo.namespace}$${typeInfo.typeName}` : "";
     return typeInfo;
   }
 }
@@ -800,6 +910,57 @@ export type HintResult<T> = T extends never
                                                         ? EnumProps<T>
                                                         : unknown;
 
+function structTypeInfo<T extends { [key: string]: TypeInfo }>(
+  props: T,
+  options?: {
+    withConstructor?: boolean;
+    evolving?: boolean;
+  },
+): TypeInfo<{
+  type: typeof TypeId.STRUCT;
+  options: {
+    props: T;
+  };
+}>;
+function structTypeInfo<T extends { [key: string]: TypeInfo }>(
+  nameInfo?:
+    | {
+        typeId?: number;
+        namespace?: string;
+        typeName?: string;
+        evolving?: boolean;
+      }
+    | string
+    | number,
+  props?: T,
+  options?: {
+    withConstructor?: boolean;
+  },
+): TypeInfo<{
+  type: typeof TypeId.STRUCT;
+  options: {
+    props: T;
+  };
+}>;
+function structTypeInfo<T extends { [key: string]: TypeInfo }>(
+  nameInfo?: any,
+  propsOrOpts?: any,
+  {
+    withConstructor = false,
+  }: {
+    withConstructor?: boolean;
+  } = {},
+) {
+  return TypeInfo.fromStruct<{
+    type: typeof TypeId.STRUCT;
+    options: {
+      props: T;
+    };
+  }>(nameInfo, propsOrOpts, {
+    withConstructor,
+  });
+}
+
 export const Type = {
   any() {
     return TypeInfo.fromNonParam<typeof TypeId.UNKNOWN>(TypeId.UNKNOWN);
@@ -835,12 +996,13 @@ export const Type = {
     });
   },
   enum<T1 extends { [key: string]: any }>(
-    nameInfo:
+    nameInfo?:
       | {
           typeId?: number;
           namespace?: string;
           typeName?: string;
         }
+      | T1
       | string
       | number,
     t1?: T1,
@@ -853,11 +1015,12 @@ export const Type = {
     }>(nameInfo, t1);
   },
   ext<T extends { [key: string]: TypeInfo }>(
-    nameInfo:
+    nameInfo?:
       | {
           typeId?: number;
           namespace?: string;
           typeName?: string;
+          withConstructor?: boolean;
         }
       | string
       | number,
@@ -876,32 +1039,7 @@ export const Type = {
       withConstructor,
     });
   },
-  struct<T extends { [key: string]: TypeInfo }>(
-    nameInfo:
-      | {
-          typeId?: number;
-          namespace?: string;
-          typeName?: string;
-          evolving?: boolean;
-        }
-      | string
-      | number,
-    props?: T,
-    {
-      withConstructor = false,
-    }: {
-      withConstructor?: boolean;
-    } = {},
-  ) {
-    return TypeInfo.fromStruct<{
-      type: typeof TypeId.STRUCT;
-      options: {
-        props: T;
-      };
-    }>(nameInfo, props, {
-      withConstructor,
-    });
-  },
+  struct: structTypeInfo,
   union(
     idOrCases?:
       | number
@@ -912,14 +1050,14 @@ export const Type = {
   ) {
     let typeInfo: TypeInfo;
     if (typeof idOrCases === "number") {
-      typeInfo = new TypeInfo<typeof TypeId.TYPED_UNION>(TypeId.TYPED_UNION);
-      typeInfo.userTypeId = idOrCases;
+      typeInfo = new TypeInfo<typeof TypeId.TYPED_UNION>(TypeId.TYPED_UNION, idOrCases);
       if (cases) {
         typeInfo.options = { cases };
       }
     } else if (typeof idOrCases === "string") {
       const resolved = resolveNameParts(undefined, idOrCases);
       typeInfo = new TypeInfo<typeof TypeId.NAMED_UNION>(TypeId.NAMED_UNION);
+      typeInfo.identityKind = TypeIdentityKind.BY_NAME;
       typeInfo.namespace = resolved.namespace;
       typeInfo.typeName = resolved.typeName;
       typeInfo.named = `${typeInfo.namespace}$${typeInfo.typeName}`;
@@ -933,6 +1071,7 @@ export const Type = {
       }
       const resolved = resolveNameParts(nameInfo.namespace, nameInfo.typeName);
       typeInfo = new TypeInfo<typeof TypeId.NAMED_UNION>(TypeId.NAMED_UNION);
+      typeInfo.identityKind = TypeIdentityKind.BY_NAME;
       typeInfo.namespace = resolved.namespace;
       typeInfo.typeName = resolved.typeName;
       typeInfo.named = `${typeInfo.namespace}$${typeInfo.typeName}`;
@@ -940,7 +1079,8 @@ export const Type = {
         typeInfo.options = { cases };
       }
     } else {
-      typeInfo = new TypeInfo<typeof TypeId.TYPED_UNION>(TypeId.TYPED_UNION);
+      typeInfo = new TypeInfo<typeof TypeId.UNION>(TypeId.UNION);
+      typeInfo.identityKind = TypeIdentityKind.UNBOUND;
       if (idOrCases) {
         typeInfo.options = { cases: idOrCases as { [caseIndex: number]: TypeInfo } };
       }

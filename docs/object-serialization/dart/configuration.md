@@ -56,7 +56,7 @@ version skew.
 When `compatible: true`:
 
 - Adding or removing fields on one side does not break the other.
-- Peers must still use the same `name` (or numeric `id`) to identify types.
+- Declared-type reads (`deserialize<T>`) work without wire IDs or names; when using dynamic `Object?` or untyped cross-peer reads, peers must use the same `name` or numeric `id`.
 
 When `compatible: false`:
 
@@ -162,7 +162,7 @@ final fory = Fory(maxUnbackedContainerItems: 8192);
 When Fory is used to communicate between services written in different languages:
 
 - Keep compatible mode enabled on all sides if any side needs schema evolution.
-- Use the same numeric IDs or `name` values on every side.
+- Declared-type deserialization works without wire IDs or names; use matching numeric `id` or `name` values across peers whenever any side reads dynamically or without a declared target type.
 - Match the `compatible` setting on both the writing and reading side — mismatching modes will fail.
 
 ## Security

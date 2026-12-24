@@ -21,7 +21,12 @@ package org.apache.fory.serializer;
 
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
+import java.lang.reflect.GenericArrayType;
 import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.lang.reflect.TypeVariable;
+import java.lang.reflect.WildcardType;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.IdentityHashMap;
@@ -31,6 +36,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import org.apache.fory.Fory;
+import org.apache.fory.annotation.CodegenInvoke;
 import org.apache.fory.collection.IntArray;
 import org.apache.fory.config.Config;
 import org.apache.fory.context.CopyContext;
@@ -56,6 +62,7 @@ import org.apache.fory.type.Descriptor;
 import org.apache.fory.type.DescriptorGrouper;
 import org.apache.fory.type.DispatchId;
 import org.apache.fory.type.Float16;
+import org.apache.fory.type.GenericType;
 import org.apache.fory.type.Generics;
 import org.apache.fory.type.TypeUtils;
 import org.apache.fory.type.unsigned.UInt16;
@@ -161,6 +168,13 @@ public abstract class AbstractObjectSerializer<T> extends Serializer<T> {
       }
       return;
     }
+    if (fieldValue != null
+        && !typeResolver.isCompatible()
+        && fieldInfo.type != Object.class
+        && fieldValue.getClass() != fieldInfo.type) {
+      typeResolver.checkNonEvolvingUnboundSubclass(
+          fieldInfo.type, typeResolver.getTypeInfo(fieldValue.getClass()));
+    }
     if (refMode == RefMode.TRACKING) {
       writeContext.writeRef(fieldValue, fieldInfo.classInfoHolder);
     } else if (refMode == RefMode.NULL_ONLY) {
@@ -191,34 +205,132 @@ public abstract class AbstractObjectSerializer<T> extends Serializer<T> {
       SerializationFieldInfo fieldInfo,
       RefMode refMode,
       MemoryBuffer buffer) {
+    Class<?> targetClass = fieldInfo.type;
+    GenericType pushGeneric = fieldInfo.hasGenericParameters ? fieldInfo.genericType : null;
+    if (fieldInfo.hasTypeVariable) {
+      GenericType resolved =
+          resolveFieldGenericType(
+              typeResolver,
+              readContext.getGenerics().nextGenericType(readContext.getDepth()),
+              fieldInfo.genericFieldType);
+      if (resolved != null) {
+        targetClass = resolved.getCls();
+        pushGeneric = resolved.hasGenericParameters() ? resolved : null;
+      }
+    }
+    if (pushGeneric != null) {
+      readContext.getGenerics().pushGenericType(pushGeneric, readContext.getDepth());
+    }
+    Object value;
     if (fieldInfo.useDeclaredTypeInfo) {
       if (refMode == RefMode.TRACKING) {
-        return readContext.readRef(fieldInfo.typeInfo);
-      }
-      if (refMode != RefMode.NULL_ONLY || buffer.readByte() != Fory.NULL_FLAG) {
+        value = readContext.readRef(fieldInfo.typeInfo);
+      } else if (refMode != RefMode.NULL_ONLY || buffer.readByte() != Fory.NULL_FLAG) {
         refReader.preserveRefId(-1);
-        return readContext.readNonRef(fieldInfo.typeInfo);
+        value = readContext.readNonRef(fieldInfo.typeInfo);
+      } else {
+        value = null;
       }
-      return null;
-    }
-    if (refMode == RefMode.TRACKING) {
+    } else if (refMode == RefMode.TRACKING) {
       int nextReadRefId = readContext.tryPreserveRefId();
       if (nextReadRefId >= Fory.NOT_NULL_VALUE_FLAG) {
-        TypeInfo typeInfo = typeResolver.readTypeInfo(readContext, fieldInfo.type);
-        Object value = readContext.readNonRef(typeInfo);
+        TypeInfo typeInfo = typeResolver.readTypeInfo(readContext, targetClass);
+        value = readContext.readNonRef(typeInfo);
         refReader.setReadRef(nextReadRefId, value);
-        return value;
+      } else {
+        value = refReader.getReadRef();
       }
-      return refReader.getReadRef();
-    }
-    if (refMode != RefMode.NULL_ONLY || buffer.readByte() != Fory.NULL_FLAG) {
-      TypeInfo typeInfo = typeResolver.readTypeInfo(readContext, fieldInfo.type);
+    } else if (refMode != RefMode.NULL_ONLY || buffer.readByte() != Fory.NULL_FLAG) {
+      TypeInfo typeInfo = typeResolver.readTypeInfo(readContext, targetClass);
       readContext.increaseDepth();
-      Object value = typeInfo.getSerializer().read(readContext, RefMode.NONE);
+      value = typeInfo.getSerializer().read(readContext, RefMode.NONE);
       readContext.decreaseDepth();
-      return value;
+    } else {
+      value = null;
     }
-    return null;
+    if (pushGeneric != null) {
+      readContext.getGenerics().popGenericType(readContext.getDepth());
+    }
+    return value;
+  }
+
+  public static boolean containsTypeVariable(Type type) {
+    if (type instanceof TypeVariable) {
+      return true;
+    }
+    if (type instanceof ParameterizedType) {
+      ParameterizedType pt = (ParameterizedType) type;
+      for (Type arg : pt.getActualTypeArguments()) {
+        if (containsTypeVariable(arg)) {
+          return true;
+        }
+      }
+      return pt.getOwnerType() != null && containsTypeVariable(pt.getOwnerType());
+    }
+    if (type instanceof GenericArrayType) {
+      return containsTypeVariable(((GenericArrayType) type).getGenericComponentType());
+    }
+    if (type instanceof WildcardType) {
+      WildcardType wt = (WildcardType) type;
+      for (Type b : wt.getUpperBounds()) {
+        if (containsTypeVariable(b)) {
+          return true;
+        }
+      }
+      for (Type b : wt.getLowerBounds()) {
+        if (containsTypeVariable(b)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  static GenericType resolveFieldGenericType(
+      TypeResolver typeResolver, GenericType enclosingGenericType, Type genericFieldType) {
+    if (enclosingGenericType == null
+        || !enclosingGenericType.hasGenericParameters()
+        || genericFieldType == null) {
+      return null;
+    }
+    TypeRef<?> resolved = enclosingGenericType.getTypeRef().resolveType(genericFieldType);
+    return typeResolver.buildGenericType(resolved);
+  }
+
+  @CodegenInvoke
+  public static SerializationFieldInfo buildTypeVariableFieldInfo(
+      TypeResolver typeResolver, Class<?> beanClass, String fieldName) {
+    DescriptorGrouper grouper;
+    if (typeResolver.getConfig().isMetaShareEnabled()) {
+      grouper =
+          typeResolver.createDescriptorGrouper(typeResolver.getTypeDef(beanClass, true), beanClass);
+    } else {
+      grouper = typeResolver.getFieldDescriptorGrouper(beanClass, true, false);
+    }
+    FieldGroups groups = FieldGroups.buildFieldInfos(typeResolver, grouper);
+    for (SerializationFieldInfo fieldInfo : groups.allFields) {
+      if (fieldInfo.descriptor.getName().equals(fieldName)) {
+        return fieldInfo;
+      }
+    }
+    throw new IllegalStateException(
+        "Missing type-variable field " + fieldName + " on " + beanClass.getName());
+  }
+
+  @CodegenInvoke
+  public static Object readTypeVariableField(
+      ReadContext readContext, TypeResolver typeResolver, SerializationFieldInfo fieldInfo) {
+    if (fieldInfo.codecCategory == FieldGroups.FieldCodecCategory.CONTAINER) {
+      return readContainerFieldValue(
+          readContext,
+          typeResolver,
+          readContext.getRefReader(),
+          readContext.getGenerics(),
+          fieldInfo,
+          readContext.getBuffer());
+    }
+    return readField(
+        readContext, typeResolver, readContext.getRefReader(), fieldInfo, readContext.getBuffer());
   }
 
   // Reflective accessors can use Unsafe, which performs no checkcast. Keep this check at concrete
@@ -237,6 +349,26 @@ public abstract class AbstractObjectSerializer<T> extends Serializer<T> {
         throwIncompatibleFieldValue(fieldInfo, fieldValue, fieldType);
       }
     }
+  }
+
+  @CodegenInvoke
+  public static Object checkFieldValueType(
+      Object fieldValue, Class<?> fieldType, String fieldName) {
+    if (fieldValue != null && !fieldType.isInstance(fieldValue)) {
+      throwIncompatibleFieldValue(fieldName, fieldValue, fieldType);
+    }
+    return fieldValue;
+  }
+
+  private static void throwIncompatibleFieldValue(
+      String fieldName, Object fieldValue, Class<?> fieldType) {
+    throw new DeserializationException(
+        "Cannot store deserialized value of type "
+            + fieldValue.getClass().getName()
+            + " into field "
+            + fieldName
+            + " of type "
+            + fieldType.getName());
   }
 
   private static void throwIncompatibleFieldValue(
@@ -547,11 +679,22 @@ public abstract class AbstractObjectSerializer<T> extends Serializer<T> {
       Generics generics,
       SerializationFieldInfo fieldInfo,
       MemoryBuffer buffer) {
+    GenericType containerGenericType = fieldInfo.genericType;
+    if (fieldInfo.hasTypeVariable) {
+      GenericType resolved =
+          resolveFieldGenericType(
+              typeResolver,
+              generics.nextGenericType(readContext.getDepth()),
+              fieldInfo.genericFieldType);
+      if (resolved != null) {
+        containerGenericType = resolved;
+      }
+    }
     Object fieldValue;
     switch (fieldInfo.refMode) {
       case NONE:
         refReader.preserveRefId(-1);
-        generics.pushGenericType(fieldInfo.genericType, readContext.getDepth());
+        generics.pushGenericType(containerGenericType, readContext.getDepth());
         fieldValue = readContainerFieldValueNoRef(readContext, fieldInfo);
         generics.popGenericType(readContext.getDepth());
         break;
@@ -562,13 +705,13 @@ public abstract class AbstractObjectSerializer<T> extends Serializer<T> {
           if (headFlag == Fory.NULL_FLAG) {
             return null;
           }
-          generics.pushGenericType(fieldInfo.genericType, readContext.getDepth());
+          generics.pushGenericType(containerGenericType, readContext.getDepth());
           fieldValue = readContainerFieldValueNoRef(readContext, fieldInfo);
           generics.popGenericType(readContext.getDepth());
         }
         break;
       case TRACKING:
-        generics.pushGenericType(fieldInfo.genericType, readContext.getDepth());
+        generics.pushGenericType(containerGenericType, readContext.getDepth());
         fieldValue = readContainerFieldValueRef(readContext, typeResolver, refReader, fieldInfo);
         generics.popGenericType(readContext.getDepth());
         break;

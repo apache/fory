@@ -24,62 +24,83 @@ import { CodegenRegistry } from "./router";
 import { RefFlags, Serializer, TypeId } from "../type";
 import { Scope } from "./scope";
 import { ReadContext, WriteContext } from "../context";
+import { shouldSkipCompatibleRead } from "../compatible/field";
 
 function buildNamedTypeKey(ns: string, typeName: string) {
   return `${ns}$${typeName}`;
 }
 
 type TypeMetaReadContext = {
-  readTypeMetaSerializer(expectedWireTypeId: number): Serializer;
+  readTypeMetaSerializer(expectedWireTypeId: number, allowSkipUnbound?: boolean): Serializer;
 };
 
-function readCheckedTypeMetaSerializer(readContext: ReadContext, expectedWireTypeId: number) {
-  return (readContext as unknown as TypeMetaReadContext).readTypeMetaSerializer(expectedWireTypeId);
+function readCheckedTypeMetaSerializer(
+  readContext: ReadContext,
+  expectedWireTypeId: number,
+  allowSkipUnbound = false,
+) {
+  return (readContext as unknown as TypeMetaReadContext).readTypeMetaSerializer(
+    expectedWireTypeId,
+    allowSkipUnbound,
+  );
 }
 
 export class AnyHelper {
-  static detectSerializer(readContext: ReadContext) {
+  static detectSerializer(readContext: ReadContext, allowSkipUnbound = false) {
     const reader = readContext.reader;
     const typeResolver = readContext.typeResolver;
     const typeId = reader.readUint8();
     let userTypeId = -1;
-    if (TypeId.needsUserTypeId(typeId) && typeId !== TypeId.COMPATIBLE_STRUCT) {
+    if (TypeId.needsUserTypeId(typeId)) {
       userTypeId = reader.readVarUint32Small7();
     }
     let serializer: Serializer | undefined;
 
     switch (typeId) {
       case TypeId.COMPATIBLE_STRUCT:
-        serializer = readCheckedTypeMetaSerializer(readContext, typeId);
+        serializer = readCheckedTypeMetaSerializer(readContext, typeId, allowSkipUnbound);
+        break;
+      case TypeId.ENUM:
+        if (!allowSkipUnbound) {
+          throw new Error(
+            `Cannot dynamically deserialize UNBOUND typeId ${typeId} without a declared target type`,
+          );
+        }
+        serializer = typeResolver.getSerializerById(TypeId.ENUM);
+        break;
+      case TypeId.STRUCT:
+      case TypeId.EXT:
+      case TypeId.UNION:
+        throw new Error(
+          `Cannot dynamically deserialize UNBOUND typeId ${typeId} without a declared target type`,
+        );
+      case TypeId.TYPED_ENUM:
+        serializer = typeResolver.getSerializerById(typeId, userTypeId);
+        if (!serializer && allowSkipUnbound) {
+          serializer = typeResolver.getSerializerById(TypeId.ENUM);
+        }
         break;
       case TypeId.NAMED_ENUM:
       case TypeId.NAMED_UNION:
-        if (readContext.isCompatible()) {
-          serializer = readCheckedTypeMetaSerializer(readContext, typeId);
-        } else {
-          const ns = readContext.readNamespace();
-          const typeName = readContext.readTypeName();
-          serializer = typeResolver.getSerializerByName(buildNamedTypeKey(ns, typeName));
-        }
-        break;
       case TypeId.NAMED_EXT:
+      case TypeId.NAMED_STRUCT:
         if (readContext.isCompatible()) {
-          serializer = readCheckedTypeMetaSerializer(readContext, typeId);
+          serializer = readCheckedTypeMetaSerializer(readContext, typeId, allowSkipUnbound);
         } else {
           const ns = readContext.readNamespace();
           const typeName = readContext.readTypeName();
           serializer = typeResolver.getSerializerByName(buildNamedTypeKey(ns, typeName));
+          if (!serializer && allowSkipUnbound && typeId === TypeId.NAMED_ENUM) {
+            serializer = typeResolver.getSerializerById(TypeId.ENUM);
+          }
         }
         break;
-      case TypeId.NAMED_STRUCT:
-      case TypeId.NAMED_COMPATIBLE_STRUCT:
-        if (readContext.isCompatible() || typeId === TypeId.NAMED_COMPATIBLE_STRUCT) {
-          serializer = readCheckedTypeMetaSerializer(readContext, typeId);
-        } else {
-          const ns = readContext.readNamespace();
-          const typeName = readContext.readTypeName();
-          serializer = typeResolver.getSerializerByName(buildNamedTypeKey(ns, typeName));
-        }
+      case TypeId.LIST:
+      case TypeId.SET:
+      case TypeId.MAP:
+        serializer = allowSkipUnbound
+          ? typeResolver.getSkipContainerSerializer(typeId)
+          : typeResolver.getSerializerById(typeId, userTypeId);
         break;
       default:
         serializer = typeResolver.getSerializerById(typeId, userTypeId);
@@ -141,8 +162,9 @@ class AnySerializerGenerator extends BaseSerializerGenerator {
   }
 
   readTypeInfo(): string {
+    const allowSkip = shouldSkipCompatibleRead(this.typeInfo) ? ", true" : "";
     return `
-      ${this.detectedSerializer} = ${this.builder.getExternal(AnyHelper.name)}.detectSerializer(${this.builder.getReadContextName()});
+      ${this.detectedSerializer} = ${this.builder.getExternal(AnyHelper.name)}.detectSerializer(${this.builder.getReadContextName()}${allowSkip});
     `;
   }
 

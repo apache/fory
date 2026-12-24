@@ -28,7 +28,7 @@ The C++ implementation provides high-performance serialization with compile-time
 - **Fast binary encoding**: Fast serialization and optimized binary protocols
 - **Xlang**: Seamlessly serialize/deserialize data across Java, Python, C++, Go,
   Rust, JavaScript/TypeScript, C#, Swift, Dart, Scala, and Kotlin
-- **Type-safe**: Compile-time type checking with macro-based struct registration
+- **Type-safe**: Compile-time type checking with macro-based struct metadata
 - **Reference tracking**: Automatic tracking of shared and circular references
 - **Schema evolution**: Compatible mode for independent schema changes
 - **Thread safety**: Both single-threaded and thread-safe variants
@@ -165,19 +165,16 @@ struct Person {
 FORY_STRUCT(Person, name, age, hobbies);
 
 int main() {
-  // Create an xlang Fory instance
+  // Create a Fory instance (defaults: xlang=true, compatible=true, track_ref=true)
   auto fory = Fory::builder()
       .xlang(true)
       .track_ref(false)     // Disable reference tracking for simple types
       .build();
 
-  // Register the type with a unique ID
-  fory.register_struct<Person>(1);
-
   // Create an object
   Person person{"Alice", 30, {"reading", "coding"}};
 
-  // Serialize
+  // Serialize without explicit registration for concrete declared types
   auto result = fory.serialize(person);
   if (!result.ok()) {
     // Handle error
@@ -185,7 +182,7 @@ int main() {
   }
   std::vector<uint8_t> bytes = std::move(result).value();
 
-  // Deserialize
+  // Deserialize into the concrete declared type
   auto deser_result = fory.deserialize<Person>(bytes);
   if (!deser_result.ok()) {
     // Handle error
@@ -250,7 +247,7 @@ std::thread t2([&]() {
 });
 ```
 
-**Tip:** Perform type registrations before spawning threads so every worker sees the same metadata.
+**Tip:** Concrete declared types work without registration. If you register types for polymorphic smart pointers, `std::any`, or explicit wire identities, complete all registrations before the first `serialize` or `deserialize` call and before spawning threads. Registration freezes permanently on the first root operation.
 
 ## Use Cases
 

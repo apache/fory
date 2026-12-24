@@ -29,25 +29,26 @@ Before deserialization:
 
 - Authenticate the sender and protect message integrity at the transport or storage layer.
 - Enforce request or file size, timeout, and concurrency limits outside Fory.
-- Register only the application types the endpoint accepts and configure the reader before its
-  first root operation.
+- Prefer concrete declared target schemas (`fory.deserialize(bytes, expectedSchema)` or `fory.deserialize(bytes, ExpectedClass)`) over untyped `fory.deserialize(bytes)` or `Type.any()` so the reader controls the exact allowed schema graph.
+- When dynamic deserialization is required, register only the specific `typeId`/`typeName` schemas the endpoint accepts before the first root operation (registration freezes permanently on first use).
 - Validate the deserialized value against application authorization and domain rules before use.
 
 ## Built-in safeguards
 
 Security-related configuration:
 
-- Register only the expected schemas before deserializing untrusted payloads.
+- Untyped `fory.deserialize(bytes)` and `Type.any()` reject unbound user-defined payloads; register only the expected schemas when decoding dynamic payloads.
 - Set `maxDepth` for the maximum nesting depth your service accepts.
 - Set `maxGraphMemoryBytes` as an approximate gate for collection, map, array, struct, and
   object-heavy payloads. It is not an exact heap cap; leaf values are gated by remaining input
   bytes.
+- Set `maxUnbackedContainerItems` to bound count-driven container items that advance without proportional input bytes.
 - Keep `maxTypeFields` and `maxTypeMetaBytes` at their defaults unless the data
   is not malicious and a trusted peer sends larger remote metadata.
 - Keep `maxSchemaVersionsPerType` and
   `maxAverageSchemaVersionsPerType` at their defaults to bound caching.
   Additional valid schemas are decoded without caching.
-- Prefer explicit `Type.struct(...)` schemas over `Type.any()` for untrusted input.
+- Prefer explicit unbound `Type.struct({ ... })` schemas over `Type.any()` for untrusted input.
 - Pass `hps` only from the official package version you deploy with Fory.
 
 ## Verification

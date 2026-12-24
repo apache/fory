@@ -196,6 +196,8 @@ internal static class Program
             "test_simple_struct" => CaseSimpleStruct(input),
             "test_exact_field_tags" => CaseExactFieldTags(input),
             "test_named_simple_struct" => CaseNamedSimpleStruct(input),
+            "test_unregistered_simple_struct" => CaseUnregisteredSimpleStruct(input),
+            "test_asymmetric_simple_struct" => CaseUnregisteredSimpleStruct(input),
             "test_struct_evolving_override" => CaseStructEvolvingOverride(input),
             "test_list" => CaseList(input),
             "test_map" => CaseMap(input),
@@ -473,6 +475,12 @@ internal static class Program
     {
         ForyRuntime fory = BuildFory(compatible: true);
         RegisterSimpleByName(fory);
+        return RoundTripSingle<SimpleStruct>(input, fory);
+    }
+
+    private static byte[] CaseUnregisteredSimpleStruct(byte[] input)
+    {
+        ForyRuntime fory = BuildFory(compatible: true);
         return RoundTripSingle<SimpleStruct>(input, fory);
     }
 

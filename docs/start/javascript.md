@@ -44,24 +44,25 @@ Define a schema and run an xlang round trip:
 ```js title="example.cjs"
 const { default: Fory, Type } = require("@apache-fory/core");
 
-const userType = Type.struct(
-  { typeName: "example.User" },
-  {
-    id: Type.int64(),
-    name: Type.string(),
-  },
-);
+const userType = Type.struct({
+  id: Type.int64(),
+  name: Type.string(),
+});
 
 const fory = new Fory();
-const { serialize, deserialize } = fory.register(userType);
 
-const bytes = serialize({ id: 1n, name: "Alice" });
-console.log(deserialize(bytes));
+const bytes = fory.serialize({ id: 1n, name: "Alice" }, userType);
+console.log(fory.deserialize(bytes, userType));
 ```
 
 ```bash
 node example.cjs
 ```
+
+Passing an unbound schema (`Type.struct({ ... })`) directly to `serialize` and `deserialize` works
+without registering types; see
+[type registration](../object-serialization/javascript/type-registration.md) when using polymorphic
+fields, untyped reads, or custom serializers.
 
 JavaScript uses xlang mode. Continue with
 [JavaScript/TypeScript Object Serialization](../object-serialization/javascript/index.md),

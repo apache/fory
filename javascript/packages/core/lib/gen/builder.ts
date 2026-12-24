@@ -19,6 +19,8 @@
 
 import { Scope } from "./scope";
 import TypeResolver from "../typeResolver";
+import { TypeId, TypeIdentityKind } from "../type";
+import { TypeInfo } from "../typeInfo";
 
 export class BinaryReaderBuilder {
   constructor(private holder: string) {}
@@ -360,6 +362,22 @@ class TypeResolverBuilder {
   getSerializerByData(v: string) {
     return `${this.holder}.getSerializerByData(${v})`;
   }
+
+  serializerExpr(typeInfo: TypeInfo, resolver: TypeResolver) {
+    if (TypeId.userDefinedType(typeInfo.typeId)) {
+      if (typeInfo.identityKind === TypeIdentityKind.UNBOUND) {
+        const slot = resolver.getUnboundSlot(typeInfo);
+        return `${this.holder}.getSerializerByUnboundSlot(${slot})`;
+      }
+      if (typeInfo.identityKind === TypeIdentityKind.BY_NAME) {
+        return this.getSerializerByName(typeInfo.named!);
+      }
+      if (typeInfo.identityKind === TypeIdentityKind.BY_ID) {
+        return this.getSerializerById(typeInfo.typeId, typeInfo.userTypeId);
+      }
+    }
+    return this.getSerializerById(resolver.computeTypeId(typeInfo), typeInfo.userTypeId);
+  }
 }
 
 class TypeMetaContextBuilder {
@@ -384,6 +402,40 @@ class TypeMetaContextBuilder {
 
   readCompatibleStructSerializer(localHash: string, original: string) {
     return `${this.readHolder}.readCompatibleStructOwner(${localHash}, ${original})`;
+  }
+
+  readAsymmetricNonEvolvingTypeInfo(
+    wireTypeId: string,
+    expectedTypeId: number,
+    expectedIdentityKind: number,
+    expectedTypeInfo = "typeInfo",
+  ) {
+    return `${this.readHolder}.readAsymmetricNonEvolvingTypeInfo(${wireTypeId}, ${expectedTypeId}, ${expectedIdentityKind}, ${expectedTypeInfo})`;
+  }
+
+  throwUserTypeIdMismatch(
+    expectedTypeId: number,
+    expectedUserTypeId: number,
+    actualUserTypeId: string,
+  ) {
+    return `${this.readHolder}.throwUserTypeIdMismatch(${expectedTypeId}, ${expectedUserTypeId}, ${actualUserTypeId})`;
+  }
+
+  throwNamedTypeMismatch(
+    expectedTypeId: number,
+    expectedNamespace: string,
+    expectedTypeName: string,
+    actualNamespace: string,
+    actualTypeName: string,
+  ) {
+    return `${this.readHolder}.throwNamedTypeMismatch(${expectedTypeId}, ${CodecBuilder.sourceString(expectedNamespace)}, ${CodecBuilder.sourceString(expectedTypeName)}, ${actualNamespace}, ${actualTypeName})`;
+  }
+
+  throwUnexpectedWireTypeId(expectedTypeId: number, wireTypeId?: string) {
+    if (wireTypeId === undefined) {
+      return `${this.readHolder}.throwUnexpectedWireTypeId(${expectedTypeId})`;
+    }
+    return `${this.readHolder}.throwUnexpectedWireTypeId(${expectedTypeId}, ${wireTypeId})`;
   }
 }
 

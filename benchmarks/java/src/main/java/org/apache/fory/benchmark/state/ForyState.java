@@ -176,6 +176,35 @@ public class ForyState {
     }
   }
 
+  public static class ForyUnregisteredState extends ForyUserTypeState {
+    @Override
+    public void setup() {
+      setupBuffer();
+      object = ObjectType.createObject(objectType, references);
+      Thread.currentThread().setContextClassLoader(object.getClass().getClassLoader());
+      fory =
+          Fory.builder()
+              .withXlang(false)
+              .withClassVersionCheck(false)
+              .withRefTracking(references)
+              .withCompatible(compatible())
+              .requireClassRegistration(true)
+              .build();
+      fory.serialize(buffer, object);
+      serializedLength = buffer.writerIndex();
+      buffer.writerIndex(0);
+      Preconditions.checkArgument(object.equals(fory.deserialize(buffer, object.getClass())));
+      buffer.readerIndex(0);
+    }
+  }
+
+  public static class ForyUnregisteredCompatibleState extends ForyUnregisteredState {
+    @Override
+    public boolean compatible() {
+      return true;
+    }
+  }
+
   public static class ForyMetaSharedState extends ForyUserTypeState {
     public MetaWriteContext writerMetaContext = new MetaWriteContext();
     public MetaReadContext readerMetaContext = new MetaReadContext();

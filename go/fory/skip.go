@@ -18,7 +18,6 @@
 package fory
 
 import (
-	"fmt"
 	"reflect"
 )
 
@@ -82,16 +81,18 @@ func SkipFieldValueWithTypeFlag(ctx *ReadContext, fieldDef FieldDef, readRefFlag
 
 		// Read type info (typeID + meta_index)
 		wroteTypeID := uint32(ctx.buffer.ReadUint8(err))
+		if ctx.HasError() {
+			return
+		}
 		internalID := TypeId(wroteTypeID)
 
-		// Check if it's an EXT type first - EXT types don't have meta info like structs
-		if internalID == EXT {
+		// EXT types require a registered local serializer to skip.
+		if isExtTypeId(internalID) {
 			typeInfo := readKnownTypeInfoForSkip(ctx, wroteTypeID)
 			if ctx.HasError() {
 				return
 			}
 			if typeInfo != nil && typeInfo.Serializer != nil {
-				// Use the serializer to read and discard the value
 				if typeInfo.Type == nil {
 					ctx.SetError(DeserializationErrorf("cannot skip EXT type %d without a concrete registered type", wroteTypeID))
 					return
@@ -100,50 +101,46 @@ func SkipFieldValueWithTypeFlag(ctx *ReadContext, fieldDef FieldDef, readRefFlag
 				typeInfo.Serializer.Read(ctx, RefModeNone, false, false, dummyVal)
 				return
 			}
-			// If no serializer is registered, we can't skip this type
 			ctx.SetError(DeserializationErrorf("cannot skip EXT type %d: no serializer registered", wroteTypeID))
 			return
 		}
 
-		// Check if it's a NAMED_EXT type - need to read type info to find serializer
-		if internalID == NAMED_EXT {
+		// Struct types: read type info and skip struct fields.
+		if isStructTypeId(internalID) {
 			typeInfo := readKnownTypeInfoForSkip(ctx, wroteTypeID)
 			if ctx.HasError() {
 				return
 			}
-			if typeInfo != nil && typeInfo.Serializer != nil {
-				// Use the serializer to read and discard the value
-				if typeInfo.Type == nil {
-					ctx.SetError(DeserializationError("cannot skip NAMED_EXT type without a concrete registered type"))
-					return
-				}
-				dummyVal := reflect.New(typeInfo.Type).Elem()
-				typeInfo.Serializer.Read(ctx, RefModeNone, false, false, dummyVal)
-				return
-			}
-			ctx.SetError(DeserializationError("cannot skip NAMED_EXT type: no serializer found"))
-			return
-		}
-
-		// Check if it's a struct type - need to read type info and skip struct data
-		if internalID == COMPATIBLE_STRUCT || internalID == STRUCT ||
-			internalID == NAMED_STRUCT || internalID == NAMED_COMPATIBLE_STRUCT {
-			typeInfo := readKnownTypeInfoForSkip(ctx, wroteTypeID)
-			if ctx.HasError() {
-				return
-			}
-			// Now skip the struct data using the typeInfo from the written type
 			skipStruct(ctx, typeInfo)
 			return
 		}
 
-		if IsNamespacedType(internalID) {
-			typeInfo := readKnownTypeInfoForSkip(ctx, wroteTypeID)
+		if isEnumTypeId(internalID) {
+			_ = readKnownTypeInfoForSkip(ctx, wroteTypeID)
 			if ctx.HasError() {
 				return
 			}
-			// Now skip the struct data using the typeInfo from the written type
-			skipStruct(ctx, typeInfo)
+			_ = ctx.buffer.ReadVarUint32Small7(err)
+			return
+		}
+
+		if isUnionTypeId(internalID) {
+			_ = readKnownTypeInfoForSkip(ctx, wroteTypeID)
+			if ctx.HasError() {
+				return
+			}
+			if !ctx.enterDepth() {
+				return
+			}
+			_ = ctx.buffer.ReadVarUint32(err)
+			if ctx.HasError() {
+				return
+			}
+			SkipAnyValue(ctx, true)
+			if ctx.HasError() {
+				return
+			}
+			ctx.decDepth()
 			return
 		}
 	}
@@ -153,8 +150,7 @@ func SkipFieldValueWithTypeFlag(ctx *ReadContext, fieldDef FieldDef, readRefFlag
 
 // isStructTypeId checks if a type ID represents a struct type
 func isStructTypeId(id TypeId) bool {
-	return id == STRUCT || id == NAMED_STRUCT ||
-		id == COMPATIBLE_STRUCT || id == NAMED_COMPATIBLE_STRUCT
+	return id == STRUCT || id == TYPED_STRUCT || id == NAMED_STRUCT || id == COMPATIBLE_STRUCT
 }
 
 // SkipAnyValue skips any value by reading its type info first, then skipping the data.
@@ -189,10 +185,9 @@ func SkipAnyValue(ctx *ReadContext, readRefFlag bool) {
 			typeSpec: NewMapTypeSpec(TypeId(typeID), NewSimpleTypeSpec(UNKNOWN), NewSimpleTypeSpec(UNKNOWN)),
 			nullable: true,
 		}
-	case ENUM, NAMED_ENUM, COMPATIBLE_STRUCT, NAMED_COMPATIBLE_STRUCT, STRUCT, NAMED_STRUCT,
-		EXT, NAMED_EXT, TYPED_UNION, NAMED_UNION:
-		// Read type info using the shared meta reader when enabled.
-		typeInfo = ctx.TypeResolver().readTypeInfoWithTypeID(ctx.buffer, typeID, nil, err)
+	case ENUM, TYPED_ENUM, NAMED_ENUM, STRUCT, TYPED_STRUCT, NAMED_STRUCT, COMPATIBLE_STRUCT,
+		EXT, TYPED_EXT, NAMED_EXT, UNION, TYPED_UNION, NAMED_UNION:
+		typeInfo = ctx.TypeResolver().readTypeInfoWithTypeIDForSkip(ctx.buffer, typeID, err)
 		if ctx.HasError() {
 			return
 		}
@@ -225,8 +220,7 @@ func readTypeInfoForSkip(ctx *ReadContext, fieldTypeId TypeId) *TypeInfo {
 	if ctx.HasError() {
 		return nil
 	}
-	// Use readTypeInfoWithTypeID which handles both namespaced and non-namespaced types correctly
-	typeInfo := ctx.TypeResolver().readTypeInfoWithTypeID(ctx.buffer, typeID, nil, err)
+	typeInfo := ctx.TypeResolver().readTypeInfoWithTypeIDForSkip(ctx.buffer, typeID, err)
 	if ctx.HasError() {
 		return nil
 	}
@@ -237,7 +231,7 @@ func readTypeInfoForSkip(ctx *ReadContext, fieldTypeId TypeId) *TypeInfo {
 }
 
 func readKnownTypeInfoForSkip(ctx *ReadContext, typeID uint32) *TypeInfo {
-	typeInfo := ctx.TypeResolver().readTypeInfoWithTypeID(ctx.buffer, typeID, nil, ctx.Err())
+	typeInfo := ctx.TypeResolver().readTypeInfoWithTypeIDForSkip(ctx.buffer, typeID, ctx.Err())
 	if ctx.HasError() {
 		return nil
 	}
@@ -577,32 +571,55 @@ func skipStruct(ctx *ReadContext, info *TypeInfo) {
 	if ctx.HasError() || !ctx.enterDepth() {
 		return
 	}
+	if info == nil {
+		ctx.SetError(DeserializationError("cannot skip struct: missing TypeInfo"))
+		return
+	}
 
-	// Get fieldDefs from the serializer
+	// Get fieldDefs from TypeDef (preferred, supports 0-field and UNBOUND schemas) or serializer.
 	var fieldDefs []FieldDef
-	if info.Serializer != nil {
+	hasFieldDefs := false
+	if info.TypeDef != nil && TypeId(info.TypeDef.typeId) == COMPATIBLE_STRUCT {
+		fieldDefs = info.TypeDef.fieldDefs
+		hasFieldDefs = true
+	} else if info.Serializer != nil {
 		if ss, ok := info.Serializer.(*structSerializer); ok && ss.fieldDefs != nil {
 			fieldDefs = ss.fieldDefs
+			hasFieldDefs = true
 		} else if sss, ok := info.Serializer.(*skipStructSerializer); ok && sss.fieldDefs != nil {
 			fieldDefs = sss.fieldDefs
+			hasFieldDefs = true
 		}
 	}
 
-	// If we couldn't get fieldDefs from serializer, try getTypeDef as fallback
-	if fieldDefs == nil {
-		typeDef, tdErr := ctx.TypeResolver().getTypeDef(info.Type, false)
-		if tdErr != nil {
-			ctx.SetError(FromError(fmt.Errorf("cannot skip struct without field definitions: %w", tdErr)))
+	// Fallback to local TypeDef for registered COMPATIBLE_STRUCT, or registered serializer for non-evolving struct.
+	if !hasFieldDefs {
+		if info.Type != nil {
+			if TypeId(info.TypeID) == COMPATIBLE_STRUCT {
+				typeDef, tdErr := ctx.TypeResolver().getTypeDef(info.Type, false)
+				if tdErr == nil && typeDef != nil {
+					fieldDefs = typeDef.fieldDefs
+					hasFieldDefs = true
+				}
+			}
+			if !hasFieldDefs && info.Serializer != nil {
+				dummyVal := reflect.New(info.Type).Elem()
+				info.Serializer.ReadData(ctx, dummyVal)
+				if ctx.HasError() {
+					return
+				}
+				ctx.decDepth()
+				return
+			}
+		}
+		if !hasFieldDefs {
+			ctx.SetError(DeserializationErrorf("cannot skip struct type %d without field definitions", info.TypeID))
 			return
 		}
-		fieldDefs = typeDef.fieldDefs
 	}
 
 	for _, fieldDef := range fieldDefs {
-		// Use FieldDef's trackRef and nullable to determine if ref flag was written by Java
-		// Java writes ref flag based on its FieldDef, not based on type rules
 		readRefFlag := fieldDef.trackRef || fieldDef.nullable
-		// For struct-like fields (struct, ext), type info is written in the buffer
 		readTypeInfo := isStructFieldType(fieldDef.typeSpec)
 		SkipFieldValueWithTypeFlag(ctx, fieldDef, readRefFlag, readTypeInfo)
 		if ctx.HasError() {
@@ -624,14 +641,11 @@ func skipValue(ctx *ReadContext, fieldDef FieldDef, readRefFlag bool, isField bo
 
 	internalID := TypeId(typeIDNum)
 	// Handle struct-like types
-	if internalID == COMPATIBLE_STRUCT || internalID == STRUCT ||
-		internalID == NAMED_STRUCT || internalID == NAMED_COMPATIBLE_STRUCT {
-		// If type_info is provided (from SkipAnyValue), use skipStruct directly
+	if isStructTypeId(internalID) {
 		if typeInfo != nil {
 			skipStruct(ctx, typeInfo)
 			return
 		}
-		// Otherwise we need to read type info
 		ti := readKnownTypeInfoForSkip(ctx, typeIDNum)
 		if ctx.HasError() {
 			return
@@ -639,12 +653,27 @@ func skipValue(ctx *ReadContext, fieldDef FieldDef, readRefFlag bool, isField bo
 		skipStruct(ctx, ti)
 		return
 	}
-	if internalID == ENUM || internalID == NAMED_ENUM {
+	if isEnumTypeId(internalID) {
 		// Enum values are encoded as ordinal only (VarUint32Small7) for xlang.
 		_ = ctx.buffer.ReadVarUint32Small7(err)
 		return
 	}
-	if internalID == EXT || internalID == NAMED_EXT || internalID == TYPED_UNION || internalID == NAMED_UNION {
+	if isUnionTypeId(internalID) {
+		if !ctx.enterDepth() {
+			return
+		}
+		_ = ctx.buffer.ReadVarUint32(err) // case_id
+		if ctx.HasError() {
+			return
+		}
+		SkipAnyValue(ctx, true)
+		if ctx.HasError() {
+			return
+		}
+		ctx.decDepth()
+		return
+	}
+	if isExtTypeId(internalID) {
 		if typeInfo == nil {
 			typeInfo = readKnownTypeInfoForSkip(ctx, typeIDNum)
 			if ctx.HasError() {
@@ -652,7 +681,6 @@ func skipValue(ctx *ReadContext, fieldDef FieldDef, readRefFlag bool, isField bo
 			}
 		}
 		if typeInfo != nil && typeInfo.Serializer != nil {
-			// Use the serializer to read and discard the value
 			if typeInfo.Type == nil {
 				ctx.SetError(DeserializationErrorf("cannot skip type %d without a concrete registered type", typeIDNum))
 				return
@@ -753,39 +781,8 @@ func skipValue(ctx *ReadContext, fieldDef FieldDef, readRefFlag bool, isField bo
 	case MAP:
 		skipMap(ctx, fieldDef)
 
-	case UNION, TYPED_UNION, NAMED_UNION:
-		if !ctx.enterDepth() {
-			return
-		}
-		_ = ctx.buffer.ReadVarUint32(err) // case_id
-		if ctx.HasError() {
-			return
-		}
-		SkipAnyValue(ctx, true)
-		if ctx.HasError() {
-			return
-		}
-		ctx.decDepth()
-
 	case NONE:
 		return
-
-	// Struct types
-	case COMPATIBLE_STRUCT, NAMED_COMPATIBLE_STRUCT, STRUCT, NAMED_STRUCT:
-		if typeInfo != nil {
-			skipStruct(ctx, typeInfo)
-			return
-		}
-		// Dynamic fields write type info into the buffer, so read it first.
-		ti := readTypeInfoForSkip(ctx, TypeId(typeIDNum))
-		if ctx.HasError() {
-			return
-		}
-		skipStruct(ctx, ti)
-
-	// Enum types
-	case ENUM:
-		_ = ctx.buffer.ReadVarUint32Small7(err)
 
 	// Unsigned integer types
 	case UINT8:
@@ -808,10 +805,6 @@ func skipValue(ctx *ReadContext, fieldDef FieldDef, readRefFlag bool, isField bo
 		// UNKNOWN (0) is used for polymorphic types in cross-language serialization
 		// We need to read the actual type info to know how to skip
 		SkipAnyValue(ctx, false)
-
-	// Named extension types - not yet supported
-	case NAMED_EXT:
-		ctx.SetError(DeserializationErrorf("unsupported type for skip: NAMED_EXT (%d)", typeIDNum))
 
 	// Unsupported types
 	default:

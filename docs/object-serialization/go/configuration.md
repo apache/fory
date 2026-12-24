@@ -26,7 +26,7 @@ Fory Go uses a functional options pattern for configuration. This allows you to 
 ### Default Configuration
 
 ```go
-import "github.com/apache/fory/go/fory"
+import "github.com/apache/fory/go/fory/v2"
 
 f := fory.New(fory.WithXlang(true))
 ```
@@ -226,7 +226,10 @@ xlang := fory.New(fory.WithXlang(true))
 The default `Fory` instance is **NOT thread-safe**. For concurrent use, use the thread-safe wrapper:
 
 ```go
-import "github.com/apache/fory/go/fory/threadsafe"
+import (
+    "github.com/apache/fory/go/fory/v2"
+    "github.com/apache/fory/go/fory/v2/threadsafe"
+)
 
 // Create thread-safe Fory with same options
 f := threadsafe.New(
@@ -252,10 +255,10 @@ The thread-safe wrapper:
 
 ### Global Thread-Safe Instance
 
-For convenience, the threadsafe package provides global functions:
+For convenience, the `threadsafe` package provides global functions that work directly for concrete structs without registration:
 
 ```go
-import "github.com/apache/fory/go/fory/threadsafe"
+import "github.com/apache/fory/go/fory/v2/threadsafe"
 
 // Uses a global thread-safe instance with default configuration
 data, err := threadsafe.Marshal(&myValue)
@@ -319,15 +322,16 @@ buf.Reset()
 For simple structs without circular references:
 
 ```go
-f := fory.New(fory.WithXlang(true))
+f := fory.New()
 
 type Config struct {
     Host string
     Port int32
 }
 
-f.RegisterStruct(Config{}, 1)
 data, _ := f.Serialize(&Config{Host: "localhost", Port: 8080})
+var out Config
+_ = f.Deserialize(data, &out)
 ```
 
 ### Graph Structures
@@ -335,20 +339,21 @@ data, _ := f.Serialize(&Config{Host: "localhost", Port: 8080})
 For data with circular references:
 
 ```go
-f := fory.New(fory.WithXlang(true), fory.WithTrackRef(true))
+f := fory.New(fory.WithTrackRef(true))
 
 type Node struct {
     Value int32
     Next  *Node `fory:"ref"`
 }
 
-f.RegisterStruct(Node{}, 1)
 n1 := &Node{Value: 1}
 n2 := &Node{Value: 2}
 n1.Next = n2
 n2.Next = n1  // Circular reference
 
 data, _ := f.Serialize(n1)
+var out *Node
+_ = f.Deserialize(data, &out)
 ```
 
 ### Schema Evolution
@@ -371,14 +376,12 @@ type UserV2 struct {
 
 // Serialize with V1 in native mode. Compatible mode is the default.
 f1 := fory.New(fory.WithXlang(false))
-f1.RegisterStruct(UserV1{}, 1)
 data, _ := f1.Serialize(&UserV1{ID: 1, Name: "Alice"})
 
 // Deserialize into V2 - Email will have zero value
 f2 := fory.New(fory.WithXlang(false))
-f2.RegisterStruct(UserV2{}, 1)
 var user UserV2
-f2.Deserialize(data, &user)
+_ = f2.Deserialize(data, &user)
 ```
 
 ### High-Performance Concurrent
@@ -395,7 +398,6 @@ f := threadsafe.New(
     fory.WithXlang(true),
     fory.WithMaxDepth(30),
 )
-f.RegisterStruct(Request{}, 1)
 
 // Process requests concurrently
 for req := range requests {

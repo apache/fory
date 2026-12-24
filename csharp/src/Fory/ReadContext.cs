@@ -21,15 +21,132 @@ namespace Apache.Fory;
 
 internal sealed class CheckedTypeMeta
 {
-    internal CheckedTypeMeta(TypeMeta typeMeta, TypeInfo? owner)
+    private readonly bool _isSharedLocal;
+    private Type? _lastTargetType;
+    private TypeMeta? _lastAdaptedTypeMeta;
+    private Type[]? _adaptedTargetTypes;
+    private TypeMeta[]? _adaptedTypeMetas;
+    private int _adaptedCount;
+
+    internal CheckedTypeMeta(
+        TypeMeta typeMeta,
+        TypeInfo? owner,
+        Type? initialTargetType = null,
+        TypeMeta? initialAdaptedTypeMeta = null,
+        bool isSharedLocal = false)
     {
         TypeMeta = typeMeta;
         Owner = owner;
+        _isSharedLocal = isSharedLocal;
+        if (initialTargetType is not null && initialAdaptedTypeMeta is not null)
+        {
+            _lastTargetType = initialTargetType;
+            _lastAdaptedTypeMeta = initialAdaptedTypeMeta;
+        }
     }
 
     internal TypeMeta TypeMeta { get; }
 
     internal TypeInfo? Owner { get; }
+
+    internal bool IsSharedLocal => _isSharedLocal;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryGetAdapted(Type targetType, out TypeMeta adapted)
+    {
+        if (ReferenceEquals(_lastTargetType, targetType))
+        {
+            adapted = _lastAdaptedTypeMeta!;
+            return true;
+        }
+
+        if (_isSharedLocal || _adaptedCount == 0)
+        {
+            adapted = null!;
+            return false;
+        }
+
+        return TryGetAdaptedSlow(targetType, out adapted);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryGetAdaptedSlow(Type targetType, out TypeMeta adapted)
+    {
+        Type[]? targetTypes = _adaptedTargetTypes;
+        TypeMeta[]? typeMetas = _adaptedTypeMetas;
+        if (targetTypes is not null && typeMetas is not null)
+        {
+            for (int i = 0; i < _adaptedCount; i++)
+            {
+                if (ReferenceEquals(targetTypes[i], targetType))
+                {
+                    adapted = typeMetas[i];
+                    _lastTargetType = targetType;
+                    _lastAdaptedTypeMeta = adapted;
+                    return true;
+                }
+            }
+        }
+
+        adapted = null!;
+        return false;
+    }
+
+    internal void StoreAdapted(Type targetType, TypeMeta adapted)
+    {
+        // Shared local TypeMeta entries on TypeInfo are immutable across Fory instances and threads.
+        if (_isSharedLocal)
+        {
+            return;
+        }
+
+        if (_lastTargetType is null)
+        {
+            _lastTargetType = targetType;
+            _lastAdaptedTypeMeta = adapted;
+            return;
+        }
+
+        if (ReferenceEquals(_lastTargetType, targetType))
+        {
+            _lastAdaptedTypeMeta = adapted;
+            return;
+        }
+
+        if (_adaptedTargetTypes is null)
+        {
+            _adaptedTargetTypes = [_lastTargetType, targetType];
+            _adaptedTypeMetas = [_lastAdaptedTypeMeta!, adapted];
+            _adaptedCount = 2;
+            _lastTargetType = targetType;
+            _lastAdaptedTypeMeta = adapted;
+            return;
+        }
+
+        for (int i = 0; i < _adaptedCount; i++)
+        {
+            if (ReferenceEquals(_adaptedTargetTypes[i], targetType))
+            {
+                _adaptedTypeMetas![i] = adapted;
+                _lastTargetType = targetType;
+                _lastAdaptedTypeMeta = adapted;
+                return;
+            }
+        }
+
+        if (_adaptedCount == _adaptedTargetTypes.Length)
+        {
+            int newLength = _adaptedTargetTypes.Length * 2;
+            Array.Resize(ref _adaptedTargetTypes, newLength);
+            Array.Resize(ref _adaptedTypeMetas, newLength);
+        }
+
+        _adaptedTargetTypes[_adaptedCount] = targetType;
+        _adaptedTypeMetas![_adaptedCount] = adapted;
+        _adaptedCount++;
+        _lastTargetType = targetType;
+        _lastAdaptedTypeMeta = adapted;
+    }
 }
 
 public sealed class ReadContext
@@ -55,6 +172,7 @@ public sealed class ReadContext
     private readonly Dictionary<object, int> _remoteSchemaVersionsByType = [];
     private readonly Config _config;
     private long _totalAcceptedSchemaVersions;
+    private int _anonymousUnboundSchemaVersions;
     internal long _remainingGraphMemoryBytes;
     internal long _remainingUnbackedContainerItems;
 
@@ -259,36 +377,87 @@ public sealed class ReadContext
     internal CheckedTypeMeta StoreRemoteTypeMeta(
         ulong headerHash,
         TypeMeta typeMeta,
-        TypeInfo? owner)
+        TypeInfo? owner,
+        Type? targetType = null,
+        TypeMeta? adaptedTypeMeta = null,
+        bool isAnonymousSkip = false)
     {
         if (_typeMetasByHash.TryGetValue(headerHash, out CheckedTypeMeta? cached) &&
             cached is not null)
         {
+            if (targetType is not null && adaptedTypeMeta is not null)
+            {
+                TryCacheTargetAdaptation(cached, targetType, adaptedTypeMeta);
+            }
+
             return cached;
         }
 
-        object? typeKey = TypeMetaCacheKey(typeMeta);
-        CheckedTypeMeta checkedTypeMeta = new(typeMeta, owner);
+        if (typeMeta.IdentityKind == IdentityKind.Unbound && (isAnonymousSkip || targetType is null))
+        {
+            CheckedTypeMeta anonChecked = new(typeMeta, owner: null);
+            if (_anonymousUnboundSchemaVersions < _config.MaxSchemaVersionsPerType)
+            {
+                _typeMetasByHash.Set(headerHash, anonChecked);
+                _anonymousUnboundSchemaVersions++;
+            }
+
+            return anonChecked;
+        }
+
+        object? typeKey = TypeMetaCacheKey(typeMeta, targetType);
+        CheckedTypeMeta checkedTypeMeta = new(typeMeta, owner, targetType, adaptedTypeMeta);
         // Full caches still decode valid metadata; only the root reference table retains it.
         if (typeKey is not null)
         {
             _typeMetasByHash.Set(headerHash, checkedTypeMeta);
             RecordRemoteTypeMetaVersion(typeKey);
         }
+
         return checkedTypeMeta;
     }
 
+    internal void TryCacheTargetAdaptation(
+        CheckedTypeMeta checkedTypeMeta,
+        Type targetType,
+        TypeMeta adaptedTypeMeta)
+    {
+        if (checkedTypeMeta.IsSharedLocal)
+        {
+            return;
+        }
+
+        if (checkedTypeMeta.TypeMeta.IdentityKind == IdentityKind.Unbound)
+        {
+            object? typeKey = TypeMetaCacheKey(checkedTypeMeta.TypeMeta, targetType);
+            if (typeKey is null)
+            {
+                return;
+            }
+
+            checkedTypeMeta.StoreAdapted(targetType, adaptedTypeMeta);
+            RecordRemoteTypeMetaVersion(typeKey);
+            return;
+        }
+
+        checkedTypeMeta.StoreAdapted(targetType, adaptedTypeMeta);
+    }
+
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-    private object? TypeMetaCacheKey(TypeMeta typeMeta)
+    private object? TypeMetaCacheKey(TypeMeta typeMeta, Type? targetType = null)
     {
         object typeKey;
-        if (typeMeta.RegisterByName)
+        if (typeMeta.IdentityKind == IdentityKind.ByName)
         {
             typeKey = $"{typeMeta.NamespaceName.Value}\0{typeMeta.TypeName.Value}";
         }
-        else if (typeMeta.UserTypeId.HasValue)
+        else if (typeMeta.IdentityKind == IdentityKind.ById && typeMeta.UserTypeId.HasValue)
         {
             typeKey = typeMeta.UserTypeId.Value;
+        }
+        else if (typeMeta.IdentityKind == IdentityKind.Unbound && targetType is not null)
+        {
+            typeKey = targetType;
         }
         else
         {
@@ -359,7 +528,8 @@ public sealed class ReadContext
 
         Reader.MoveBack(sizeof(ulong));
         TypeMeta typeMeta = DecodeTypeMeta();
-        if (TypeResolver.TryGetLocalTypeInfo(typeMeta, out TypeInfo exactLocal))
+        if (TypeResolver.TryGetLocalTypeInfo(typeMeta, out TypeInfo exactLocal) &&
+            exactLocal.HasWireTypeMeta)
         {
             TypeInfo.TypeMetaCacheEntry local = exactLocal.GetTypeMetaCacheEntry(TrackRef);
             // DecodeTypeMeta validated this first miss. The 52-bit hash alone selects the local
@@ -378,7 +548,11 @@ public sealed class ReadContext
         }
         else
         {
-            checkedTypeMeta = StoreRemoteTypeMeta(typeMeta.HeaderHash, typeMeta, owner: null);
+            checkedTypeMeta = StoreRemoteTypeMeta(
+                typeMeta.HeaderHash,
+                typeMeta,
+                owner: null,
+                isAnonymousSkip: typeMeta.IdentityKind == IdentityKind.Unbound);
         }
         StoreTypeMetaRef(checkedTypeMeta, index);
         return checkedTypeMeta.TypeMeta;

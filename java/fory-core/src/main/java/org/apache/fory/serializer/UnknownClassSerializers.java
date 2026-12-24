@@ -141,16 +141,23 @@ public final class UnknownClassSerializers {
     }
 
     private int resolveTypeId(TypeDef typeDef) {
+      int specTypeId = typeDef.getClassSpec().typeId;
+      if (specTypeId >= 0) {
+        return specTypeId;
+      }
       if (typeDef.getClassSpec().isEnum) {
         if (typeDef.isNamed()) {
           return Types.NAMED_ENUM;
         }
-        return Types.ENUM;
+        return typeDef.isRegisteredById() ? Types.TYPED_ENUM : Types.ENUM;
+      }
+      if (typeDef.isCompatible()) {
+        return Types.COMPATIBLE_STRUCT;
       }
       if (typeDef.isNamed()) {
-        return typeDef.isCompatible() ? Types.NAMED_COMPATIBLE_STRUCT : Types.NAMED_STRUCT;
+        return Types.NAMED_STRUCT;
       }
-      return typeDef.isCompatible() ? Types.COMPATIBLE_STRUCT : Types.STRUCT;
+      return typeDef.isRegisteredById() ? Types.TYPED_STRUCT : Types.STRUCT;
     }
 
     @Override
@@ -158,7 +165,9 @@ public final class UnknownClassSerializers {
       MemoryBuffer buffer = writeContext.getBuffer();
       UnknownClass.UnknownStruct value = (UnknownClass.UnknownStruct) v;
       int typeId = resolveTypeId(value.typeDef);
-      int userTypeId = value.typeDef.isNamed() ? -1 : value.typeDef.getUserTypeId();
+      // Only non-evolving TYPED_* wire types carry inline varuint32 userTypeId after typeId;
+      // COMPATIBLE_STRUCT embeds userTypeId inside its TypeDef, and UNBOUND carries none.
+      int userTypeId = Types.isTypedUserType(typeId) ? value.typeDef.getUserTypeId() : -1;
       int typeIdSize = 1;
       int userTypeIdSize = userTypeId != -1 ? computeVarUInt32Size(userTypeId) : 0;
       if (config.isXlang()) {

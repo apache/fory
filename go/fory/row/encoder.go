@@ -23,7 +23,7 @@ import (
 	"reflect"
 	"time"
 
-	fory "github.com/apache/fory/go/fory"
+	fory "github.com/apache/fory/go/fory/v2"
 )
 
 // Encoder converts values of struct type T to and from row bytes using

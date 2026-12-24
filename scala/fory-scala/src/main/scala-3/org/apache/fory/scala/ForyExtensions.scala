@@ -20,10 +20,17 @@
 package org.apache.fory.scala
 
 import org.apache.fory.BaseFory
+import org.apache.fory.memory.MemoryBuffer
 
 import scala.reflect.ClassTag
 
 extension (fory: BaseFory)
+  def deserialize[T](bytes: Array[Byte])(using tag: ClassTag[T]): T =
+    fory.deserialize(bytes, tag.runtimeClass.asInstanceOf[Class[T]])
+
+  def deserialize[T](buffer: MemoryBuffer)(using tag: ClassTag[T]): T =
+    fory.deserialize(buffer, tag.runtimeClass.asInstanceOf[Class[T]])
+
   def register[T](using serializer: ForySerializer[T], tag: ClassTag[T]): Unit =
     ForySerializer.registerModule(fory, tag.runtimeClass.asInstanceOf[Class[T]], null, null, null)
 

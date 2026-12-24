@@ -53,18 +53,15 @@ Create `src/main/kotlin/KotlinExample.kt`:
 ```kotlin
 import org.apache.fory.ThreadSafeFory
 import org.apache.fory.kotlin.ForyKotlin
+import org.apache.fory.kotlin.deserialize
 
 data class User(val id: Long, val name: String)
 
 fun main() {
-    val fory: ThreadSafeFory = ForyKotlin.builder()
-        .withXlang(true)
-        .requireClassRegistration(true)
-        .buildThreadSafeFory()
-    fory.register(User::class.java, 1)
+    val fory: ThreadSafeFory = ForyKotlin.builder().buildThreadSafeFory()
 
     val bytes = fory.serialize(User(1, "Alice"))
-    val decoded = fory.deserialize(bytes) as User
+    val decoded = fory.deserialize<User>(bytes)
     println(decoded.name)
 }
 ```
@@ -74,6 +71,10 @@ If the project applies Gradle's `application` plugin, run its application task:
 ```bash
 ./gradlew run
 ```
+
+`fory.deserialize<User>(bytes)` deserializes concrete and generic target types without registering
+them; see [type registration](../object-serialization/java/type-registration.md) when using
+polymorphic fields, untyped reads, custom serializers, or special native classes.
 
 Use xlang mode when a peer uses a different Fory implementation family; use native mode for data
 within the JVM Fory implementation family. Continue with

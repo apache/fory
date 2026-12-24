@@ -340,19 +340,27 @@ func TestCallbackReadRestoresBuffer(t *testing.T) {
 	require.Equal(t, int32(7), streamValue)
 }
 
-func TestUnregisteredStructSerializationFails(t *testing.T) {
+func TestUnregisteredStructSerializationRoundTripAndDynamicAnyRejection(t *testing.T) {
 	value := explicitRegistrationUser{Name: "bob"}
 
 	fory := NewFory(WithXlang(true), WithCompatible(false), WithRefTracking(false))
 	buf := NewByteBuffer(nil)
 	err := fory.SerializeWithCallback(buf, value, nil)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "must be registered explicitly")
+	require.NoError(t, err)
+
+	var decoded explicitRegistrationUser
+	require.NoError(t, fory.Deserialize(buf.Bytes(), &decoded))
+	require.Equal(t, value, decoded)
+
+	var dyn any
+	require.Error(t, fory.Deserialize(buf.Bytes(), &dyn))
 
 	fory = NewFory(WithXlang(true), WithCompatible(false), WithRefTracking(false))
-	_, err = fory.Marshal(&value)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "must be registered explicitly")
+	data, err := fory.Marshal(&value)
+	require.NoError(t, err)
+	var decoded2 explicitRegistrationUser
+	require.NoError(t, fory.Unmarshal(data, &decoded2))
+	require.Equal(t, value, decoded2)
 }
 
 func TestRegisterById(t *testing.T) {

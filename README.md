@@ -276,7 +276,7 @@ for complete CMake, Bazel, and source-build details.
 **Go**
 
 ```bash
-go get github.com/apache/fory/go/fory
+go get github.com/apache/fory/go/fory/v2
 ```
 
 **JavaScript/TypeScript**
@@ -362,15 +362,23 @@ smaller size. For xlang payloads, set compatible mode to `false` only after
 verifying that every language uses the same schema, or when native types are
 generated from Fory schema IDL.
 
-For xlang, all peers must agree on type identity. Name-based registration is
-easier to read in examples. Numeric IDs are smaller and faster, but they require
-coordination across every reader and writer.
+For statically typed cross-language reads where the reader passes the expected
+target type, peers do not need to register types and only need matching field
+schemas (or compatible mode). Explicit type registration is needed only for
+polymorphic fields, untyped/dynamic reads, or custom serializers. When
+registration is used, name-based registration is easier to read and coordinate,
+while numeric IDs are smaller and faster.
 
 ## Cross-Language Serialization
 
-Xlang mode writes the cross-language Fory wire format. Bytes produced by one
-language implementation can be read by another when every peer uses the same type identity,
-compatible mode setting, and field schema.
+Xlang mode is Fory's default wire format. Bytes produced by one language
+implementation can be read by another directly when the reader passes the
+declared target type and peers use matching compatible mode and field schemas.
+Register types explicitly (by numeric ID or name, before the first root
+operation) only when using polymorphic fields, untyped/dynamic deserialization,
+custom serializers, or AOT targets such as GraalVM Native Image. When the
+reader supplies a declared target type, unregistered, ID-registered, and
+name-registered peers interoperate cleanly.
 
 **Java**
 
@@ -384,15 +392,14 @@ public class Example {
   }
 
   public static void main(String[] args) {
-    Fory fory = Fory.builder().withXlang(true).build();
-    fory.register(Person.class, "example.Person");
+    Fory fory = Fory.builder().build();
 
     Person person = new Person();
     person.name = "Alice";
     person.age = 30;
 
     byte[] bytes = fory.serialize(person);
-    Person decoded = (Person) fory.deserialize(bytes);
+    Person decoded = fory.deserialize(bytes, Person.class);
     System.out.println(decoded.name);
   }
 }
@@ -410,11 +417,10 @@ class Person:
     name: str
     age: pyfory.Int32
 
-fory = pyfory.Fory(xlang=True)
-fory.register_type(Person, name="example.Person")
+fory = pyfory.Fory()
 
 data = fory.serialize(Person("Alice", 30))
-person = fory.deserialize(data)
+person = fory.deserialize(data, Person)
 print(person.name)
 ```
 
@@ -426,7 +432,7 @@ package main
 import (
     "fmt"
 
-    "github.com/apache/fory/go/fory"
+    "github.com/apache/fory/go/fory/v2"
 )
 
 type Person struct {
@@ -435,12 +441,12 @@ type Person struct {
 }
 
 func main() {
-    f := fory.New(fory.WithXlang(true))
-    if err := f.RegisterStructByName(Person{}, "example.Person"); err != nil {
+    f := fory.New()
+
+    data, err := f.Serialize(&Person{Name: "Alice", Age: 30})
+    if err != nil {
         panic(err)
     }
-
-    data, _ := f.Serialize(&Person{Name: "Alice", Age: 30})
     var person Person
     if err := f.Deserialize(data, &person); err != nil {
         panic(err)
@@ -461,8 +467,7 @@ struct Person {
 }
 
 fn main() -> Result<(), Error> {
-    let mut fory = Fory::builder().xlang(true).build();
-    fory.register_by_name::<Person>("example.Person")?;
+    let fory = Fory::builder().build();
 
     let bytes = fory.serialize(&Person {
         name: "Alice".to_string(),
@@ -491,8 +496,7 @@ struct Person {
 FORY_STRUCT(Person, name, age);
 
 int main() {
-  auto fory = Fory::builder().xlang(true).build();
-  fory.register_struct<Person>("example.Person");
+  auto fory = Fory::builder().build();
 
   auto bytes = fory.serialize(Person{"Alice", 30}).value();
   Person person = fory.deserialize<Person>(bytes).value();
@@ -505,19 +509,15 @@ int main() {
 ```ts
 import Fory, { Type } from "@apache-fory/core";
 
-const personType = Type.struct(
-  { typeName: "example.Person" },
-  {
-    name: Type.string(),
-    age: Type.int32(),
-  },
-);
+const personType = Type.struct({
+  name: Type.string(),
+  age: Type.int32(),
+});
 
 const fory = new Fory();
-const { serialize, deserialize } = fory.register(personType);
 
-const bytes = serialize({ name: "Alice", age: 30 });
-const person = deserialize(bytes);
+const bytes = fory.serialize({ name: "Alice", age: 30 }, personType);
+const person = fory.deserialize(bytes, personType);
 console.log(person.name);
 ```
 
@@ -534,7 +534,6 @@ public sealed class Person
 }
 
 Fory fory = Fory.Builder().Build();
-fory.Register<Person>("example", "Person");
 
 byte[] bytes = fory.Serialize(new Person { Name = "Alice", Age = 30 });
 Person person = fory.Deserialize<Person>(bytes);
@@ -563,11 +562,7 @@ class Person {
 
 void main() {
   final fory = Fory();
-  PersonFory.register(
-    fory,
-    Person,
-    name: 'example.Person',
-  );
+  PersonForyModule.register(fory, Person);
 
   final bytes = fory.serialize(Person()
     ..name = 'Alice'
@@ -577,8 +572,10 @@ void main() {
 }
 ```
 
-Dart uses the xlang wire format directly. Generate the companion file before
-running:
+Because Dart AOT has no reflection, `PersonForyModule.register(fory, Person)`
+binds the generated codec for `Person` (and nested same-library types) without
+assigning a wire ID or name. Dart uses the xlang wire format directly. Generate
+the companion file before running:
 
 ```bash
 dart run build_runner build
@@ -596,7 +593,6 @@ struct Person {
 }
 
 let fory = Fory()
-try fory.register(Person.self, name: "example.Person")
 
 let bytes = try fory.serialize(Person(name: "Alice", age: 30))
 let person: Person = try fory.deserialize(bytes)
@@ -610,11 +606,10 @@ import org.apache.fory.scala.ForyScala
 
 case class Person(name: String, age: Int)
 
-val fory = ForyScala.builder().withXlang(true).build()
-fory.register(classOf[Person], "example.Person")
+val fory = ForyScala.builder().build()
 
 val bytes = fory.serialize(Person("Alice", 30))
-val person = fory.deserialize(bytes).asInstanceOf[Person]
+val person = fory.deserialize(bytes, classOf[Person])
 println(person.name)
 ```
 
@@ -622,21 +617,22 @@ println(person.name)
 
 ```kotlin
 import org.apache.fory.kotlin.ForyKotlin
+import org.apache.fory.kotlin.deserialize
 
 data class Person(val name: String, val age: Int)
 
 fun main() {
-    val fory = ForyKotlin.builder().withXlang(true).build()
-    fory.register(Person::class.java, "example.Person")
+    val fory = ForyKotlin.builder().build()
 
     val bytes = fory.serialize(Person("Alice", 30))
-    val person = fory.deserialize(bytes) as Person
+    val person = fory.deserialize<Person>(bytes)
     println(person.name)
 }
 ```
 
-For shared/circular references, polymorphism, numeric IDs versus names, and
-type-mapping rules, see the [cross-language guide](docs/object-serialization/xlang.md) and
+For shared/circular references, polymorphism, type registration for dynamic or
+untyped reads, and type-mapping rules, see the
+[cross-language guide](docs/object-serialization/xlang.md) and
 [type mapping specification](docs/specification/xlang_type_mapping.md).
 
 ## Native Serialization
@@ -652,8 +648,13 @@ Choose Java native mode for Java/JVM-only replacements of JDK serialization,
 Kryo, FST, Hessian, or Java-only Protocol Buffers payloads. Choose Python native
 mode when replacing pickle or cloudpickle for Python-only payloads.
 
-Keep class/type registration enabled for untrusted input. See the language guides
-for language-specific security and compatibility settings.
+Keep strict registration enabled (`requireClassRegistration(true)` in Java,
+`strict=True` in Python) for untrusted input. Ordinary data classes still
+deserialize with a declared target type without explicit registration; register
+types explicitly when using polymorphic fields, untyped reads, custom
+serializers, or non-data native classes such as JDK hooks or Python callables.
+See the language guides for language-specific security and compatibility
+settings.
 
 **Java**
 
@@ -662,35 +663,35 @@ Fory fory = Fory.builder()
     .withXlang(false)
     .requireClassRegistration(true)
     .build();
-// Register, serialize, and deserialize as in the xlang example above.
+// Serialize and deserialize with a target type as in the xlang example above.
 ```
 
 **Python**
 
 ```python
 fory = pyfory.Fory(xlang=False, ref=True)
-# Register, serialize, and deserialize as in the xlang example above.
+# Serialize and deserialize with a target type as in the xlang example above.
 ```
 
 **Go**
 
 ```go
 f := fory.New(fory.WithXlang(false))
-// Register, serialize, and deserialize as in the xlang example above.
+// Serialize and deserialize with a target type as in the xlang example above.
 ```
 
 **Rust**
 
 ```rust
-let mut fory = Fory::builder().xlang(false).build();
-// Register, serialize, and deserialize as in the xlang example above.
+let fory = Fory::builder().xlang(false).build();
+// Serialize and deserialize with a target type as in the xlang example above.
 ```
 
 **C++**
 
 ```cpp
 auto fory = Fory::builder().xlang(false).build();
-// Register, serialize, and deserialize as in the xlang example above.
+// Serialize and deserialize with a target type as in the xlang example above.
 ```
 
 **Scala**
@@ -702,7 +703,7 @@ val fory = ForyScala.builder()
   .withXlang(false)
   .requireClassRegistration(true)
   .build()
-// Register, serialize, and deserialize as in the xlang example above.
+// Serialize and deserialize with a target type as in the xlang example above.
 ```
 
 **Kotlin**
@@ -714,7 +715,7 @@ val fory = ForyKotlin.builder()
     .withXlang(false)
     .requireClassRegistration(true)
     .build()
-// Register, serialize, and deserialize as in the xlang example above.
+// Serialize and deserialize with a target type as in the xlang example above.
 ```
 
 ## Schema IDL
@@ -822,7 +823,7 @@ int secondScore = scores.getInt32(1);
 **Go**
 
 ```go
-import "github.com/apache/fory/go/fory/row"
+import "github.com/apache/fory/go/fory/v2/row"
 
 type User struct {
     Id     int32
