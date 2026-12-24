@@ -20,7 +20,6 @@
 package org.apache.fory.codegen;
 
 import static org.testng.Assert.assertEquals;
-import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotNull;
 import static org.testng.Assert.assertTrue;
 import static org.testng.Assert.expectThrows;
@@ -29,15 +28,19 @@ import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.net.URLClassLoader;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import org.apache.fory.Fory;
 import org.apache.fory.TestUtils;
 import org.apache.fory.builder.ObjectCodecBuilder;
@@ -135,28 +138,52 @@ public class CodeGeneratorTest {
   }
 
   @Test
-  public void tryDuplicateCompileConcurrent() throws InterruptedException {
-    ExecutorService executorService = Executors.newFixedThreadPool(10);
-    ByteArrayClassLoader classLoader = new ByteArrayClassLoader(new HashMap<>());
-    AtomicBoolean hasException = new AtomicBoolean(false);
-    AtomicReference<ClassLoader> prevLoader = new AtomicReference<>();
-    for (int i = 0; i < 1000; i++) {
-      executorService.execute(
-          () -> {
-            try {
-              ClassLoader newLoader = tryDuplicateCompile(classLoader);
-              if (prevLoader.get() != null) {
-                Assert.assertSame(newLoader, prevLoader.get());
-                prevLoader.set(newLoader);
-              }
-            } catch (Exception e) {
-              hasException.set(true);
-            }
-          });
+  public void testConcurrentFirstCompilation() throws Exception {
+    int callers = 16;
+    ExecutorService executor = Executors.newFixedThreadPool(callers);
+    try {
+      for (int round = 0; round < 100; round++) {
+        CodeGenerator generator = new CodeGenerator(getClass().getClassLoader());
+        CyclicBarrier start = new CyclicBarrier(callers);
+        List<Callable<ClassLoader>> tasks = new ArrayList<>();
+        for (int i = 0; i < callers; i++) {
+          // Race both independent compilations and callers sharing the same compile result.
+          String name = "Generated" + i % 4;
+          CompileUnit unit =
+              new CompileUnit("demo", name, "package demo; public class " + name + " {}");
+          tasks.add(
+              () -> {
+                start.await(10, TimeUnit.SECONDS);
+                ClassLoader loader = generator.compile(unit);
+                Assert.assertSame(
+                    loader.loadClass(unit.getQualifiedClassName()).getClassLoader(), loader);
+                return loader;
+              });
+        }
+        for (Future<ClassLoader> result : executor.invokeAll(tasks, 30, TimeUnit.SECONDS)) {
+          Assert.assertSame(result.get(), generator.getClassLoader());
+        }
+      }
+    } finally {
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(30, TimeUnit.SECONDS));
     }
-    executorService.shutdown();
-    assertTrue(executorService.awaitTermination(30, TimeUnit.SECONDS));
-    assertFalse(hasException.get());
+  }
+
+  @Test
+  public void tryDuplicateCompileConcurrent() throws Exception {
+    ExecutorService executor = Executors.newFixedThreadPool(10);
+    ByteArrayClassLoader loader = new ByteArrayClassLoader(new HashMap<>());
+    try {
+      Callable<ClassLoader> compile = () -> tryDuplicateCompile(loader);
+      for (Future<ClassLoader> result :
+          executor.invokeAll(Collections.nCopies(1000, compile), 30, TimeUnit.SECONDS)) {
+        Assert.assertSame(result.get(), loader);
+      }
+    } finally {
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(30, TimeUnit.SECONDS));
+    }
   }
 
   @Test
