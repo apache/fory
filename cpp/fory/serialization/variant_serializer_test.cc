@@ -210,8 +210,8 @@ struct XlangUnionCppStruct {
   FORY_STRUCT(XlangUnionCppStruct, FORY_PROPERTY(union, get_union, set_union));
 };
 
-// Simulates Java's StructWithUnion2 where the Union2 field is nullable
-// by default.
+// Java's StructWithUnion2.union is non-nullable by default in xlang mode.
+// This peer models the same field with an explicit @Nullable annotation.
 struct XlangUnionNullablePeerStruct {
   using UnionType = std::optional<std::variant<std::string, int64_t>>;
   UnionType union_;
@@ -240,7 +240,7 @@ TEST(VariantSerializerTest, XlangCompatibleStructWithUnionProperty) {
   XlangUnionCppStruct expected2;
   expected2.union_ = static_cast<int64_t>(42);
 
-  // 1. Nullable peer (like Java) -> non-nullable C++ struct
+  // 1. Nullable peer -> non-nullable C++ struct
   XlangUnionNullablePeerStruct peer1;
   peer1.union_ = std::variant<std::string, int64_t>(std::string("hello"));
   XlangUnionNullablePeerStruct peer2;
@@ -270,7 +270,7 @@ TEST(VariantSerializerTest, XlangCompatibleStructWithUnionProperty) {
   ASSERT_EQ(decoded_null.value().union_.index(), 0u);
   EXPECT_EQ(decoded_null.value(), XlangUnionCppStruct{});
 
-  // 3. Non-nullable C++ struct -> nullable peer (like Java)
+  // 3. Non-nullable C++ struct -> nullable peer
   auto back1 = fory_cpp.serialize(decoded1.value());
   ASSERT_TRUE(back1.ok()) << back1.error().to_string();
   auto peer_back1 =
