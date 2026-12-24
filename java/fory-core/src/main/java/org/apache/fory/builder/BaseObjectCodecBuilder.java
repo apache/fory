@@ -745,6 +745,14 @@ public abstract class BaseObjectCodecBuilder extends CodecBuilder {
     if (!SerializationFieldInfo.isFinalReplacementField(typeResolver, cls)) {
       return getOrCreateSerializer(cls);
     }
+    // Built-in leaves such as Instant also declare writeReplace. Keep their concrete read
+    // return type so the generated reader does not charge them an extra level of depth.
+    TypeInfo resolved = typeResolver(r -> r.getTypeInfo(cls, false));
+    if (resolved != null
+        && !Types.isUserDefinedType(resolved.getTypeId())
+        && !(resolved.getSerializer() instanceof ReplaceResolveSerializer)) {
+      return getOrCreateSerializer(cls);
+    }
     // A container element of the same class still needs the resolver's serializer. Generated
     // classes are shared across registries, so select the field codec in the constructor.
     String key = "replacementField:" + cls.getName();

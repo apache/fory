@@ -29,12 +29,15 @@ import static org.testng.Assert.assertTrue;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.primitives.ImmutableIntArray;
+import java.io.ObjectInputStream;
 import java.io.Serializable;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
+import lombok.SneakyThrows;
 import org.apache.fory.Fory;
 import org.apache.fory.ForyTestBase;
 import org.apache.fory.annotation.ForyField;
@@ -83,6 +86,30 @@ public class FinalFieldReplaceResolveSerializerTest extends ForyTestBase {
   @Data
   public static class PlainKeyHolder {
     private final PlainKey key;
+  }
+
+  public static class TimedNode {
+    public TimedNode child;
+    public Instant time;
+  }
+
+  public static final class ValidatedNode implements Serializable {
+    public ValidatedNode child;
+    public transient boolean validated;
+
+    private Object readResolve() {
+      return this;
+    }
+
+    @SneakyThrows
+    private void readObject(ObjectInputStream in) {
+      in.defaultReadObject();
+      in.registerValidation(() -> validated = true, 0);
+    }
+  }
+
+  public static class NodeHolder {
+    public ValidatedNode node;
   }
 
   public interface KeyValue {
@@ -215,6 +242,28 @@ public class FinalFieldReplaceResolveSerializerTest extends ForyTestBase {
           registered.getSerializer(ResolvedKeyHolder.class).getClass(),
           unregistered.getSerializer(ResolvedKeyHolder.class).getClass());
     }
+  }
+
+  @Test
+  public void testBuiltInFieldDepth() {
+    Fory fory = builder().withCodegen(true).withAsyncCompilation(false).withMaxDepth(2).build();
+    TimedNode root = new TimedNode();
+    root.child = new TimedNode();
+    root.child.time = Instant.EPOCH;
+    TimedNode decoded = (TimedNode) fory.deserialize(fory.serialize(root));
+    assertTrue(fory.getSerializer(TimedNode.class) instanceof Generated);
+    assertEquals(decoded.child.time, Instant.EPOCH);
+  }
+
+  @Test
+  public void testNestedValidation() {
+    Fory fory = replacementFory(false, false, false);
+    NodeHolder holder = new NodeHolder();
+    holder.node = new ValidatedNode();
+    holder.node.child = new ValidatedNode();
+    NodeHolder decoded = (NodeHolder) fory.deserialize(fory.serialize(holder));
+    assertTrue(decoded.node.validated);
+    assertTrue(decoded.node.child.validated);
   }
 
   @Test
