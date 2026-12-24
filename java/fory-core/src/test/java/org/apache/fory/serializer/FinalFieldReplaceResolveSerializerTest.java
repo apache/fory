@@ -204,6 +204,10 @@ public class FinalFieldReplaceResolveSerializerTest extends ForyTestBase {
     };
     assertEquals(unregistered.serialize(holder), compact);
     assertEquals(registered.deserialize(compact), holder);
+    // Reading the field must initialize the same data serializer used by a standalone key.
+    ReplaceResolveSerializer keySerializer =
+        (ReplaceResolveSerializer) registered.getSerializer(ResolvedKey.class);
+    assertNotNull(keySerializer.jdkMethodInfoWriteCache.objectSerializer);
     assertEquals(registered.serialize(holder), compact);
     if (codegen) {
       assertTrue(registered.getSerializer(ResolvedKeyHolder.class) instanceof Generated);
