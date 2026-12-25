@@ -421,8 +421,7 @@ public class CPPXlangTest extends XlangTestBase {
   @Override
   @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
   public void testUnionXlang(boolean enableCodegen) throws java.io.IOException {
-    // Skip: C++ doesn't have Union xlang support yet
-    throw new SkipException("Skipping testUnionXlang: C++ Union xlang support not implemented");
+    super.testUnionXlang(enableCodegen);
   }
 
   @Test(groups = "xlang", dataProvider = "enableCodegenParallel")

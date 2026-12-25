@@ -276,53 +276,38 @@ public class CodeGenerator {
     }
   }
 
-  /**
-   * Define classes in classloader, create a new classloader if classes can' be loaded into previous
-   * classloader.
-   */
   private ClassLoader defineClasses(Map<String, byte[]> classes) {
-    if (classes.isEmpty()) {
-      return getClassLoader();
-    }
-    ClassLoader resultClassLoader = null;
-    boolean isByteArrayClassLoader;
+    ByteArrayClassLoader loader;
     synchronized (classLoaderLock) {
-      isByteArrayClassLoader = classLoader instanceof ByteArrayClassLoader;
-      if (isByteArrayClassLoader) {
-        resultClassLoader = classLoader;
+      if (classes.isEmpty()) {
+        return classLoader;
       }
+      // DefineState is shared by all compilations. Publish the first batch and its loader
+      // together so no caller can observe a definition recorded for a different loader.
+      if (!(classLoader instanceof ByteArrayClassLoader)) {
+        loader = new ByteArrayClassLoader(classes, classLoader);
+        for (String path : classes.keySet()) {
+          getDefineState(fullClassNameFromClassFilePath(path)).defined = true;
+        }
+        classLoader = loader;
+        return loader;
+      }
+      loader = (ByteArrayClassLoader) classLoader;
     }
-    if (isByteArrayClassLoader) {
-      for (Map.Entry<String, byte[]> entry : classes.entrySet()) {
-        String className = fullClassNameFromClassFilePath(entry.getKey());
-        DefineState defineState = getDefineState(className);
-        // Avoid multi-compile unit classes define operation collision with single compile unit.
-        if (!defineState.defined) { // class not defined yet.
-          synchronized (defineState.lock) {
-            if (!defineState.defined) { // class not defined yet.
-              // Even if multiple compile unit is inter-dependent, they can still be defined
-              // separately.
-              ((ByteArrayClassLoader) (resultClassLoader))
-                  .defineClassPublic(className, entry.getValue());
-              defineState.defined = true;
-            }
+    // Overlapping batches can define unrelated classes in parallel.
+    for (Map.Entry<String, byte[]> entry : classes.entrySet()) {
+      String className = fullClassNameFromClassFilePath(entry.getKey());
+      DefineState defineState = getDefineState(className);
+      if (!defineState.defined) {
+        synchronized (defineState.lock) {
+          if (!defineState.defined) {
+            loader.defineClassPublic(className, entry.getValue());
+            defineState.defined = true;
           }
         }
       }
-    } else {
-      synchronized (classLoaderLock) {
-        ByteArrayClassLoader bytesClassLoader = new ByteArrayClassLoader(classes, classLoader);
-        for (String k : classes.keySet()) {
-          String className = fullClassNameFromClassFilePath(k);
-          DefineState defineState = getDefineState(className);
-          defineState.defined = true; // avoid duplicate def throws LinkError.
-        }
-        // Set up a class loader that finds and defined the generated classes.
-        classLoader = bytesClassLoader;
-        resultClassLoader = bytesClassLoader;
-      }
     }
-    return resultClassLoader;
+    return loader;
   }
 
   public CompletableFuture<Class<?>[]> asyncCompile(CompileUnit... compileUnits) {
