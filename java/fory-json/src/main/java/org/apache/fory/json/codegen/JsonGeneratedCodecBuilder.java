@@ -167,11 +167,7 @@ final class JsonGeneratedCodecBuilder extends CodecBuilder {
     value = inline(value);
     Method setter = property.readSetter();
     if (setter != null) {
-      Class<?> rawType = setter.getParameterTypes()[0];
-      TypeRef<?> typeRef = TypeRef.of(setter.getGenericParameterTypes()[0]);
-      if (!rawType.isAssignableFrom(value.type().getRawType())) {
-        value = tryInlineCast(value, typeRef);
-      }
+      value = setterValue(setter, object, value);
       if (DirectMethodCodegen.sourceNameable(setter)) {
         return new Expression.Invoke(object, setter.getName(), value);
       }
@@ -207,11 +203,7 @@ final class JsonGeneratedCodecBuilder extends CodecBuilder {
     value = inline(value);
     Method setter = declaration.readAccessor().setter();
     if (setter != null) {
-      Class<?> rawType = setter.getParameterTypes()[0];
-      TypeRef<?> typeRef = TypeRef.of(setter.getGenericParameterTypes()[0]);
-      if (!rawType.isAssignableFrom(value.type().getRawType())) {
-        value = tryInlineCast(value, typeRef);
-      }
+      value = setterValue(setter, object, value);
       if (DirectMethodCodegen.sourceNameable(setter)) {
         return new Expression.Invoke(object, setter.getName(), value);
       }
@@ -229,6 +221,34 @@ final class JsonGeneratedCodecBuilder extends CodecBuilder {
         object,
         readDescriptor(declaration.readAccessor().field()),
         tryInlineCast(value, TypeRef.of(declaration.readAccessor().field().getGenericType())));
+  }
+
+  private Expression setterValue(Method setter, Expression object, Expression value) {
+    Class<?> rawType = setter.getParameterTypes()[0];
+    TypeRef<?> typeRef = TypeRef.of(setter.getGenericParameterTypes()[0]);
+    if (sourcePublicAccessible(rawType) && hasOverload(setter, object.type().getRawType())) {
+      // A same-name overload can win Java overload resolution for a bare null or a more specific
+      // value type, so cast to the exact parameter type to call the selected setter. A type
+      // variable parameter renders as its erasure, which is the selected method's JVM signature.
+      return new Expression.Cast(value, typeRef, "castedValue", true, false);
+    }
+    return rawType.isAssignableFrom(value.type().getRawType())
+        ? value
+        : tryInlineCast(value, typeRef);
+  }
+
+  private static boolean hasOverload(Method setter, Class<?> owner) {
+    for (Method method : owner.getMethods()) {
+      // A bridge from overriding a generic setter is not a source-level overload.
+      if (method.getParameterCount() == 1
+          && !method.isBridge()
+          && !method.isSynthetic()
+          && method.getName().equals(setter.getName())
+          && !method.equals(setter)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   void addDirectMethod(String name, Class<?> returnType, Object... parameters) {

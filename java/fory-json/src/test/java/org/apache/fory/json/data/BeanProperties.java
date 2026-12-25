@@ -19,6 +19,12 @@
 
 package org.apache.fory.json.data;
 
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import org.apache.fory.json.annotation.JsonProperty;
+
 public final class BeanProperties {
   private BeanProperties() {}
 
@@ -127,6 +133,194 @@ public final class BeanProperties {
     public void setValue(int value) {}
 
     public void setValue(String value) {}
+  }
+
+  public static final class StatusCode {
+    private final int value;
+
+    public StatusCode(int value) {
+      this.value = value;
+    }
+  }
+
+  /** The String overload adds an offset so a wrong overload is visible in the stored value. */
+  public static final class GetterTypedSetterBean {
+    private int status;
+
+    public int getStatus() {
+      return status;
+    }
+
+    public void setStatus(int status) {
+      this.status = status;
+    }
+
+    public void setStatus(String status) {
+      this.status = Integer.parseInt(status) + 1000;
+    }
+  }
+
+  public static final class ObjectOverloadSetterBean {
+    private int status;
+
+    public int getStatus() {
+      return status;
+    }
+
+    public void setStatus(int status) {
+      this.status = status;
+    }
+
+    public void setStatus(StatusCode code) {
+      this.status = code.value + 1000;
+    }
+  }
+
+  public static final class FieldTypedSetterBean {
+    private int count;
+
+    public void setCount(int count) {
+      this.count = count;
+    }
+
+    public void setCount(String count) {
+      this.count = Integer.parseInt(count) + 1000;
+    }
+
+    public static int count(FieldTypedSetterBean value) {
+      return value.count;
+    }
+  }
+
+  public static final class GenericOverloadSetterBean {
+    private List<String> tags = new ArrayList<>();
+
+    public List<String> getTags() {
+      return tags;
+    }
+
+    public void setTags(List<String> tags) {
+      this.tags = tags;
+    }
+
+    public void setTags(String tags) {
+      this.tags = Arrays.asList(tags.split(","));
+    }
+  }
+
+  /** Generated readers write JSON null with setNull, which is ambiguous between two references. */
+  public static final class BoxedOverloadSetterBean {
+    private Integer count = 9;
+
+    public Integer getCount() {
+      return count;
+    }
+
+    public void setCount(Integer count) {
+      this.count = count;
+    }
+
+    public void setCount(String count) {
+      this.count = -1;
+    }
+  }
+
+  public static final class ReferenceOverloadSetterBean {
+    private BigDecimal amount = BigDecimal.ONE;
+
+    public BigDecimal getAmount() {
+      return amount;
+    }
+
+    public void setAmount(BigDecimal amount) {
+      this.amount = amount;
+    }
+
+    public void setAmount(String amount) {
+      this.amount = new BigDecimal(amount).add(BigDecimal.TEN);
+    }
+  }
+
+  public static class OverloadParent {
+    private int status;
+
+    public int getStatus() {
+      return status;
+    }
+
+    public void setStatus(int status) {
+      this.status = status;
+    }
+  }
+
+  public static final class OverloadChild extends OverloadParent {
+    public void setStatus(String status) {
+      super.setStatus(Integer.parseInt(status) + 1000);
+    }
+  }
+
+  public static final class UnmatchedSetterBean {
+    public int getStatus() {
+      return 1;
+    }
+
+    public void setStatus(String status) {}
+
+    public void setStatus(long status) {}
+  }
+
+  public static final class MultiOverloadSetterBean {
+    private int status;
+
+    public int getStatus() {
+      return status;
+    }
+
+    public void setStatus(String status) {
+      this.status = 1000;
+    }
+
+    public void setStatus(long status) {
+      this.status = 2000;
+    }
+
+    public void setStatus(int status) {
+      this.status = status;
+    }
+  }
+
+  public static final class AnnotatedOverloadSetterBean {
+    private int status;
+
+    public int getStatus() {
+      return status;
+    }
+
+    public void setStatus(int status) {
+      this.status = status;
+    }
+
+    @JsonProperty("code")
+    public void setStatus(String status) {
+      this.status = 1000;
+    }
+  }
+
+  public static final class GenericOverloadBox<T> {
+    private T value;
+
+    public T getValue() {
+      return value;
+    }
+
+    public void setValue(T value) {
+      this.value = value;
+    }
+
+    // Java binds a bare null argument to this more specific overload instead of setValue(T).
+    public void setValue(String value) {
+      throw new IllegalStateException("String overload must not be selected");
+    }
   }
 
   public static final class ConflictingTypesBean {
