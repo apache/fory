@@ -70,22 +70,6 @@ impl std::hash::Hash for MetaString {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_invalid_utf8_meta_string() {
-        let err = TYPE_NAME_DECODER
-            .decode(&[0xff], Encoding::Utf8)
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("invalid UTF-8 meta string"),
-            "unexpected error: {err}"
-        );
-    }
-}
-
 static EMPTY: OnceLock<MetaString> = OnceLock::new();
 
 impl MetaString {
@@ -619,5 +603,21 @@ impl MetaStringDecoder {
             }
         }
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_utf8_meta_string() {
+        let err = TYPE_NAME_DECODER
+            .decode(&[0xff], Encoding::Utf8)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid UTF-8 meta string"),
+            "unexpected error: {err}"
+        );
     }
 }

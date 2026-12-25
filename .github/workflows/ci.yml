@@ -232,7 +232,8 @@ jobs:
         uses: actions/setup-java@v6
         with:
           java-version: ${{ matrix.java-version }}
-          distribution: "temurin"
+          # Use Zulu for JDKs outside the runner's Temurin cache.
+          distribution: ${{ matrix.java-version == '27' && 'zulu' || 'temurin' }}
       - name: Cache Maven local repository
         uses: actions/cache@v6
         with:
@@ -533,11 +534,11 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Set up JDK 21
-        uses: actions/setup-java@v6
-        with:
-          java-version: 21
-          distribution: "temurin"
+      - &macos-jdk-21
+        name: Use preinstalled JDK 21
+        run: |
+          echo "JAVA_HOME=${JAVA_HOME_21_arm64:?}" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_21_arm64/bin" >> "$GITHUB_PATH"
       - name: Cache Maven local repository
         uses: actions/cache@v6
         with:
@@ -594,11 +595,7 @@ jobs:
         uses: actions/setup-python@v7.1.0
         with:
           python-version: 3.11
-      - name: Set up JDK 21
-        uses: actions/setup-java@v6
-        with:
-          java-version: 21
-          distribution: "temurin"
+      - *macos-jdk-21
       - name: Cache Maven local repository
         uses: actions/cache@v6
         with:
@@ -758,7 +755,8 @@ jobs:
         uses: actions/setup-java@v6
         with:
           java-version: ${{ matrix.java-version }}
-          distribution: "temurin"
+          # ubuntu-latest also lacks a cached Temurin 8.
+          distribution: ${{ (matrix.java-version == '8' || matrix.java-version == '27') && 'zulu' || 'temurin' }}
       - name: Cache Maven local repository
         uses: actions/cache@v6
         with:
@@ -1140,11 +1138,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7.0.1
-      - name: Set up JDK 21
-        uses: actions/setup-java@v6
-        with:
-          java-version: 21
-          distribution: "temurin"
+      - *macos-jdk-21
       - name: Set up Python 3.11
         uses: actions/setup-python@v7.1.0
         with:
@@ -1267,18 +1261,6 @@ jobs:
         uses: actions/setup-python@v7.1.0
         with:
           python-version: 3.11
-      - name: Set up Java 11
-        uses: actions/setup-java@v6
-        with:
-          java-version: 11
-          distribution: temurin
-      - name: Cache Maven local repository
-        uses: actions/cache@v6
-        with:
-          path: ~/.m2/repository
-          key: ${{ runner.os }}-maven-${{ hashFiles('**/pom.xml') }}
-          restore-keys: |
-            ${{ runner.os }}-maven-
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
