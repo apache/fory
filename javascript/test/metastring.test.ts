@@ -62,4 +62,44 @@ describe("meta string", () => {
     expect(metaStringReader.readTypeName(reader)).toBe("second");
     expect(metaStringReader.readTypeName(reader)).toBe("first");
   });
+
+  test("writes a hash for strings over 16 bytes", () => {
+    const metaStringWriter = new MetaStringWriter();
+    const namespace = metaStringWriter.encodeNamespace("com.example.someverylongpackagename");
+    const encodedBytes = namespace.bytes.getBytes();
+    expect(encodedBytes.length).toBe(22);
+    const writer = new BinaryWriter({});
+    metaStringWriter.writeBytes(writer, namespace);
+    metaStringWriter.writeBytes(writer, namespace);
+    const bytes = writer.dump();
+
+    // Header, little-endian hash, encoded bytes, then a reference to string 0.
+    expect(bytes.length).toBe(1 + 8 + 22 + 1);
+    expect(bytes[0]).toBe(22 << 1);
+    // The hash low byte is the encoding; the other seven bytes equal Java's
+    // EncodedMetaString hash for the same encoded bytes.
+    expect(bytes[1]).toBe(namespace.bytes.getEncoding());
+    expect(Array.from(bytes.subarray(2, 9))).toEqual([0xf3, 0xd9, 0xa8, 0xa8, 0xf3, 0x54, 0x4a]);
+    expect(Array.from(bytes.subarray(9, 31))).toEqual(Array.from(encodedBytes));
+    expect(bytes[31]).toBe((1 << 1) | 1);
+
+    const reader = readerFor(bytes);
+    const metaStringReader = new MetaStringReader();
+    expect(metaStringReader.readNamespace(reader)).toBe("com.example.someverylongpackagename");
+    expect(metaStringReader.readNamespace(reader)).toBe("com.example.someverylongpackagename");
+  });
+
+  test("reads the hash layout written by Java", () => {
+    // Java's frame for the same namespace, with encoding ALL_TO_LOWER_SPECIAL (4) in the hash low byte.
+    const javaFrame = new Uint8Array([
+      0x2c, 0x04, 0xf3, 0xd9, 0xa8, 0xa8, 0xf3, 0x54, 0x4a, 0x09, 0xcc, 0xd1, 0x2e, 0x06, 0x3d,
+      0x64, 0xd4, 0x9c, 0xc2, 0x54, 0x91, 0xc2, 0xdc, 0xd3, 0x3c, 0x02, 0x50, 0x0c, 0x46, 0x81,
+      0x84,
+    ]);
+    const reader = readerFor(javaFrame);
+    expect(new MetaStringReader().readNamespace(reader)).toBe(
+      "com.example.someverylongpackagename",
+    );
+    expect(reader.readGetCursor()).toBe(javaFrame.length);
+  });
 });

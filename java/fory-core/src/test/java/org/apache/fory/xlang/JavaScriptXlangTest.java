@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.apache.fory.Fory;
 import org.apache.fory.memory.MemoryBuffer;
+import org.apache.fory.memory.MemoryUtils;
 import org.testng.Assert;
 import org.testng.SkipException;
 import org.testng.annotations.AfterClass;
@@ -336,6 +337,22 @@ public class JavaScriptXlangTest extends XlangTestBase {
   @Test(groups = "xlang", dataProvider = "enableCodegenParallel")
   public void testColor(boolean enableCodegen) throws java.io.IOException {
     super.testColor(enableCodegen);
+  }
+
+  @Test(groups = "xlang")
+  public void testLongMetaString() throws java.io.IOException {
+    String caseName = "test_long_meta_string";
+    Fory fory = Fory.builder().withXlang(true).withCompatible(false).build();
+    // The namespace encodes to more than 16 bytes, so its meta string carries a 64-bit hash.
+    fory.register(Color.class, "com.example.someverylongpackagename", "color");
+
+    MemoryBuffer buffer = MemoryUtils.buffer(64);
+    fory.serialize(buffer, Color.Red);
+
+    ExecutionContext ctx = prepareExecution(caseName, buffer.getBytes(0, buffer.writerIndex()));
+    runPeer(ctx);
+    MemoryBuffer buffer2 = readBuffer(ctx.dataFile());
+    Assert.assertEquals(fory.deserialize(buffer2), Color.Red);
   }
 
   @Test(groups = "xlang", dataProvider = "enableCodegenParallel")

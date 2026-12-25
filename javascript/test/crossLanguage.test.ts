@@ -729,6 +729,19 @@ describe("bool", () => {
 
     writeToFile(writer.dump() as Buffer);
   });
+
+  test("test_long_meta_string", () => {
+    const fory = new Fory({ compatible: false });
+    const Color = { Green: 0, Red: 1, Blue: 2, White: 3 };
+    const { serialize, deserialize } = fory.register(
+      Type.enum({ namespace: "com.example.someverylongpackagename", typeName: "color" }, Color),
+    );
+    const color = deserialize(content);
+    expect(color).toEqual(Color.Red);
+    // Use the enum serializer: a plain number passed to fory.serialize would be written as an int.
+    writeToFile(serialize(color) as Buffer);
+  });
+
   test("test_struct_with_list", () => {
     const fory = new Fory({
       compatible: true,

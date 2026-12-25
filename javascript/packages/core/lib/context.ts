@@ -37,6 +37,7 @@ import {
   markCompatibleScalarRead,
 } from "./compatible/scalar";
 import { markCompatibleSkipRead } from "./compatible/field";
+import { x64hash128 } from "./murmurHash3";
 
 type TypeResolverLike = {
   config: Config;
@@ -244,10 +245,34 @@ function compatibleArrayToListTypeInfo(elementTypeId: number): TypeInfo {
   });
 }
 
+// Meta strings with more than this many encoded bytes carry a 64-bit hash on the wire.
+const SMALL_STRING_THRESHOLD = 16;
+
+// Same value as Java's EncodedMetaString.computeHash: the encoding lives in the low byte.
+function computeMetaStringHash(bytes: Uint8Array, encoding: number): bigint {
+  let hash = x64hash128(bytes, 47).getBigInt64(0);
+  if (hash < 0n) {
+    // Java's Math.abs leaves Long.MIN_VALUE negative; BigInt would not overflow without asIntN.
+    hash = BigInt.asIntN(64, -hash);
+  }
+  if (hash === 0n) {
+    hash += 256n;
+  }
+  return BigInt.asIntN(64, (hash & ~0xffn) | BigInt(encoding & 0xff));
+}
+
 class MetaStringBytes {
   dynamicWriteStringId = -1;
+  // Computed once per meta string; only written when the bytes exceed SMALL_STRING_THRESHOLD.
+  readonly hash: bigint;
 
-  constructor(public bytes: MetaString) {}
+  constructor(public bytes: MetaString) {
+    const data = bytes.getBytes();
+    this.hash =
+      data.byteLength > SMALL_STRING_THRESHOLD
+        ? computeMetaStringHash(data, bytes.getEncoding())
+        : 0n;
+  }
 }
 
 export class RefWriter {
@@ -316,7 +341,11 @@ export class MetaStringWriter {
       this.disposeMetaStringBytes.push(bytes);
       const len = bytes.bytes.getBytes().byteLength;
       writer.writeVarUInt32(len << 1);
-      if (len !== 0) {
+      if (len > SMALL_STRING_THRESHOLD) {
+        // Large meta strings write the 64-bit hash instead of a separate encoding byte.
+        writer.reserve(8);
+        writer.writeInt64(bytes.hash);
+      } else if (len !== 0) {
         writer.writeUint8(bytes.bytes.getEncoding());
       }
       writer.buffer(bytes.bytes.getBytes());
@@ -342,6 +371,18 @@ export class MetaStringWriter {
   }
 }
 
+// Reads the encoding of a new, non-empty meta string. A large meta string stores it in the low byte
+// of its little-endian 64-bit hash, so read that byte and skip the other seven. The reader keeps no
+// hash-keyed cache, so the hash itself is not needed or validated here.
+function readMetaStringEncoding(reader: BinaryReader, len: number): number {
+  if (len > SMALL_STRING_THRESHOLD) {
+    const encoding = reader.readUint8();
+    reader.readSkip(7);
+    return encoding;
+  }
+  return reader.readUint8();
+}
+
 export class MetaStringReader {
   private names: string[] = [];
   private namespaceDecoder = new MetaStringDecoder(".", "_");
@@ -357,7 +398,7 @@ export class MetaStringReader {
       this.names.push("");
       return "";
     }
-    const encoding = reader.readUint8();
+    const encoding = readMetaStringEncoding(reader, len);
     const name = this.typenameDecoder.decode(reader, len, encoding);
     this.names.push(name);
     return name;
@@ -373,7 +414,7 @@ export class MetaStringReader {
       this.names.push("");
       return "";
     }
-    const encoding = reader.readUint8();
+    const encoding = readMetaStringEncoding(reader, len);
     const name = this.namespaceDecoder.decode(reader, len, encoding);
     this.names.push(name);
     return name;
