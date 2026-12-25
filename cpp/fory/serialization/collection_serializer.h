@@ -655,21 +655,24 @@ inline T read_same_type_info_element(ReadContext &ctx,
   }
 }
 
-template <bool MeasureProgress, typename T, typename Container>
-inline bool
-read_same_type_info_collection_body(Container &result, ReadContext &ctx,
-                                    uint32_t length, const TypeInfo &type_info,
-                                    Harness::ReadAsFn elem_reader) {
-  uint32_t checkpoint_item = 0;
-  uint64_t checkpoint_byte = 0;
-  if constexpr (MeasureProgress) {
-    checkpoint_byte = ctx.buffer().logical_reader_index();
-  }
+template <typename T, typename = void>
+struct has_type_info_read_dispatch : std::false_type {};
+
+template <typename T>
+struct has_type_info_read_dispatch<
+    T, std::void_t<typename Serializer<T>::TypeInfoReadDispatch>>
+    : std::true_type {};
+
+template <bool MeasureProgress, typename Container, typename ReadFn>
+FORY_ALWAYS_INLINE bool read_same_type_info_elements_loop(
+    Container &result, ReadContext &ctx, uint32_t length,
+    [[maybe_unused]] uint32_t &checkpoint_item,
+    [[maybe_unused]] uint64_t &checkpoint_byte, ReadFn &&read_elem) {
   for (uint32_t i = 0; i < length; ++i) {
+    auto elem = read_elem();
     if (FORY_PREDICT_FALSE(ctx.has_error())) {
       return false;
     }
-    auto elem = read_same_type_info_element<T>(ctx, type_info, elem_reader);
     collection_insert(result, std::move(elem));
     if constexpr (MeasureProgress) {
       const uint32_t completed = i + 1;
@@ -689,6 +692,46 @@ read_same_type_info_collection_body(Container &result, ReadContext &ctx,
                ctx, length - checkpoint_item, checkpoint_byte);
   }
   return true;
+}
+
+template <bool MeasureProgress, typename T, typename Container>
+inline bool
+read_same_type_info_collection_body(Container &result, ReadContext &ctx,
+                                    uint32_t length, const TypeInfo &type_info,
+                                    Harness::ReadAsFn elem_reader) {
+  uint32_t checkpoint_item = 0;
+  uint64_t checkpoint_byte = 0;
+  if constexpr (MeasureProgress) {
+    checkpoint_byte = ctx.buffer().logical_reader_index();
+  }
+  if constexpr (has_type_info_read_dispatch<T>::value &&
+                !is_std_shared_ptr_v<T> && !is_std_unique_ptr_v<T>) {
+    if (FORY_PREDICT_FALSE(ctx.has_error())) {
+      return false;
+    }
+    const auto dispatch =
+        Serializer<T>::resolve_type_info_read_dispatch(ctx, type_info);
+    if (FORY_PREDICT_FALSE(ctx.has_error())) {
+      return false;
+    }
+    if (FORY_PREDICT_TRUE(dispatch.use_fast_path)) {
+      return read_same_type_info_elements_loop<MeasureProgress>(
+          result, ctx, length, checkpoint_item, checkpoint_byte,
+          [&ctx]() { return Serializer<T>::read_data_fast(ctx); });
+    }
+    return read_same_type_info_elements_loop<MeasureProgress>(
+        result, ctx, length, checkpoint_item, checkpoint_byte,
+        [&ctx, evolved = dispatch.evolved_type_info]() {
+          return Serializer<T>::read_compatible_evolved(ctx, evolved);
+        });
+  }
+  if (FORY_PREDICT_FALSE(ctx.has_error())) {
+    return false;
+  }
+  return read_same_type_info_elements_loop<MeasureProgress>(
+      result, ctx, length, checkpoint_item, checkpoint_byte, [&]() {
+        return read_same_type_info_element<T>(ctx, type_info, elem_reader);
+      });
 }
 
 template <bool MeasureProgress, typename T, typename Alloc>
@@ -1541,14 +1584,28 @@ template <typename Alloc> struct Serializer<std::vector<bool, Alloc>> {
     }
     Buffer &buffer = ctx.buffer();
     uint32_t writer_index = buffer.writer_index();
+    const size_t size = vec.size();
     writer_index += buffer.put_var_uint32_unchecked(
-        writer_index, static_cast<uint32_t>(vec.size()));
-    for (size_t i = 0; i < vec.size(); ++i) {
-      buffer.unsafe_put_byte(writer_index + i,
-                             static_cast<uint8_t>(vec[i] ? 1 : 0));
+        writer_index, static_cast<uint32_t>(size));
+    uint8_t *dst = buffer.data() + writer_index;
+    size_t i = 0;
+    auto it = vec.cbegin();
+    for (; i + 8 <= size; i += 8) {
+      uint8_t tmp[8];
+      tmp[0] = static_cast<uint8_t>(*it++);
+      tmp[1] = static_cast<uint8_t>(*it++);
+      tmp[2] = static_cast<uint8_t>(*it++);
+      tmp[3] = static_cast<uint8_t>(*it++);
+      tmp[4] = static_cast<uint8_t>(*it++);
+      tmp[5] = static_cast<uint8_t>(*it++);
+      tmp[6] = static_cast<uint8_t>(*it++);
+      tmp[7] = static_cast<uint8_t>(*it++);
+      std::memcpy(dst + i, tmp, sizeof(tmp));
     }
-    buffer.unsafe_set_writer_index(writer_index +
-                                   static_cast<uint32_t>(vec.size()));
+    for (; i < size; ++i, ++it) {
+      dst[i] = static_cast<uint8_t>(*it);
+    }
+    buffer.unsafe_set_writer_index(writer_index + static_cast<uint32_t>(size));
   }
 
   static inline void write_data_generic(const std::vector<bool, Alloc> &vec,
@@ -1591,8 +1648,29 @@ template <typename Alloc> struct Serializer<std::vector<bool, Alloc>> {
     Buffer &buffer = ctx.buffer();
     if (size > 0) {
       const uint8_t *src = buffer.data() + buffer.reader_index();
-      for (uint32_t i = 0; i < size; ++i) {
-        result[i] = (src[i] != 0);
+      auto out = result.begin();
+      uint32_t i = 0;
+      for (; i + 8 <= size; i += 8) {
+        uint8_t tmp[8];
+        std::memcpy(tmp, src + i, sizeof(tmp));
+        uint64_t chunk;
+        std::memcpy(&chunk, tmp, sizeof(chunk));
+        if (chunk != 0) {
+          out[0] = (tmp[0] != 0);
+          out[1] = (tmp[1] != 0);
+          out[2] = (tmp[2] != 0);
+          out[3] = (tmp[3] != 0);
+          out[4] = (tmp[4] != 0);
+          out[5] = (tmp[5] != 0);
+          out[6] = (tmp[6] != 0);
+          out[7] = (tmp[7] != 0);
+        }
+        out += 8;
+      }
+      for (; i < size; ++i, ++out) {
+        if (src[i] != 0) {
+          *out = true;
+        }
       }
       buffer.unsafe_increase_reader_index(size);
     }

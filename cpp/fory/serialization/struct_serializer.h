@@ -5004,6 +5004,54 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
   // section 5.4.4 When deserializing List<Base> where all elements are same
   // concrete type, we read type info once and pass it to all element
   // deserializers
+  struct TypeInfoReadDispatch {
+    const TypeInfo *evolved_type_info = nullptr;
+    bool use_fast_path = true;
+  };
+
+  static FORY_ALWAYS_INLINE TypeInfoReadDispatch
+  resolve_type_info_read_dispatch(ReadContext &ctx, const TypeInfo &type_info) {
+    if (!ctx.is_compatible() || !type_info.type_meta) {
+      return {nullptr, true};
+    }
+    if (type_info.exact_local_schema) {
+      return {nullptr, true};
+    }
+    const TypeInfo *remote = &type_info;
+    if (type_info.local_slot_index !=
+        TypeResolver::local_type_slot_index<T>()) {
+      remote = ctx.template adapt_struct_meta_for<T>(&type_info, ctx.error());
+      if (FORY_PREDICT_FALSE(ctx.has_error())) {
+        return {nullptr, false};
+      }
+      if (FORY_PREDICT_FALSE(remote == nullptr)) {
+        ctx.set_error(Error::type_error("Remote type metadata not available"));
+        return {nullptr, false};
+      }
+    }
+    auto local_res =
+        ctx.type_resolver().template get_or_init_local_type_info<T>();
+    if (FORY_PREDICT_FALSE(!local_res.ok())) {
+      ctx.set_error(std::move(local_res).error());
+      return {nullptr, false};
+    }
+    const TypeInfo *local = local_res.value();
+    if (!local->type_meta) {
+      ctx.set_error(Error::type_error(
+          "Type metadata not initialized for requested struct"));
+      return {nullptr, false};
+    }
+    if (!remote->type_meta) {
+      ctx.set_error(Error::type_error("Remote type metadata not available"));
+      return {nullptr, false};
+    }
+    if (remote->exact_local_schema ||
+        remote->type_meta->hash == local->type_meta->hash) {
+      return {nullptr, true};
+    }
+    return {remote, false};
+  }
+
   static T read_with_type_info(ReadContext &ctx, RefMode ref_mode,
                                const TypeInfo &type_info) {
     // Smart-pointer owners pass RefMode::None after consuming their envelope.
