@@ -308,6 +308,16 @@ public class TimeSerializersTest extends ForyTestBase {
             .requireClassRegistration(false)
             .withCompatible(false)
             .build();
+
+    ZonedDateTime original = ZonedDateTime.parse("2024-10-27T02:30:00+01:00[Europe/Paris]");
+    serDeCheckSerializerAndEqual(fory, original, "ZonedDateTimeSerializer");
+
+    ZonedDateTime originalWithEarlierOffset =
+        ZonedDateTime.parse("2024-10-27T02:30:00+02:00[Europe/Paris]");
+    serDeCheckSerializerAndEqual(fory, originalWithEarlierOffset, "ZonedDateTimeSerializer");
+    Assert.assertEquals(fory.copy(original), original);
+    Assert.assertEquals(fory.copy(originalWithEarlierOffset), originalWithEarlierOffset);
+
     serDeCheckSerializerAndEqual(
         fory,
         ZonedDateTime.of(Year.MIN_VALUE, Month.JANUARY.getValue(), 1, 0, 0, 0, 0, ZoneOffset.UTC),
