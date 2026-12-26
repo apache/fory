@@ -1945,40 +1945,83 @@ class MethodSerializer(Serializer):
         return method
 
 
+def _mangle_slot_name(cls: type, name: str) -> str:
+    if name.startswith("__") and not name.endswith("__"):
+        prefix = cls.__name__.lstrip("_")
+        if prefix:
+            return f"_{prefix}{name}"
+    return name
+
+
 class ObjectSerializer(Serializer):
     """Serializer for regular Python objects.
-    It serializes objects based on `__dict__` or `__slots__`.
+    It serializes objects based on `__dict__` and/or `__slots__`.
     """
 
     def __init__(self, type_resolver, clz: type):
         super().__init__(type_resolver, clz)
-        # If the class defines __slots__, compute and store a sorted list once
-        slots = getattr(clz, "__slots__", None)
-        self._slot_field_names = None
-        if slots is not None:
-            # __slots__ can be a string or iterable of strings
-            if isinstance(slots, str):
-                slots = [slots]
-            self._slot_field_names = sorted(slots)
+        # Walk the full MRO so inherited slots and private (mangled) slots are
+        # preserved, and keep __dict__ attributes when a subclass adds one.
+        slot_descriptors = {}
+        has_slots = False
+        has_dict = False
+        for cls in reversed(clz.__mro__):
+            cls_dict = vars(cls)
+            if "__slots__" in cls_dict:
+                has_slots = True
+                raw_slots = cls_dict["__slots__"]
+                if isinstance(raw_slots, str):
+                    raw_slots = (raw_slots,)
+                for slot_name in raw_slots:
+                    if slot_name == "__dict__":
+                        has_dict = True
+                        continue
+                    if slot_name == "__weakref__":
+                        continue
+                    mangled = _mangle_slot_name(cls, slot_name)
+                    descriptor = cls_dict.get(mangled)
+                    if isinstance(descriptor, types.MemberDescriptorType):
+                        slot_descriptors[mangled] = descriptor
+            elif cls is not object and "__dict__" in cls_dict:
+                has_dict = True
+        self._slot_field_names = sorted(slot_descriptors) if has_slots else None
+        self._slot_descriptors = slot_descriptors
+        self._has_dict = has_dict
         if self._slot_field_names is None:
             # Dict-backed objects retain an instance dict with key and value references per field.
             self._graph_memory_owner_bytes = _DICT_BACKED_OBJECT_OWNER_BYTES + _INSTANCE_DICT_OWNER_BYTES
+            self._graph_memory_field_bytes = 2 * _REFERENCE_BYTES
+        elif self._has_dict:
+            self._graph_memory_owner_bytes = _SLOTTED_OBJECT_OWNER_BYTES + _INSTANCE_DICT_OWNER_BYTES
             self._graph_memory_field_bytes = 2 * _REFERENCE_BYTES
         else:
             self._graph_memory_owner_bytes = _SLOTTED_OBJECT_OWNER_BYTES
             self._graph_memory_field_bytes = _REFERENCE_BYTES
 
-    def write(self, write_context, value):
-        if self._slot_field_names is not None:
-            sorted_field_names = self._slot_field_names
-        else:
+    def _collect_fields(self, value):
+        if self._slot_field_names is None:
             value_dict = getattr(value, "__dict__", None)
-            sorted_field_names = [] if value_dict is None else sorted(value_dict.keys())
+            if not value_dict:
+                return []
+            return [(name, value_dict[name]) for name in sorted(value_dict.keys())]
+        fields = {}
+        for field_name in self._slot_field_names:
+            descriptor = self._slot_descriptors[field_name]
+            try:
+                fields[field_name] = descriptor.__get__(value)
+            except AttributeError:
+                continue
+        if self._has_dict:
+            value_dict = getattr(value, "__dict__", None)
+            if value_dict:
+                fields.update(value_dict)
+        return sorted(fields.items())
 
-        write_context.write_var_uint32(len(sorted_field_names))
-        for field_name in sorted_field_names:
+    def write(self, write_context, value):
+        fields = self._collect_fields(value)
+        write_context.write_var_uint32(len(fields))
+        for field_name, field_value in fields:
             write_context.write_string(field_name)
-            field_value = getattr(value, field_name)
             write_context.write_ref(field_value)
 
     def read(self, read_context):

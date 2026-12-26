@@ -1363,5 +1363,36 @@ def test_module_serialize():
     assert len(fory.dumps(threading)) < 20
 
 
+def test_py_serialize_inherited_slots():
+    fory = Fory(xlang=False, ref=True, strict=False, compatible=False)
+
+    class Base:
+        __slots__ = ("id", "__secret", "unset")
+
+    class User(Base):
+        __slots__ = ("name",)
+
+    class DynamicUser(Base):
+        pass
+
+    u = User()
+    u.id = 1
+    u.name = "aman"
+    u._Base__secret = "s3cr3t"
+    out = fory.loads(fory.dumps(u))
+    assert out.id == 1
+    assert out.name == "aman"
+    assert out._Base__secret == "s3cr3t"
+    assert not hasattr(out, "unset")
+
+    d = DynamicUser()
+    d.id = 2
+    d.extra = "value"
+    d_out = fory.loads(fory.dumps(d))
+    assert d_out.id == 2
+    assert d_out.extra == "value"
+    assert not hasattr(d_out, "unset")
+
+
 if __name__ == "__main__":
     test_string()
