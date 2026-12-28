@@ -272,9 +272,7 @@ func (r *MetaStringResolver) GetMetaStrBytes(metastr *meta.MetaString) *MetaStri
 		hashcode = computeSmallMetaStringHash(words, length, metastr.GetEncoding())
 	} else {
 		// Large string: use MurmurHash3
-		h64 := Murmur3Sum64WithSeed(data, 47)
-		hashcode = int64((h64 >> 8) << 8)
-		hashcode |= int64(metastr.GetEncoding())
+		hashcode = computeLargeMetaStringHash(data, metastr.GetEncoding())
 	}
 
 	// Create and cache new instance
@@ -297,11 +295,25 @@ func ComputeMetaStringHash(data []byte, encoding meta.Encoding) int64 {
 		hashcode = computeSmallMetaStringHash(words, length, encoding)
 	} else {
 		// Large string: use MurmurHash3
-		h64 := Murmur3Sum64WithSeed(data, 47)
-		hashcode = int64((h64 >> 8) << 8)
-		hashcode |= int64(encoding)
+		hashcode = computeLargeMetaStringHash(data, encoding)
 	}
 	return hashcode
+}
+
+func finalizeLargeMetaStringHash(rawHash uint64, encoding meta.Encoding) int64 {
+	if int64(rawHash) < 0 {
+		// Unsigned negation matches Java Math.abs(long) bit-for-bit,
+		// keeping math.MinInt64 unchanged.
+		rawHash = 0 - rawHash
+	}
+	if rawHash == 0 {
+		rawHash = 256
+	}
+	return int64((rawHash & 0xffffffffffffff00) | uint64(encoding))
+}
+
+func computeLargeMetaStringHash(data []byte, encoding meta.Encoding) int64 {
+	return finalizeLargeMetaStringHash(Murmur3Sum64WithSeed(data, 47), encoding)
 }
 
 func (r *MetaStringResolver) ResetRead() {

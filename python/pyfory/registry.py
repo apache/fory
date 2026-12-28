@@ -404,10 +404,9 @@ class SharedRegistry:
             hashcode = hash_small_metastring(v1, v2, length, metastr.encoding.value)
             encoded_meta_string = self.get_or_create_encoded_meta_string(data, hashcode)
         else:
-            from pyfory.lib.mmh3 import hash_buffer
+            from pyfory.context import hash_large_metastring
 
-            hashcode = hash_buffer(data, seed=47)[0]
-            hashcode = (hashcode >> 8 << 8) | (metastr.encoding.value & 0xFF)
+            hashcode = hash_large_metastring(data, metastr.encoding.value)
             encoded_meta_string = self.get_or_create_encoded_meta_string(data, hashcode)
         if length <= MAX_CACHED_ENCODED_META_STRING_LENGTH and len(self._metastr_to_bytes) < MAX_CACHED_ENCODED_META_STRINGS:
             self._metastr_to_bytes[metastr] = encoded_meta_string

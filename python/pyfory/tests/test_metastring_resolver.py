@@ -25,6 +25,8 @@ from pyfory.context import (
     EncodedMetaString,
     MetaStringReader,
     MetaStringWriter,
+    _finalize_large_metastring_hash,
+    hash_large_metastring,
     hash_meta_string_data,
 )
 from pyfory.error import TypeUnregisteredError
@@ -444,3 +446,64 @@ def test_oversized_encoded_metastring_not_retained():
     )
     shared_registry.get_encoded_meta_string(meta_string)
     assert meta_string not in shared_registry._metastr_to_bytes
+
+
+def test_large_metastring_hash_matches_spec():
+    namespace = "com.example.someverylongpackagename"
+    expected_java_hash = 0x4A54F3A8A8D9F304
+    expected_lower_special_hash = 0x4A54F3A8A8D9F301
+    java_frame = bytes.fromhex("2c04f3d9a8a8f3544a09ccd12e063d64d49cc25491c2dcd33c02500c468184")
+
+    encoder = MetaStringEncoder(".", "_")
+    decoder = MetaStringDecoder(".", "_")
+    meta_str_java_enc = encoder.encode_with_encoding(namespace, Encoding.ALL_TO_LOWER_SPECIAL)
+    assert len(meta_str_java_enc.encoded_data) > 16
+    assert hash_large_metastring(meta_str_java_enc.encoded_data, meta_str_java_enc.encoding.value) == expected_java_hash
+    assert hash_meta_string_data(meta_str_java_enc.encoded_data, meta_str_java_enc.encoding.value) == expected_java_hash
+
+    shared_registry = SharedRegistry()
+    encoded_java = shared_registry.get_encoded_meta_string(meta_str_java_enc)
+    assert encoded_java.hashcode == expected_java_hash
+
+    write_buf = Buffer.allocate(64)
+    MetaStringWriter().write_encoded_meta_string(write_buf, encoded_java)
+    assert bytes(write_buf.get_bytes(0, write_buf.get_writer_index())) == java_frame
+
+    meta_str_default = encoder.encode(namespace)
+    assert meta_str_default.encoding == Encoding.LOWER_SPECIAL
+    assert shared_registry.get_encoded_meta_string(meta_str_default).hashcode == expected_lower_special_hash
+
+    legacy_hash = 0xB5AB0C5757260C04 - (1 << 64)
+    legacy_buf = Buffer.allocate(64)
+    legacy_buf.write_var_uint32(len(meta_str_java_enc.encoded_data) << 1)
+    legacy_buf.write_int64(legacy_hash)
+    legacy_buf.write_bytes(meta_str_java_enc.encoded_data)
+    legacy_frame = bytes(legacy_buf.get_bytes(0, legacy_buf.get_writer_index()))
+
+    readers = [MetaStringReader(SharedRegistry())]
+    if CythonMetaStringReader is not None:
+        readers.append(CythonMetaStringReader(SharedRegistry()))
+    for reader in readers:
+        read_buf = Buffer(java_frame)
+        read_encoded = reader.read_encoded_meta_string(read_buf)
+        assert read_encoded.hashcode == expected_java_hash
+        assert read_encoded.decode(decoder) == namespace
+        with pytest.raises(ValueError, match="Malformed metastring hash"):
+            reader.read_encoded_meta_string(Buffer(legacy_frame))
+
+    # Verify boundary rules: zero becomes 256, INT64_MIN wraps to itself,
+    # negative values negate cleanly, and non-zero values < 256 mask to 0 before OR.
+    assert _finalize_large_metastring_hash(0, Encoding.UTF_8.value) == 256
+    assert _finalize_large_metastring_hash(0, Encoding.LOWER_SPECIAL.value) == 256 | Encoding.LOWER_SPECIAL.value
+    min_i64 = -(1 << 63)
+    assert _finalize_large_metastring_hash(min_i64, Encoding.UTF_8.value) == min_i64
+    assert _finalize_large_metastring_hash(min_i64, Encoding.LOWER_SPECIAL.value) == min_i64 + Encoding.LOWER_SPECIAL.value
+    neg_raw = 0xB5AB0C5757260C79 - (1 << 64)
+    assert _finalize_large_metastring_hash(neg_raw, Encoding.ALL_TO_LOWER_SPECIAL.value) == expected_java_hash
+    assert _finalize_large_metastring_hash(0x123456789ABCDEF1, Encoding.LOWER_SPECIAL.value) == 0x123456789ABCDE00 | Encoding.LOWER_SPECIAL.value
+    assert _finalize_large_metastring_hash(0x55, Encoding.UTF_8.value) == Encoding.UTF_8.value
+
+    fory = Fory(xlang=True, compatible=False)
+    fory.register_type(StrictWireNameType, name=f"{namespace}.StrictWireNameType")
+    data = fory.serialize(StrictWireNameType(value=42))
+    assert fory.deserialize(data) == StrictWireNameType(value=42)

@@ -57,6 +57,21 @@ cdef inline int64_t _hash_small_metastring(
     return <int64_t> h
 
 
+cdef inline int64_t _finalize_large_metastring_hash(
+    int64_t raw_hash,
+    uint8_t encoding,
+):
+    cdef uint64_t h = <uint64_t> raw_hash
+    if (h & (<uint64_t> 1 << 63)) != 0:
+        # Unsigned negation matches Java Math.abs(long) bit-for-bit,
+        # keeping INT64_MIN unchanged without signed overflow.
+        h = (<uint64_t> 0) - h
+    if h == 0:
+        h = 256
+    h = (h & <uint64_t> 0xffffffffffffff00) | encoding
+    return <int64_t> h
+
+
 cdef class WriteContext
 cdef class ReadContext
 
@@ -449,9 +464,9 @@ cdef class MetaStringReader:
                 47,
                 &hash_out[0],
             )
-            canonical_hash = <int64_t>(
-                ((<uint64_t> hash_out[0]) & <uint64_t> 0xffffffffffffff00)
-                | <uint64_t> (hashcode & 0xFF)
+            canonical_hash = _finalize_large_metastring_hash(
+                hash_out[0],
+                <uint8_t> (hashcode & 0xFF),
             )
             if canonical_hash != hashcode:
                 raise ValueError("Malformed metastring hash")

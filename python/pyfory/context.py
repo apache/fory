@@ -58,6 +58,23 @@ def hash_small_metastring(v1: int, v2: int, length: int, encoding: int) -> int:
     return (h & 0xFFFFFFFFFFFFFF00) | (encoding & 0xFF)
 
 
+def _finalize_large_metastring_hash(raw_hash: int, encoding: int) -> int:
+    hash_u64 = raw_hash & 0xFFFFFFFFFFFFFFFF
+    if hash_u64 & (1 << 63):
+        # Unsigned 64-bit negation matches Java Math.abs(long), keeping INT64_MIN unchanged.
+        hash_u64 = (-hash_u64) & 0xFFFFFFFFFFFFFFFF
+    if hash_u64 == 0:
+        hash_u64 = 256
+    hash_u64 = (hash_u64 & 0xFFFFFFFFFFFFFF00) | (encoding & 0xFF)
+    if hash_u64 >= (1 << 63):
+        return hash_u64 - (1 << 64)
+    return hash_u64
+
+
+def hash_large_metastring(data: bytes, encoding: int) -> int:
+    return _finalize_large_metastring_hash(mmh3.hash_buffer(data, seed=47)[0], encoding)
+
+
 def hash_meta_string_data(data: bytes, encoding: int) -> int:
     length = len(data)
     if length <= SMALL_STRING_THRESHOLD:
@@ -65,8 +82,7 @@ def hash_meta_string_data(data: bytes, encoding: int) -> int:
         v1 = int.from_bytes(padded[:8], "little", signed=False)
         v2 = int.from_bytes(padded[8:16], "little", signed=False)
         return hash_small_metastring(v1, v2, length, encoding)
-    hashcode = mmh3.hash_buffer(data, seed=47)[0]
-    return (hashcode >> 8 << 8) | (encoding & 0xFF)
+    return hash_large_metastring(data, encoding)
 
 
 class EncodedMetaString:
