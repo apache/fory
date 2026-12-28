@@ -1978,6 +1978,23 @@ def test_unsigned_schema_compatible():
         f.write(new_bytes)
 
 
+def test_long_meta_string():
+    """Test named enum with a namespace encoding to more than 16 bytes."""
+    data_file = get_data_file()
+    with open(data_file, "rb") as f:
+        data_bytes = f.read()
+
+    fory = pyfory.Fory(xlang=True, compatible=False)
+    fory.register_type(Color, name="com.example.someverylongpackagename.color")
+
+    color = fory.deserialize(data_bytes)
+    assert color == Color.Red, f"Expected Color.Red, got {color}"
+
+    out_bytes = fory.serialize(color)
+    with open(data_file, "wb") as f:
+        f.write(out_bytes)
+
+
 if __name__ == "__main__":
     """
     This file is executed by PythonXlangTest.java and other cross-language tests.

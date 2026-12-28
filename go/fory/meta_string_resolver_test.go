@@ -19,10 +19,12 @@ package fory
 
 import (
 	"encoding/binary"
-	"github.com/stretchr/testify/require"
+	"encoding/hex"
+	"math"
 	"testing"
 
 	"github.com/apache/fory/go/fory/v2/meta"
+	"github.com/stretchr/testify/require"
 )
 
 // TestMetaStringResolverNegativeIndexPanic reproduces the CRITICAL security bug
@@ -253,4 +255,60 @@ func TestMetaStringResolverReadCachesAreCapped(t *testing.T) {
 	require.False(t, largeErr.HasError())
 	require.Len(t, resolver.hashToMetaStrBytes, maxCachedMetaStrings)
 	require.NotContains(t, resolver.hashToMetaStrBytes, largeHash)
+}
+
+func TestLargeMetaStringHashMatchesSpec(t *testing.T) {
+	encoder := meta.NewEncoder('.', '_')
+	decoder := meta.NewDecoder('.', '_')
+	const namespace = "com.example.someverylongpackagename"
+	metaStr, err := encoder.EncodePackage(namespace)
+	require.NoError(t, err)
+	require.Greater(t, len(metaStr.GetEncodedBytes()), SmallStringThreshold)
+
+	const expectedHash int64 = 0x4a54f3a8a8d9f304
+	javaFrame, err := hex.DecodeString("2c04f3d9a8a8f3544a09ccd12e063d64d49cc25491c2dcd33c02500c468184")
+	require.NoError(t, err)
+
+	require.Equal(t, expectedHash, ComputeMetaStringHash(metaStr.GetEncodedBytes(), metaStr.GetEncoding()))
+
+	writerResolver := NewMetaStringResolver()
+	encodedBytes := writerResolver.GetMetaStrBytes(&metaStr)
+	require.Equal(t, expectedHash, encodedBytes.Hashcode)
+
+	writeBuf := NewByteBuffer(nil)
+	var writeErr Error
+	writerResolver.WriteMetaStringBytes(writeBuf, encodedBytes, &writeErr)
+	require.False(t, writeErr.HasError())
+	require.Equal(t, javaFrame, writeBuf.Bytes())
+
+	readResolver := NewMetaStringResolver()
+	var readErr Error
+	readMetaBytes := readResolver.ReadMetaStringBytes(NewByteBuffer(javaFrame), &readErr)
+	require.False(t, readErr.HasError())
+	require.NotNil(t, readMetaBytes)
+	require.Equal(t, expectedHash, readMetaBytes.Hashcode)
+	decoded, err := decoder.Decode(readMetaBytes.Data, readMetaBytes.Encoding)
+	require.NoError(t, err)
+	require.Equal(t, namespace, decoded)
+
+	// Reject the old un-negated hash (0xb5ab0c5757260c04) on the wire.
+	legacyRaw := uint64(0xb5ab0c5757260c79)
+	legacyHash := int64((legacyRaw & 0xffffffffffffff00) | uint64(meta.ALL_TO_LOWER_SPECIAL))
+	var legacyErr Error
+	require.Nil(t, NewMetaStringResolver().ReadMetaStringBytes(
+		largeMetaStringBuffer(len(metaStr.GetEncodedBytes()), legacyHash, metaStr.GetEncodedBytes()),
+		&legacyErr,
+	))
+	require.True(t, legacyErr.HasError())
+
+	// Verify boundary rules: zero becomes 256, MinInt64 wraps to itself,
+	// negative values negate cleanly, and non-zero values < 256 mask to 0 before OR.
+	require.Equal(t, int64(256|uint64(meta.UTF_8)), finalizeLargeMetaStringHash(0, meta.UTF_8))
+	require.Equal(t, int64(256|uint64(meta.LOWER_SPECIAL)), finalizeLargeMetaStringHash(0, meta.LOWER_SPECIAL))
+	minInt64 := int64(math.MinInt64)
+	require.Equal(t, minInt64|int64(meta.LOWER_SPECIAL), finalizeLargeMetaStringHash(uint64(1)<<63, meta.LOWER_SPECIAL))
+	require.Equal(t, minInt64|int64(meta.UTF_8), finalizeLargeMetaStringHash(uint64(1)<<63, meta.UTF_8))
+	require.Equal(t, expectedHash, finalizeLargeMetaStringHash(0xb5ab0c5757260c79, meta.ALL_TO_LOWER_SPECIAL))
+	require.Equal(t, int64(0x123456789abcde00|uint64(meta.LOWER_SPECIAL)), finalizeLargeMetaStringHash(0x123456789abcdef1, meta.LOWER_SPECIAL))
+	require.Equal(t, int64(meta.UTF_8), finalizeLargeMetaStringHash(0x55, meta.UTF_8))
 }

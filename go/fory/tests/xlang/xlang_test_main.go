@@ -1117,6 +1117,30 @@ func testColor() {
 	writeFile(dataFile, outData)
 }
 
+func testLongMetaString() {
+	dataFile := getDataFile()
+	data := readFile(dataFile)
+
+	f := fory.New(fory.WithXlang(true), fory.WithCompatible(false))
+	if err := f.RegisterEnumByName(Color(0), "com.example.someverylongpackagename.color"); err != nil {
+		panic(fmt.Sprintf("Failed to register Color: %v", err))
+	}
+
+	var color Color
+	if err := f.Deserialize(data, &color); err != nil {
+		panic(fmt.Sprintf("Failed to deserialize Color: %v", err))
+	}
+	if color != RED {
+		panic(fmt.Sprintf("Expected RED, got %v", color))
+	}
+
+	outData, err := f.Serialize(color)
+	if err != nil {
+		panic(fmt.Sprintf("Failed to serialize Color: %v", err))
+	}
+	writeFile(dataFile, outData)
+}
+
 func testStructWithList() {
 	dataFile := getDataFile()
 	data := readFile(dataFile)
@@ -2968,6 +2992,8 @@ func main() {
 		testItem()
 	case "test_color":
 		testColor()
+	case "test_long_meta_string":
+		testLongMetaString()
 	case "test_struct_with_list":
 		testStructWithList()
 	case "test_struct_with_map":

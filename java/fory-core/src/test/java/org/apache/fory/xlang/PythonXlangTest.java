@@ -32,6 +32,7 @@ import java.util.Set;
 import org.apache.fory.Fory;
 import org.apache.fory.annotation.ForyStruct;
 import org.apache.fory.memory.MemoryBuffer;
+import org.apache.fory.memory.MemoryUtils;
 import org.apache.fory.test.TestUtils;
 import org.testng.Assert;
 import org.testng.SkipException;
@@ -453,5 +454,21 @@ public class PythonXlangTest extends XlangTestBase {
         "test_list_array_compatible_list_to_ndarray", enableCodegen);
     assertCompatibleListToArrayPeerCarrier(
         "test_list_array_compatible_list_to_pyarray", enableCodegen);
+  }
+
+  @Test(groups = "xlang")
+  public void testLongMetaString() throws IOException {
+    String caseName = "test_long_meta_string";
+    Fory fory = Fory.builder().withXlang(true).withCompatible(false).build();
+    // The namespace encodes to more than 16 bytes, so its meta string carries a 64-bit hash.
+    fory.register(Color.class, "com.example.someverylongpackagename", "color");
+
+    MemoryBuffer buffer = MemoryUtils.buffer(64);
+    fory.serialize(buffer, Color.Red);
+
+    ExecutionContext ctx = prepareExecution(caseName, buffer.getBytes(0, buffer.writerIndex()));
+    runPeer(ctx);
+    MemoryBuffer buffer2 = readBuffer(ctx.dataFile());
+    Assert.assertEquals(fory.deserialize(buffer2), Color.Red);
   }
 }
