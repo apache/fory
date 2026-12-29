@@ -19,7 +19,9 @@
 
 package org.apache.fory.context;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import org.apache.fory.collection.IdentityMap;
 import org.apache.fory.resolver.ClassResolver;
 import org.apache.fory.resolver.TypeInfo;
@@ -41,6 +43,9 @@ public final class CopyContext {
   private final TypeResolver typeResolver;
   private final boolean copyRefTracking;
   private final IdentityMap<Object, Object> originToCopyMap;
+  private IdentityHashMap<Object, Object> aliasMap;
+
+  private static final class AliasList extends ArrayList<Object> {}
 
   /**
    * Creates a copy context for one runtime.
@@ -58,6 +63,9 @@ public final class CopyContext {
   public void reset() {
     if (copyRefTracking) {
       originToCopyMap.clear();
+      if (aliasMap != null) {
+        aliasMap.clear();
+      }
     }
   }
 
@@ -83,6 +91,82 @@ public final class CopyContext {
   public <T> void reference(T origin, T copied) {
     if (copyRefTracking && origin != null) {
       originToCopyMap.put(origin, copied);
+      if (aliasMap != null && !aliasMap.isEmpty()) {
+        resolveAliases(origin, copied);
+      }
+    }
+  }
+
+  /**
+   * Associates {@code origin} with {@code target} so that when {@code target} registers its newly
+   * allocated copy via {@link #reference(Object, Object)}, {@code origin} resolves to the same copy
+   * during graph traversal.
+   */
+  public <T> void alias(T origin, T target) {
+    if (!copyRefTracking || origin == null || target == null || origin == target) {
+      return;
+    }
+    Object existing = originToCopyMap.get(target);
+    if (existing != null) {
+      originToCopyMap.put(origin, existing);
+      return;
+    }
+    if (aliasMap == null) {
+      aliasMap = new IdentityHashMap<>(2);
+    }
+    Object aliases = aliasMap.get(target);
+    if (aliases == null) {
+      aliasMap.put(target, origin);
+    } else if (aliases instanceof AliasList) {
+      AliasList list = (AliasList) aliases;
+      for (int i = 0; i < list.size(); i++) {
+        if (list.get(i) == origin) {
+          return;
+        }
+      }
+      list.add(origin);
+    } else if (aliases != origin) {
+      AliasList list = new AliasList();
+      list.add(aliases);
+      list.add(origin);
+      aliasMap.put(target, list);
+    }
+  }
+
+  /** Removes a previously registered pending alias between {@code origin} and {@code target}. */
+  public <T> void removeAlias(T origin, T target) {
+    if (aliasMap == null || origin == null || target == null) {
+      return;
+    }
+    Object aliases = aliasMap.get(target);
+    if (aliases == origin) {
+      aliasMap.remove(target);
+    } else if (aliases instanceof AliasList) {
+      AliasList list = (AliasList) aliases;
+      for (int i = 0; i < list.size(); i++) {
+        if (list.get(i) == origin) {
+          list.remove(i);
+          break;
+        }
+      }
+      if (list.isEmpty()) {
+        aliasMap.remove(target);
+      }
+    }
+  }
+
+  private void resolveAliases(Object target, Object copied) {
+    Object aliases = aliasMap.remove(target);
+    if (aliases == null) {
+      return;
+    }
+    if (aliases instanceof AliasList) {
+      AliasList list = (AliasList) aliases;
+      for (int i = 0; i < list.size(); i++) {
+        reference(list.get(i), copied);
+      }
+    } else {
+      reference(aliases, copied);
     }
   }
 

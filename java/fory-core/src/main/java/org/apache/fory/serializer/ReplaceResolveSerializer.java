@@ -440,16 +440,40 @@ public class ReplaceResolveSerializer extends Serializer {
     if (replaceResolveInfo.writeReplaceMethod == null) {
       return jdkMethodInfoWriteCache.objectSerializer().copy(copyContext, originObj);
     }
-    Object newObj = originObj;
-    newObj = replaceResolveInfo.writeReplace(newObj);
-    if (needToCopyRef) {
-      copyContext.reference(originObj, newObj);
+    Object replaced = replaceResolveInfo.writeReplace(originObj);
+    if (replaced == null) {
+      return null;
     }
-    MethodInfoCache jdkMethodInfoCache = getMethodInfoCache(newObj.getClass());
-    newObj = jdkMethodInfoCache.objectSerializer().copy(copyContext, newObj);
+    boolean aliased = needToCopyRef && replaced != originObj;
+    if (aliased) {
+      Object existing = copyContext.getCopyObject(replaced);
+      if (existing != null) {
+        copyContext.reference(originObj, existing);
+        return existing;
+      }
+    }
+    MethodInfoCache jdkMethodInfoCache = getMethodInfoCache(replaced.getClass());
+    Serializer objectSerializer = jdkMethodInfoCache.objectSerializer();
+    if (aliased) {
+      copyContext.alias(originObj, replaced);
+    }
+    Object newObj;
+    try {
+      newObj = objectSerializer.copy(copyContext, replaced);
+    } finally {
+      if (aliased) {
+        copyContext.removeAlias(originObj, replaced);
+      }
+    }
     replaceResolveInfo = jdkMethodInfoCache.info;
     if (replaceResolveInfo.readResolveMethod != null) {
       newObj = replaceResolveInfo.readResolve(newObj);
+    }
+    if (needToCopyRef) {
+      copyContext.reference(originObj, newObj);
+      if (aliased && objectSerializer.needToCopyRef()) {
+        copyContext.reference(replaced, newObj);
+      }
     }
     return newObj;
   }

@@ -258,9 +258,61 @@ public class ReplaceResolveSerializerTest extends ForyTestBase {
       o2.ref = o1;
       {
         CustomReplaceClass3 newObj1 = fory.copy(o1);
-        assertNotSame(newObj1.ref, o2);
+        assertNotSame(newObj1, o1);
+        assertNotSame(newObj1, o2);
+        assertSame(newObj1.ref, newObj1);
       }
     }
+  }
+
+  public static class CircularReplaceClass implements Serializable {
+    public Object ref;
+    public String name;
+
+    private Object writeReplace() {
+      return ref;
+    }
+
+    private Object readResolve() {
+      return ref;
+    }
+  }
+
+  public static class SelfArrayReplaceClass implements Serializable {
+    public Object[] arr;
+
+    private Object writeReplace() {
+      return arr;
+    }
+  }
+
+  @Test(dataProvider = "foryCopyConfig")
+  public void testWriteReplaceCircularRefCopy(Fory fory) {
+    fory.registerSerializer(CircularReplaceClass.class, ReplaceResolveSerializer.class);
+    fory.registerSerializer(SelfArrayReplaceClass.class, ReplaceResolveSerializer.class);
+    CircularReplaceClass a = new CircularReplaceClass();
+    CircularReplaceClass b = new CircularReplaceClass();
+    a.name = "a";
+    a.ref = b;
+    b.name = "b";
+    b.ref = a;
+    CircularReplaceClass copy = fory.copy(a);
+    assertNotSame(copy, a);
+    assertNotSame(copy, b);
+    assertEquals(copy.name, "b");
+    assertSame(copy.ref, copy);
+
+    Object[] copiedPair = fory.copy(new Object[] {a, b});
+    assertNotSame(copiedPair[0], a);
+    assertNotSame(copiedPair[0], b);
+    assertSame(copiedPair[0], copiedPair[1]);
+    assertSame(((CircularReplaceClass) copiedPair[0]).ref, copiedPair[0]);
+
+    SelfArrayReplaceClass holder = new SelfArrayReplaceClass();
+    holder.arr = new Object[] {holder};
+    Object[] copiedArr = (Object[]) fory.copy((Object) holder);
+    assertNotSame(copiedArr, holder.arr);
+    assertSame(copiedArr[0], copiedArr);
   }
 
   public static class CustomReplaceClass4 implements Serializable {
