@@ -20,6 +20,7 @@
 package org.apache.fory.serializer.scala
 
 import org.apache.fory.collection.MapEntry
+import org.apache.fory.context.CopyContext
 import org.apache.fory.context.ReadContext
 import org.apache.fory.context.WriteContext
 import org.apache.fory.resolver.TypeResolver
@@ -83,6 +84,46 @@ abstract class AbstractScalaMapSerializer[K, V, T](typeResolver: TypeResolver, c
 
   override def onMapRead(map: util.Map[_, _]): T = {
     map.asInstanceOf[MapBuilder[K, V, T]].builder.result()
+  }
+
+  override def copy(copyContext: CopyContext, value: T): T = {
+    val copied: Any = value match {
+      case map: mutable.Map[K @unchecked, V @unchecked] =>
+        val result = map.empty
+        // Publish before copying entries so that cyclic references resolve to the copy.
+        copyContext.reference[Any](value, result)
+        map.foreach { case (k, v) =>
+          result.update(copyContext.copyObject(k), copyContext.copyObject(v))
+        }
+        result
+      case map: scala.collection.Map[K @unchecked, V @unchecked] =>
+        copyImmutable(copyContext, map)
+    }
+    copied.asInstanceOf[T]
+  }
+
+  private def copyImmutable(
+      copyContext: CopyContext,
+      value: scala.collection.Map[K, V]): scala.collection.Map[K, V] = {
+    var changed = false
+    val entries = mutable.ArrayBuffer.empty[(K, V)]
+    value.foreach { case (k, v) =>
+      val key = copyContext.copyObject(k)
+      val copied = copyContext.copyObject(v)
+      changed |= (key.asInstanceOf[AnyRef] ne k.asInstanceOf[AnyRef]) ||
+        (copied.asInstanceOf[AnyRef] ne v.asInstanceOf[AnyRef])
+      entries += ((key, copied))
+    }
+    // A cycle through a mutable element may already have copied this value.
+    val existing = copyContext.getCopyObject[Any](value)
+    if (existing != null) return existing.asInstanceOf[scala.collection.Map[K, V]]
+    value match {
+      case _: scala.collection.immutable.Map[_, _] if !changed => value
+      // Adding to `empty` keeps the ordering of sorted maps.
+      case map: scala.collection.immutable.Map[K @unchecked, V @unchecked] =>
+        entries.foldLeft(map.empty)(_ + _)
+      case _ => value.mapFactory.from(entries)
+    }
   }
 }
 
