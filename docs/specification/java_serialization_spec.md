@@ -565,6 +565,28 @@ readable-byte, length, overflow, and canonical checks.
 Compatible scalar conversion keeps its separate `256`-digit and scale/output
 expansion limits.
 
+## Temporal Values
+
+Java native temporal serializers encode date and time components using their
+type-specific payloads.
+
+`ZonedDateTime` values are encoded in the following order:
+
+```text
+| LocalDate | LocalTime | ZoneOffset | ZoneId |
+```
+
+- `LocalDate` and `LocalTime` use their respective serializers.
+- `ZoneOffset` uses the `ZoneOffsetSerializer` encoding. Offsets divisible
+  by 15 minutes are stored in one byte. Other offsets use the sentinel byte
+  `127`, followed by a 32-bit integer containing the offset in seconds.
+- `ZoneId` is written as a string containing the zone ID.
+
+During deserialization, the local date-time, zone ID, and preferred offset
+are combined using `ZonedDateTime.ofLocal`. Preserving the original offset
+ensures that values retain their intended instant during daylight-saving-time
+overlaps, when a local date-time can correspond to two valid offsets.
+
 ## String Values
 
 Java strings are encoded as:
