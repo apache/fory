@@ -299,10 +299,7 @@ class CppGenerator(CppServiceGeneratorMixin, BaseGenerator):
         "FORY_NOINLINE",
         "FORY_NORETURN",
         "FORY_PP_IS_BASE_TAG_PROBE_FORY_BASE_TAG",
-        "FORY_PP_IS_EMPTY_CASE_0001",
         "FORY_PP_IS_PROPERTY_TAG_PROBE_FORY_PROPERTY_TAG",
-        "FORY_PP_NOT_0",
-        "FORY_PP_NOT_1",
         "FORY_PRETTY_FUNCTION",
         "FORY_TARGET_AVX2_ATTR",
     }

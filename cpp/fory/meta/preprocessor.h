@@ -24,14 +24,16 @@
 // We use a two-step macro expansion process to ensure that arguments
 // passed to the macros are fully expanded before they are concatenated.
 #define FORY_PP_CONCAT(a, b) FORY_PP_CONCAT_IMPL(a, b)
-#define FORY_PP_CONCAT5(a, b, c, d, e)                                         \
-  FORY_PP_CONCAT(FORY_PP_CONCAT(FORY_PP_CONCAT(FORY_PP_CONCAT(a, b), c), d), e)
 
 #define FORY_PP_STRINGIFY_IMPL(...) #__VA_ARGS__
 #define FORY_PP_STRINGIFY(...) FORY_PP_STRINGIFY_IMPL(__VA_ARGS__)
 
 #define FORY_PP_NARG_IMPL(...) FORY_PP_NARG_CALC(__VA_ARGS__)
-#define FORY_PP_NARG(...) FORY_PP_NARG_IMPL(__VA_ARGS__, FORY_PP_NARG_REV())
+// Trailing ~ keeps the variadic tail of FORY_PP_NARG_CALC non-empty. ISO C++17
+// rejects a variadic macro call whose "..." receives no arguments under
+// -Wpedantic; C++20 allows it. The extra token falls into "..." and does not
+// change the selected count.
+#define FORY_PP_NARG(...) FORY_PP_NARG_IMPL(__VA_ARGS__, FORY_PP_NARG_REV(), ~)
 
 #define FORY_PP_NARG_CALC(                                                     \
     _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16,     \
@@ -51,7 +53,7 @@
   FORY_PP_HAS_COMMA_IMPL(__VA_ARGS__, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,   \
                          1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, \
                          1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, \
-                         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0)
+                         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, ~)
 
 #define FORY_PP_HAS_COMMA_IMPL(                                                \
     _0, _1, _2, _3, _4, _5, _6, _7, _8, _9, _10, _11, _12, _13, _14, _15, _16, \
@@ -61,47 +63,38 @@
     _62, _63, _64, N, ...)                                                     \
   N
 
-#define FORY_PP_TRIGGER_PARENTHESIS_(...) ,
-
 #define FORY_PP_EMPTY()
 
 #define FORY_PP_PROBE() ~, 1
 #define FORY_PP_CHECK_N(x, n, ...) n
-#define FORY_PP_CHECK(...) FORY_PP_CHECK_N(__VA_ARGS__, 0)
+#define FORY_PP_CHECK(...) FORY_PP_CHECK_N(__VA_ARGS__, 0, ~)
 
 #define FORY_PP_IS_PAREN(x) FORY_PP_CHECK(FORY_PP_IS_PAREN_PROBE x)
 #define FORY_PP_IS_PAREN_PROBE(...) FORY_PP_PROBE()
-
-#define FORY_PP_IS_EMPTY(...)                                                  \
-  FORY_PP_IS_EMPTY_I(                                                          \
-      FORY_PP_HAS_COMMA(__VA_ARGS__),                                          \
-      FORY_PP_HAS_COMMA(FORY_PP_TRIGGER_PARENTHESIS_ __VA_ARGS__),             \
-      FORY_PP_HAS_COMMA(__VA_ARGS__(/*empty*/)),                               \
-      FORY_PP_HAS_COMMA(FORY_PP_TRIGGER_PARENTHESIS_ __VA_ARGS__(/*empty*/)))
-
-#define FORY_PP_IS_EMPTY_I(_0, _1, _2, _3)                                     \
-  FORY_PP_HAS_COMMA(FORY_PP_CONCAT5(FORY_PP_IS_EMPTY_CASE_, _0, _1, _2, _3))
-
-#define FORY_PP_IS_EMPTY_CASE_0001 ,
-
-#define FORY_PP_NOT_0 1
-#define FORY_PP_NOT_1 0
-#define FORY_PP_NOT(x) FORY_PP_CONCAT(FORY_PP_NOT_, x)
-#define FORY_PP_HAS_ARGS(...) FORY_PP_NOT(FORY_PP_IS_EMPTY(__VA_ARGS__))
 
 #define FORY_PP_IF(c) FORY_PP_CONCAT(FORY_PP_IF_, c)
 #define FORY_PP_IF_1(t, f) t
 #define FORY_PP_IF_0(t, f) f
 
-#define FORY_PP_TUPLE_FIRST(tuple) FORY_PP_TUPLE_FIRST_IMPL tuple
+// Peel a parenthesized tuple, then append ~ so the accessor's variadic tail is
+// never empty. The extra indirection is required so the peeled commas become
+// separate arguments before the accessor is invoked. A two-element tuple such
+// as FORY_BASE would otherwise call FORY_PP_TUPLE_SECOND_IMPL with exactly two
+// arguments, which ISO C++17 rejects under -Wpedantic.
+#define FORY_PP_TUPLE_FIRST(tuple) FORY_PP_TUPLE_FIRST_CALL tuple
+#define FORY_PP_TUPLE_FIRST_CALL(...) FORY_PP_TUPLE_FIRST_IMPL(__VA_ARGS__, ~)
 #define FORY_PP_TUPLE_FIRST_IMPL(a, ...) a
-#define FORY_PP_TUPLE_SECOND(tuple) FORY_PP_TUPLE_SECOND_IMPL tuple
+#define FORY_PP_TUPLE_SECOND(tuple) FORY_PP_TUPLE_SECOND_CALL tuple
+#define FORY_PP_TUPLE_SECOND_CALL(...) FORY_PP_TUPLE_SECOND_IMPL(__VA_ARGS__, ~)
 #define FORY_PP_TUPLE_SECOND_IMPL(a, b, ...) b
-#define FORY_PP_TUPLE_THIRD(tuple) FORY_PP_TUPLE_THIRD_IMPL tuple
+#define FORY_PP_TUPLE_THIRD(tuple) FORY_PP_TUPLE_THIRD_CALL tuple
+#define FORY_PP_TUPLE_THIRD_CALL(...) FORY_PP_TUPLE_THIRD_IMPL(__VA_ARGS__, ~)
 #define FORY_PP_TUPLE_THIRD_IMPL(a, b, c, ...) c
-#define FORY_PP_TUPLE_FOURTH(tuple) FORY_PP_TUPLE_FOURTH_IMPL tuple
+#define FORY_PP_TUPLE_FOURTH(tuple) FORY_PP_TUPLE_FOURTH_CALL tuple
+#define FORY_PP_TUPLE_FOURTH_CALL(...) FORY_PP_TUPLE_FOURTH_IMPL(__VA_ARGS__, ~)
 #define FORY_PP_TUPLE_FOURTH_IMPL(a, b, c, d, ...) d
-#define FORY_PP_TUPLE_FIFTH(tuple) FORY_PP_TUPLE_FIFTH_IMPL tuple
+#define FORY_PP_TUPLE_FIFTH(tuple) FORY_PP_TUPLE_FIFTH_CALL tuple
+#define FORY_PP_TUPLE_FIFTH_CALL(...) FORY_PP_TUPLE_FIFTH_IMPL(__VA_ARGS__, ~)
 #define FORY_PP_TUPLE_FIFTH_IMPL(a, b, c, d, e, ...) e
 
 #define FORY_PP_INVOKE(X, ...) X(__VA_ARGS__)

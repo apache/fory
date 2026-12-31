@@ -38,6 +38,19 @@ TEST(Preprocessor, NArg) {
                              x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x,
                              x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x,
                              x, x, x, x, x, x, x, x, x, x, x, x) == 63);
+  static_assert(FORY_PP_NARG(x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x,
+                             x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x,
+                             x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x, x,
+                             x, x, x, x, x, x, x, x, x, x, x, x, x) == 64);
+}
+
+TEST(Preprocessor, PaddedHelpers) {
+  static_assert(FORY_PP_HAS_COMMA(identifier) == 0);
+  static_assert(FORY_PP_HAS_COMMA(identifier, field) == 1);
+  static_assert(FORY_PP_CHECK(identifier) == 0);
+  static_assert(FORY_PP_CHECK(~, 1) == 1);
+  static_assert(FORY_PP_TUPLE_SECOND((1, 2)) == 2);
+  static_assert(FORY_PP_TUPLE_FIFTH((1, 2, 3, 4, 5)) == 5);
 }
 
 TEST(Preprocessor, ForEach) {
