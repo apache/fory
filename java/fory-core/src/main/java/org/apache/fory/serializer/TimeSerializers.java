@@ -512,6 +512,7 @@ public class TimeSerializers {
       MemoryBuffer buffer = writeContext.getBuffer();
       LocalDateSerializer.writeLocalDate(buffer, obj.toLocalDate());
       LocalTimeSerializer.writeLocalTime(buffer, obj.toLocalTime());
+      ZoneOffsetSerializer.writeZoneOffset(buffer, obj.getOffset());
       writeContext.writeString(obj.getZone().getId());
     }
 
@@ -519,8 +520,9 @@ public class TimeSerializers {
       MemoryBuffer buffer = readContext.getBuffer();
       LocalDate date = LocalDateSerializer.readLocalDate(buffer);
       LocalTime time = LocalTimeSerializer.readLocalTime(buffer);
+      ZoneOffset offset = ZoneOffsetSerializer.readZoneOffset(buffer);
       ZoneId zone = ZoneId.of(readContext.readString());
-      return ZonedDateTime.of(date, time, zone);
+      return ZonedDateTime.ofLocal(LocalDateTime.of(date, time), zone, offset);
     }
   }
 

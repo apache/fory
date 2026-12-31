@@ -329,6 +329,53 @@ public class TimeSerializersTest extends ForyTestBase {
             999999999,
             ZoneId.of("Europe/Berlin")),
         "ZonedDateTimeSerializer");
+    // DST fall-back overlap: both earlier (DST) and later (standard) offsets must round-trip.
+    serDeCheckSerializerAndEqual(
+        fory,
+        ZonedDateTime.parse("2026-10-25T02:30:00+02:00[Europe/Paris]"),
+        "ZonedDateTimeSerializer");
+    serDeCheckSerializerAndEqual(
+        fory,
+        ZonedDateTime.parse("2026-10-25T02:30:00+01:00[Europe/Paris]"),
+        "ZonedDateTimeSerializer");
+    serDeCheckSerializerAndEqual(
+        fory,
+        ZonedDateTime.parse("2026-11-01T01:30:00-04:00[America/New_York]"),
+        "ZonedDateTimeSerializer");
+    serDeCheckSerializerAndEqual(
+        fory,
+        ZonedDateTime.parse("2026-11-01T01:30:00-05:00[America/New_York]"),
+        "ZonedDateTimeSerializer");
+    serDeCheckSerializerAndEqual(
+        fory,
+        ZonedDateTime.of(2026, 10, 25, 2, 30, 0, 0, ZoneOffset.ofHours(2)),
+        "ZonedDateTimeSerializer");
+    serDeCheckSerializerAndEqual(
+        fory,
+        ZonedDateTime.of(2026, 10, 25, 2, 30, 0, 0, ZoneId.of("UTC+02:00")),
+        "ZonedDateTimeSerializer");
+    // 30-minute DST fall-back overlap (Australia/Lord_Howe).
+    serDeCheckSerializerAndEqual(
+        fory,
+        ZonedDateTime.parse("2026-04-05T01:45:00+11:00[Australia/Lord_Howe]"),
+        "ZonedDateTimeSerializer");
+    serDeCheckSerializerAndEqual(
+        fory,
+        ZonedDateTime.parse("2026-04-05T01:45:00+10:30[Australia/Lord_Howe]"),
+        "ZonedDateTimeSerializer");
+    // Historical sub-minute LMT offset and arbitrary second-precision / extreme offsets.
+    serDeCheckSerializerAndEqual(
+        fory,
+        ZonedDateTime.of(1900, 1, 1, 12, 0, 0, 0, ZoneId.of("Europe/Paris")),
+        "ZonedDateTimeSerializer");
+    serDeCheckSerializerAndEqual(
+        fory,
+        ZonedDateTime.of(2026, 1, 1, 0, 0, 0, 0, ZoneOffset.ofHoursMinutesSeconds(5, 30, 45)),
+        "ZonedDateTimeSerializer");
+    serDeCheckSerializerAndEqual(
+        fory, ZonedDateTime.of(2026, 1, 1, 0, 0, 0, 0, ZoneOffset.MIN), "ZonedDateTimeSerializer");
+    serDeCheckSerializerAndEqual(
+        fory, ZonedDateTime.of(2026, 1, 1, 0, 0, 0, 0, ZoneOffset.MAX), "ZonedDateTimeSerializer");
     serDeCheckSerializerAndEqual(fory, Year.of(Year.MIN_VALUE), "YearSerializer");
     serDeCheckSerializerAndEqual(fory, Year.of(Year.MAX_VALUE), "YearSerializer");
     serDeCheckSerializerAndEqual(
