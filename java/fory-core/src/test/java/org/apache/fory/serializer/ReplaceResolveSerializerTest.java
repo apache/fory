@@ -22,6 +22,7 @@ package org.apache.fory.serializer;
 import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertNotSame;
+import static org.testng.Assert.assertNull;
 import static org.testng.Assert.assertSame;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
@@ -37,6 +38,7 @@ import java.io.ObjectOutputStream;
 import java.io.Serializable;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import org.apache.fory.Fory;
@@ -258,9 +260,146 @@ public class ReplaceResolveSerializerTest extends ForyTestBase {
       o2.ref = o1;
       {
         CustomReplaceClass3 newObj1 = fory.copy(o1);
-        assertNotSame(newObj1.ref, o2);
+        assertNotSame(newObj1, o1);
+        assertNotSame(newObj1, o2);
+        assertSame(newObj1.ref, newObj1);
       }
     }
+  }
+
+  public static class CircularReplaceClass implements Serializable {
+    public Object ref;
+    public String name;
+
+    private Object writeReplace() {
+      return ref;
+    }
+
+    private Object readResolve() {
+      return ref;
+    }
+  }
+
+  public static class SelfArrayReplaceClass implements Serializable {
+    public Object[] arr;
+
+    private Object writeReplace() {
+      return arr;
+    }
+  }
+
+  public static class SelfAtomicRefReplaceClass implements Serializable {
+    public AtomicReference<Object> ref;
+
+    private Object writeReplace() {
+      return ref;
+    }
+  }
+
+  public static class ProxyFirstSource implements Serializable {
+    public String name;
+    public transient ProxyFirstProxy proxy;
+
+    public ProxyFirstSource(String name) {
+      this.name = name;
+    }
+
+    private Object writeReplace() {
+      return proxy;
+    }
+  }
+
+  public static class ProxyFirstProxy implements Serializable {
+    public String name;
+
+    public ProxyFirstProxy(String name) {
+      this.name = name;
+    }
+
+    private Object readResolve() {
+      return new ProxyFirstSource(name);
+    }
+  }
+
+  public static class NullReplaceClass implements Serializable {
+    public Object ref;
+
+    private Object writeReplace() {
+      return ref;
+    }
+  }
+
+  @Test(dataProvider = "foryCopyConfig")
+  public void testWriteReplaceCircularRefCopy(Fory fory) {
+    fory.registerSerializer(CircularReplaceClass.class, ReplaceResolveSerializer.class);
+    fory.registerSerializer(SelfArrayReplaceClass.class, ReplaceResolveSerializer.class);
+    fory.registerSerializer(SelfAtomicRefReplaceClass.class, ReplaceResolveSerializer.class);
+    CircularReplaceClass a = new CircularReplaceClass();
+    CircularReplaceClass b = new CircularReplaceClass();
+    a.name = "a";
+    a.ref = b;
+    b.name = "b";
+    b.ref = a;
+    CircularReplaceClass copy = fory.copy(a);
+    assertNotSame(copy, a);
+    assertNotSame(copy, b);
+    assertEquals(copy.name, "b");
+    assertSame(copy.ref, copy);
+
+    Object[] copiedPair = fory.copy(new Object[] {a, b});
+    assertNotSame(copiedPair[0], a);
+    assertNotSame(copiedPair[0], b);
+    assertSame(copiedPair[0], copiedPair[1]);
+    assertSame(((CircularReplaceClass) copiedPair[0]).ref, copiedPair[0]);
+
+    SelfArrayReplaceClass holder = new SelfArrayReplaceClass();
+    holder.arr = new Object[] {holder};
+    Object[] copiedArr = (Object[]) fory.copy((Object) holder);
+    assertNotSame(copiedArr, holder.arr);
+    assertSame(copiedArr[0], copiedArr);
+
+    SelfAtomicRefReplaceClass atomicHolder = new SelfAtomicRefReplaceClass();
+    atomicHolder.ref = new AtomicReference<>(atomicHolder);
+    AtomicReference<?> copiedAtomic = (AtomicReference<?>) fory.copy((Object) atomicHolder);
+    assertNotSame(copiedAtomic, atomicHolder.ref);
+    assertSame(copiedAtomic.get(), copiedAtomic);
+  }
+
+  @Test(dataProvider = "foryCopyConfig")
+  public void testWriteReplaceProxyTraversalOrderCopy(Fory fory) {
+    fory.registerSerializer(ProxyFirstSource.class, ReplaceResolveSerializer.class);
+    fory.registerSerializer(ProxyFirstProxy.class, ReplaceResolveSerializer.class);
+    ProxyFirstProxy proxy = new ProxyFirstProxy("v1");
+    ProxyFirstSource source = new ProxyFirstSource("v1");
+    source.proxy = proxy;
+
+    Object[] proxyFirst = fory.copy(new Object[] {proxy, new ProxyFirstSource[] {source}});
+    assertTrue(proxyFirst[0] instanceof ProxyFirstSource);
+    ProxyFirstSource[] proxyFirstArr = (ProxyFirstSource[]) proxyFirst[1];
+    assertNotSame(proxyFirst[0], source);
+    assertSame(proxyFirst[0], proxyFirstArr[0]);
+    assertEquals(proxyFirstArr[0].name, "v1");
+
+    Object[] sourceFirst = fory.copy(new Object[] {new ProxyFirstSource[] {source}, proxy});
+    ProxyFirstSource[] sourceFirstArr = (ProxyFirstSource[]) sourceFirst[0];
+    assertTrue(sourceFirst[1] instanceof ProxyFirstSource);
+    assertNotSame(sourceFirstArr[0], source);
+    assertSame(sourceFirstArr[0], sourceFirst[1]);
+    assertEquals(sourceFirstArr[0].name, "v1");
+  }
+
+  @Test(dataProvider = "foryCopyConfig")
+  public void testWriteReplaceNullResultCachedCopy(Fory fory) {
+    fory.registerSerializer(NullReplaceClass.class, ReplaceResolveSerializer.class);
+    NullReplaceClass a = new NullReplaceClass();
+    NullReplaceClass b = new NullReplaceClass();
+    a.ref = null;
+    b.ref = a;
+
+    Object[] copied = fory.copy(new Object[] {a, b, a});
+    assertNull(copied[0]);
+    assertNull(copied[1]);
+    assertNull(copied[2]);
   }
 
   public static class CustomReplaceClass4 implements Serializable {
