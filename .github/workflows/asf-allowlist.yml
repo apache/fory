@@ -32,6 +32,6 @@ jobs:
         with:
           persist-credentials: false
       - name: Check ASF GitHub Actions allowlist
-        uses: apache/infrastructure-actions/allowlist-check@ba492cb52a7552b4828f2843be494e52e34a7afd
+        uses: apache/infrastructure-actions/allowlist-check@45c8c561bc008101754456749a88934ea7a323c3
         with:
           scan-glob: ".github/**/*.y*ml"
