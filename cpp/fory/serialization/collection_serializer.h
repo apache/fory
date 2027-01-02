@@ -1590,7 +1590,7 @@ template <typename Alloc> struct Serializer<std::vector<bool, Alloc>> {
     uint8_t *dst = buffer.data() + writer_index;
     size_t i = 0;
     auto it = vec.cbegin();
-    for (; i + 8 <= size; i += 8) {
+    for (; size - i >= 8; i += 8) {
       uint8_t tmp[8];
       tmp[0] = static_cast<uint8_t>(*it++);
       tmp[1] = static_cast<uint8_t>(*it++);
@@ -1650,7 +1650,7 @@ template <typename Alloc> struct Serializer<std::vector<bool, Alloc>> {
       const uint8_t *src = buffer.data() + buffer.reader_index();
       auto out = result.begin();
       uint32_t i = 0;
-      for (; i + 8 <= size; i += 8) {
+      for (; size - i >= 8; i += 8) {
         uint8_t tmp[8];
         std::memcpy(tmp, src + i, sizeof(tmp));
         uint64_t chunk;

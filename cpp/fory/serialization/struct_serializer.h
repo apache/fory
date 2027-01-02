@@ -5024,9 +5024,8 @@ struct Serializer<T, std::enable_if_t<is_fory_serializable_v<T>>> {
       if (FORY_PREDICT_FALSE(ctx.has_error())) {
         return {nullptr, false};
       }
-      if (FORY_PREDICT_FALSE(remote == nullptr)) {
-        ctx.set_error(Error::type_error("Remote type metadata not available"));
-        return {nullptr, false};
+      if (remote == nullptr) {
+        return {nullptr, true};
       }
     }
     auto local_res =
