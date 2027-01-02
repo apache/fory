@@ -92,6 +92,138 @@ struct C {
               FORY_PROPERTY(count, get_count, set_count, fory::F(7).varint()));
 };
 
+struct Empty {
+  FORY_STRUCT(Empty);
+};
+
+#define FIELDS()
+struct EmptyFromMacro {
+  FORY_STRUCT(EmptyFromMacro, FIELDS());
+};
+#undef FIELDS
+
+TEST(FieldInfo, Empty) {
+  Empty empty;
+  constexpr auto info = meta::fory_field_info(empty);
+
+  static_assert(info.Size == 0);
+  static_assert(info.Name == "Empty");
+}
+
+TEST(FieldInfo, EmptyFromMacro) {
+  EmptyFromMacro empty;
+  constexpr auto info = meta::fory_field_info(empty);
+
+  static_assert(info.Size == 0);
+  static_assert(info.Name == "EmptyFromMacro");
+}
+
+struct Base {
+  int id;
+  FORY_STRUCT(Base, id);
+};
+
+struct Derived : Base {
+  int extra;
+  FORY_STRUCT(Derived, FORY_BASE(Base), extra);
+};
+
+struct Wide {
+  int f0;
+  int f1;
+  int f2;
+  int f3;
+  int f4;
+  int f5;
+  int f6;
+  int f7;
+  int f8;
+  int f9;
+  int f10;
+  int f11;
+  int f12;
+  int f13;
+  int f14;
+  int f15;
+  int f16;
+  int f17;
+  int f18;
+  int f19;
+  int f20;
+  int f21;
+  int f22;
+  int f23;
+  int f24;
+  int f25;
+  int f26;
+  int f27;
+  int f28;
+  int f29;
+  int f30;
+  int f31;
+  int f32;
+  int f33;
+  int f34;
+  int f35;
+  int f36;
+  int f37;
+  int f38;
+  int f39;
+  int f40;
+  int f41;
+  int f42;
+  int f43;
+  int f44;
+  int f45;
+  int f46;
+  int f47;
+  int f48;
+  int f49;
+  int f50;
+  int f51;
+  int f52;
+  int f53;
+  int f54;
+  int f55;
+  int f56;
+  int f57;
+  int f58;
+  int f59;
+  int f60;
+  int f61;
+  int f62;
+  int f63;
+  FORY_STRUCT(Wide, f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10, f11, f12, f13,
+              f14, f15, f16, f17, f18, f19, f20, f21, f22, f23, f24, f25, f26,
+              f27, f28, f29, f30, f31, f32, f33, f34, f35, f36, f37, f38, f39,
+              f40, f41, f42, f43, f44, f45, f46, f47, f48, f49, f50, f51, f52,
+              f53, f54, f55, f56, f57, f58, f59, f60, f61, f62, f63);
+};
+
+TEST(FieldInfo, SixtyFourFields) {
+  Wide wide;
+  constexpr auto info = meta::fory_field_info(wide);
+
+  static_assert(info.Size == 64);
+  static_assert(info.Names[0] == "f0");
+  static_assert(info.Names[63] == "f63");
+  static_assert(std::get<0>(decltype(info)::ptrs()) == &Wide::f0);
+  static_assert(std::get<63>(decltype(info)::ptrs()) == &Wide::f63);
+}
+
+TEST(FieldInfo, Base) {
+  Derived derived;
+  derived.id = 7;
+  constexpr auto info = meta::fory_field_info(derived);
+
+  static_assert(info.Size == 2);
+  static_assert(info.Names[0] == "id");
+  static_assert(info.Names[1] == "extra");
+
+  auto entries = decltype(info)::ptrs();
+  EXPECT_EQ(field_value_get(derived, std::get<0>(entries)), 7);
+}
+
 TEST(FieldInfo, Property) {
   C c;
   constexpr auto info = meta::fory_field_info(c);

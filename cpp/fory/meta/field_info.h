@@ -786,15 +786,26 @@ constexpr auto concat_tuples_from_tuple(const Tuple &tuple) {
 #define FORY_STRUCT_EMPTY(type, unique_id)                                     \
   FORY_STRUCT_DETAIL_EMPTY(type, unique_id)
 
-#define FORY_STRUCT_1(type, unique_id, ...) FORY_STRUCT_EMPTY(type, unique_id)
-#define FORY_STRUCT_0(type, unique_id, ...)                                    \
-  FORY_STRUCT_WITH_FIELDS(type, unique_id, __VA_ARGS__)
+// FORY_STRUCT takes only a variadic list so FORY_STRUCT(Type) supplies one
+// argument instead of omitting a "..." tail. Dispatch on whether that list
+// contains a comma, not on FORY_PP_NARG: counting the type name would make a
+// 64-field struct 65 arguments and exceed the 64-argument helper limit.
+// A comma can remain after a field-list macro expands to nothing, so the
+// comma branch also treats an empty expanded field list as a zero-field
+// struct.
+#define FORY_STRUCT_HAS_FIELDS_0(type) FORY_STRUCT_EMPTY(type, __LINE__)
+#define FORY_STRUCT_COMMA_FIELDS_0(type, ...)                                  \
+  FORY_STRUCT_WITH_FIELDS(type, __LINE__, __VA_ARGS__)
+#define FORY_STRUCT_COMMA_FIELDS_1(type, ...) FORY_STRUCT_EMPTY(type, __LINE__)
+#define FORY_STRUCT_HAS_FIELDS_1(type, ...)                                    \
+  FORY_PP_CONCAT(FORY_STRUCT_COMMA_FIELDS_, FORY_PP_IS_EMPTY(__VA_ARGS__))     \
+  (type, __VA_ARGS__)
 
-#define FORY_STRUCT_IMPL(type, unique_id, ...)                                 \
-  FORY_PP_CONCAT(FORY_STRUCT_, FORY_PP_IS_EMPTY(__VA_ARGS__))                  \
-  (type, unique_id, __VA_ARGS__)
+#define FORY_STRUCT_DISPATCH(has_fields, ...)                                  \
+  FORY_PP_CONCAT(FORY_STRUCT_HAS_FIELDS_, has_fields)(__VA_ARGS__)
 
-#define FORY_STRUCT(type, ...) FORY_STRUCT_IMPL(type, __LINE__, __VA_ARGS__)
+#define FORY_STRUCT(...)                                                       \
+  FORY_STRUCT_DISPATCH(FORY_PP_HAS_COMMA(__VA_ARGS__), __VA_ARGS__)
 
 #define FORY_STRUCT_EVOLVING(type, value)                                      \
   template <>                                                                  \
