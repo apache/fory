@@ -738,6 +738,38 @@ TEST(Fory20Test, UnboundSchemaQuotaSaturationStillDecodes) {
   EXPECT_EQ(slot_res.value()->adapted.size(), 1u);
 }
 
+TEST(Fory20Test, CompatibleValueVectorOfPolymorphicBaseWriterOnlyRegistered) {
+  PolyBase first;
+  first.base_id = 11;
+  PolyBase second;
+  second.base_id = 22;
+  PolyBase third;
+  third.base_id = 33;
+  std::vector<PolyBase> input{first, second, third};
+
+  for (bool use_named : {false, true}) {
+    auto writer = Fory::builder().xlang(true).compatible(true).build();
+    if (use_named) {
+      ASSERT_TRUE(writer.register_struct<PolyBase>("test", "PolyBase").ok());
+    } else {
+      ASSERT_TRUE(writer.register_struct<PolyBase>(501).ok());
+    }
+
+    auto bytes = writer.serialize(input);
+    ASSERT_TRUE(bytes.ok()) << bytes.error().to_string();
+
+    // Reader intentionally does not register PolyBase.
+    auto reader = Fory::builder().xlang(true).compatible(true).build();
+    auto decoded = reader.deserialize<std::vector<PolyBase>>(
+        bytes.value().data(), bytes.value().size());
+    ASSERT_TRUE(decoded.ok()) << decoded.error().to_string();
+    ASSERT_EQ(decoded.value().size(), input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+      EXPECT_EQ(decoded.value()[i].base_id, input[i].base_id);
+    }
+  }
+}
+
 } // namespace
 } // namespace serialization
 } // namespace fory
