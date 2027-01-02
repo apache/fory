@@ -45,6 +45,8 @@ public final class CopyContext {
   private final IdentityMap<Object, Object> originToCopyMap;
   private IdentityHashMap<Object, Object> aliasMap;
 
+  private static final Object UNCOPIED = new Object();
+
   private static final class AliasList extends ArrayList<Object> {}
 
   /**
@@ -106,8 +108,8 @@ public final class CopyContext {
     if (!copyRefTracking || origin == null || target == null || origin == target) {
       return;
     }
-    Object existing = originToCopyMap.get(target);
-    if (existing != null) {
+    Object existing = originToCopyMap.get(target, UNCOPIED);
+    if (existing != UNCOPIED) {
       originToCopyMap.put(origin, existing);
       return;
     }
@@ -173,6 +175,16 @@ public final class CopyContext {
   /** Returns the previously registered copy for {@code origin}, or {@code null} if absent. */
   public <T> T getCopyObject(T origin) {
     return (T) originToCopyMap.get(origin);
+  }
+
+  /**
+   * Returns the previously registered copy for {@code origin}, or {@code defaultValue} if absent.
+   */
+  public <T> T getCopyObject(T origin, T defaultValue) {
+    if (origin == null) {
+      return defaultValue;
+    }
+    return (T) originToCopyMap.get(origin, defaultValue);
   }
 
   /**
@@ -270,8 +282,8 @@ public final class CopyContext {
    */
   public <T> T copyObject(T obj, Serializer<T> serializer) {
     if (serializer.needToCopyRef()) {
-      T existing = getCopyObject(obj);
-      if (existing != null) {
+      T existing = (T) originToCopyMap.get(obj, UNCOPIED);
+      if (existing != UNCOPIED) {
         return existing;
       }
       T copied = serializer.copy(this, obj);

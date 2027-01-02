@@ -677,7 +677,10 @@ public class Serializers {
 
     @Override
     public AtomicReference copy(CopyContext copyContext, AtomicReference origin) {
-      return new AtomicReference(copyContext.copyObject(origin.get()));
+      AtomicReference copy = new AtomicReference();
+      copyContext.reference(origin, copy);
+      copy.set(copyContext.copyObject(origin.get()));
+      return copy;
     }
 
     @Override
