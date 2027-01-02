@@ -167,7 +167,20 @@ public class ImmutableCollectionSerializers {
       }
       Object[] elements = new Object[originCollection.size()];
       copyElements(copyContext, originCollection, elements);
-      if (!MemoryUtils.JDK_COLLECTION_FIELD_ACCESS) {
+      return newImmutableList(elements);
+    }
+
+    @Override
+    public Collection onCollectionRead(Collection collection) {
+      if (JdkVersion.MAJOR_VERSION > 8) {
+        return newImmutableList(((CollectionContainer) collection).elements);
+      }
+      return Collections.unmodifiableList((List) collection);
+    }
+
+    private static List newImmutableList(Object[] elements) {
+      // `Stream.toList()` uses the same JDK class as `List.of` but allows null elements.
+      if (!MemoryUtils.JDK_COLLECTION_FIELD_ACCESS || containsNull(elements)) {
         ArrayList list = new ArrayList(elements.length);
         Collections.addAll(list, elements);
         return Collections.unmodifiableList(list);
@@ -179,25 +192,13 @@ public class ImmutableCollectionSerializers {
       }
     }
 
-    @Override
-    public Collection onCollectionRead(Collection collection) {
-      if (JdkVersion.MAJOR_VERSION > 8) {
-        CollectionContainer container = (CollectionContainer) collection;
-        if (!MemoryUtils.JDK_COLLECTION_FIELD_ACCESS) {
-          Object[] elements = container.elements;
-          ArrayList list = new ArrayList(elements.length);
-          Collections.addAll(list, elements);
-          return Collections.unmodifiableList(list);
+    private static boolean containsNull(Object[] elements) {
+      for (Object element : elements) {
+        if (element == null) {
+          return true;
         }
-        try {
-          collection = (List) listFactory.invoke(container.elements);
-        } catch (Throwable e) {
-          throw new RuntimeException(e);
-        }
-      } else {
-        collection = Collections.unmodifiableList((List) collection);
       }
-      return collection;
+      return false;
     }
   }
 
@@ -367,7 +368,8 @@ public class ImmutableCollectionSerializers {
   private static boolean usesJdkImmutableOwner() {
     // The no-field-access/JDK8 fallback path materializes an unmodifiable wrapper plus a retained
     // mutable source; charge that final graph shape instead of the inaccessible JDK immutable
-    // implementation class.
+    // implementation class. Lists with null elements also use that shape, but the budget is
+    // approximate, so they are charged as the JDK class.
     return JdkVersion.MAJOR_VERSION > 8 && MemoryUtils.JDK_COLLECTION_FIELD_ACCESS;
   }
 }
