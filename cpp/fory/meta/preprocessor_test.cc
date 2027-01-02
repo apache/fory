@@ -53,6 +53,15 @@ TEST(Preprocessor, PaddedHelpers) {
   static_assert(FORY_PP_TUPLE_FIFTH((1, 2, 3, 4, 5)) == 5);
 }
 
+TEST(Preprocessor, IsEmpty) {
+#define FIELDS()
+  static_assert(FORY_PP_IS_EMPTY() == 1);
+  static_assert(FORY_PP_IS_EMPTY(FIELDS()) == 1);
+  static_assert(FORY_PP_IS_EMPTY(field) == 0);
+  static_assert(FORY_PP_IS_EMPTY(field, other) == 0);
+#undef FIELDS
+}
+
 TEST(Preprocessor, ForEach) {
 #define PLUS(n) x += n;
   static_assert([] {

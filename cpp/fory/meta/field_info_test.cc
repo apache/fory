@@ -96,6 +96,12 @@ struct Empty {
   FORY_STRUCT(Empty);
 };
 
+#define FIELDS()
+struct EmptyFromMacro {
+  FORY_STRUCT(EmptyFromMacro, FIELDS());
+};
+#undef FIELDS
+
 TEST(FieldInfo, Empty) {
   Empty empty;
   constexpr auto info = meta::fory_field_info(empty);
@@ -104,12 +110,20 @@ TEST(FieldInfo, Empty) {
   static_assert(info.Name == "Empty");
 }
 
+TEST(FieldInfo, EmptyFromMacro) {
+  EmptyFromMacro empty;
+  constexpr auto info = meta::fory_field_info(empty);
+
+  static_assert(info.Size == 0);
+  static_assert(info.Name == "EmptyFromMacro");
+}
+
 struct Base {
   int id;
   FORY_STRUCT(Base, id);
 };
 
-struct Derived {
+struct Derived : Base {
   int extra;
   FORY_STRUCT(Derived, FORY_BASE(Base), extra);
 };
@@ -199,11 +213,15 @@ TEST(FieldInfo, SixtyFourFields) {
 
 TEST(FieldInfo, Base) {
   Derived derived;
+  derived.id = 7;
   constexpr auto info = meta::fory_field_info(derived);
 
   static_assert(info.Size == 2);
   static_assert(info.Names[0] == "id");
   static_assert(info.Names[1] == "extra");
+
+  auto entries = decltype(info)::ptrs();
+  EXPECT_EQ(field_value_get(derived, std::get<0>(entries)), 7);
 }
 
 TEST(FieldInfo, Property) {

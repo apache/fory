@@ -24,6 +24,8 @@
 // We use a two-step macro expansion process to ensure that arguments
 // passed to the macros are fully expanded before they are concatenated.
 #define FORY_PP_CONCAT(a, b) FORY_PP_CONCAT_IMPL(a, b)
+#define FORY_PP_CONCAT5(a, b, c, d, e)                                         \
+  FORY_PP_CONCAT(FORY_PP_CONCAT(FORY_PP_CONCAT(FORY_PP_CONCAT(a, b), c), d), e)
 
 #define FORY_PP_STRINGIFY_IMPL(...) #__VA_ARGS__
 #define FORY_PP_STRINGIFY(...) FORY_PP_STRINGIFY_IMPL(__VA_ARGS__)
@@ -63,6 +65,8 @@
     _62, _63, _64, N, ...)                                                     \
   N
 
+#define FORY_PP_TRIGGER_PARENTHESIS_(...) ,
+
 #define FORY_PP_EMPTY()
 
 #define FORY_PP_PROBE() ~, 1
@@ -71,6 +75,22 @@
 
 #define FORY_PP_IS_PAREN(x) FORY_PP_CHECK(FORY_PP_IS_PAREN_PROBE x)
 #define FORY_PP_IS_PAREN_PROBE(...) FORY_PP_PROBE()
+
+// Empty when __VA_ARGS__ expands to nothing, including a field-list macro
+// such as FIELDS() used as FORY_STRUCT(Type, FIELDS()). The four HAS_COMMA
+// probes are the original emptiness test. HAS_COMMA already appends ~, so
+// an empty probe stays C++17 -Wpedantic clean.
+#define FORY_PP_IS_EMPTY(...)                                                  \
+  FORY_PP_IS_EMPTY_I(                                                          \
+      FORY_PP_HAS_COMMA(__VA_ARGS__),                                          \
+      FORY_PP_HAS_COMMA(FORY_PP_TRIGGER_PARENTHESIS_ __VA_ARGS__),             \
+      FORY_PP_HAS_COMMA(__VA_ARGS__(/*empty*/)),                               \
+      FORY_PP_HAS_COMMA(FORY_PP_TRIGGER_PARENTHESIS_ __VA_ARGS__(/*empty*/)))
+
+#define FORY_PP_IS_EMPTY_I(_0, _1, _2, _3)                                     \
+  FORY_PP_HAS_COMMA(FORY_PP_CONCAT5(FORY_PP_IS_EMPTY_CASE_, _0, _1, _2, _3))
+
+#define FORY_PP_IS_EMPTY_CASE_0001 ,
 
 #define FORY_PP_IF(c) FORY_PP_CONCAT(FORY_PP_IF_, c)
 #define FORY_PP_IF_1(t, f) t
