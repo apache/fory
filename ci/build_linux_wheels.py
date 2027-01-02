@@ -22,7 +22,7 @@ Host-side wrapper for building Python wheels in manylinux containers.
 
 Usage:
   ./build_linux_wheels.py --arch X86 --python cp38-cp38
-  ./build_linux_wheels.py --arch AARCH64 --python cp314-cp314 --release
+  ./build_linux_wheels.py --arch AARCH64 --python cp315-cp315 --release
 
 Environment:
   - GITHUB_WORKSPACE (optional; defaults to cwd)
@@ -50,11 +50,11 @@ DEFAULT_AARCH64_IMAGES = [
 ]
 
 MANYLINUX_2_28_X86_IMAGES = [
-    "quay.io/pypa/manylinux_2_28_x86_64@sha256:a694e7d81cdc90b1a3f4e8207d95d63a226df973dbd681a3b31599e90dd9436d",
+    "quay.io/pypa/manylinux_2_28_x86_64@sha256:d325f4e0a9735c2dd2f37e20ebd5e3c062ad21de0f33cdb8b932d094662f0c05",
 ]
 
 MANYLINUX_2_28_AARCH64_IMAGES = [
-    "quay.io/pypa/manylinux_2_28_aarch64@sha256:817404d425b2edff4657a4bbf59e5a9fdb274609d31c99c1f9edc3be4426b00b",
+    "quay.io/pypa/manylinux_2_28_aarch64@sha256:30c76996869faa6f490fd7f77ba3f67a87618addce04f32e7c5ce0e012777b46",
 ]
 
 ARCH_ALIASES = {
@@ -69,7 +69,7 @@ ARCH_ALIASES = {
 
 
 def get_platform(python_version: str) -> str:
-    if python_version.startswith(("cp313-", "cp314-")):
+    if python_version.startswith(("cp313-", "cp314-", "cp315-")):
         return "manylinux_2_28"
     return "manylinux2014"
 
@@ -80,7 +80,7 @@ def parse_args():
         "--arch", required=True, help="Architecture (e.g. X86, X64, AARCH64)"
     )
     p.add_argument(
-        "--python", required=True, help="Python version (e.g. cp38-cp38, cp314-cp314)"
+        "--python", required=True, help="Python version (e.g. cp38-cp38, cp315-cp315)"
     )
     p.add_argument(
         "--bazel-bin",

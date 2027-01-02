@@ -27,10 +27,10 @@ bazel_dep(name = "platforms", version = "0.0.11")
 bazel_dep(name = "bazel_skylib", version = "1.8.2")
 
 # Rules CC (C++ rules)
-bazel_dep(name = "rules_cc", version = "0.2.17")
+bazel_dep(name = "rules_cc", version = "0.2.22")
 
 # Rules Python - standard Python rules
-bazel_dep(name = "rules_python", version = "2.0.3")
+bazel_dep(name = "rules_python", version = "2.2.0")
 
 # Configure Python toolchain to use version from BAZEL_PYTHON_VERSION env var
 # This allows building extensions with the correct Python version headers
@@ -48,9 +48,24 @@ python.single_version_override(
     },
     urls = ["20241002/cpython-{python_version}+20241002-{platform}-{build}.tar.gz"],
 )
+# rules_python 2.2.0 is the latest release compatible with Bazel 8.2.1, and its
+# built-in 3.15 mapping points to 3.15.0a8; override it to CPython 3.15.2 GA.
+python.single_version_override(
+    python_version = "3.15.2",
+    sha256 = {
+        "aarch64-apple-darwin": "285a6b924713bec9c1cdf442ba5ebfbafbab070060b34d607c30546b758e64a6",
+        "aarch64-pc-windows-msvc": "04bbec4bd574b1e73be930a598779b442738f450dfd07acfbfd86098b0578c60",
+        "aarch64-unknown-linux-gnu": "6fc73e8a4c80a65d2a0ed21535c65383f7b9f96bb58a5f40ed035bd7ee318616",
+        "x86_64-apple-darwin": "c09fb50147ca9743a6d21e765d6243d8a21da04aed2d83b74f5a5c164d8d85bc",
+        "x86_64-pc-windows-msvc": "17769f04c4c8c228e9fb838a37d92f6a6401b170c5cd27fb3073f233f73bb2f9",
+        "x86_64-unknown-linux-gnu": "08d4ae9024a7cfbd3b70e559241afa2571cd3208d7bd5f96f88e0080dd4092aa",
+    },
+    urls = ["20261026/cpython-{python_version}+20261026-{platform}-{build}.tar.gz"],
+)
 python.override(
     minor_mapping = {
         "3.8": "3.8.20",
+        "3.15": "3.15.2",
     },
 )
 python.toolchain(python_version = "3.8")
@@ -60,6 +75,7 @@ python.toolchain(python_version = "3.11")
 python.toolchain(python_version = "3.12")
 python.toolchain(python_version = "3.13")
 python.toolchain(python_version = "3.14")
+python.toolchain(python_version = "3.15")
 use_repo(
     python,
     "python_3_8",
@@ -69,10 +85,11 @@ use_repo(
     "python_3_12",
     "python_3_13",
     "python_3_14",
+    "python_3_15",
 )
 
 # Cython from BCR with official rules
-bazel_dep(name = "cython", version = "3.1.3")
+bazel_dep(name = "cython", version = "3.2.8")
 
 # Google Test
 bazel_dep(name = "googletest", version = "1.15.2")

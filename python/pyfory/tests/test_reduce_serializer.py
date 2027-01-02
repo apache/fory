@@ -622,3 +622,21 @@ def test_cross_language_compatibility():
     # The serialized data should use Fory's native format, not pickle
     # This is verified by the fact that we're using write_ref/read_ref
     # in the ReduceSerializer implementation
+
+
+class _ModuleGlobalSingleton:
+    def __reduce__(self):
+        return "_MODULE_GLOBAL_SINGLETON"
+
+
+_MODULE_GLOBAL_SINGLETON = _ModuleGlobalSingleton()
+
+
+def test_reduce_module_relative_global_name():
+    import dataclasses
+    import sys
+
+    fory = Fory(xlang=False, ref=True, strict=False, compatible=False)
+    assert fory.deserialize(fory.serialize(_MODULE_GLOBAL_SINGLETON)) is _MODULE_GLOBAL_SINGLETON
+    if sys.version_info >= (3, 15):
+        assert fory.deserialize(fory.serialize(dataclasses.MISSING)) is dataclasses.MISSING
