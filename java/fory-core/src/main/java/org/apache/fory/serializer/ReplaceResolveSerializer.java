@@ -314,6 +314,7 @@ public class ReplaceResolveSerializer extends Serializer {
     super(typeResolver.getConfig(), type);
     this.typeResolver = typeResolver;
     classResolver = (ClassResolver) typeResolver;
+    Serializer<?> registered = isFinalField ? classResolver.getSerializer(type, false) : null;
     if (setSerializer) {
       // `setSerializer` before `newJDKMethodInfoCache` since it query classinfo from
       // `classResolver`,
@@ -323,7 +324,12 @@ public class ReplaceResolveSerializer extends Serializer {
       classResolver.setSerializerIfAbsent(type, this);
     }
     if (type != ReplaceStub.class) {
-      jdkMethodInfoWriteCache = newJDKMethodInfoCache(typeResolver, type);
+      // A final field changes only the class token. Reuse the data serializer so recursive
+      // fields do not retain a separate serializer graph for every object path.
+      jdkMethodInfoWriteCache =
+          registered instanceof ReplaceResolveSerializer && registered.getType() == type
+              ? ((ReplaceResolveSerializer) registered).jdkMethodInfoWriteCache
+              : newJDKMethodInfoCache(typeResolver, type);
       classTypeInfoHolderMap.put(type, jdkMethodInfoWriteCache);
       if (isFinalField) {
         writeTypeInfo = null;

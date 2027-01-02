@@ -410,6 +410,7 @@ public class ObjectStreamSerializer extends AbstractObjectSerializer {
     MemoryBuffer oldBuffer = objectInputStream.buffer;
     Object oldObject = objectInputStream.targetObject;
     ReadContext oldReadContext = objectInputStream.readContext;
+    TreeMap<Integer, ObjectInputValidation> oldCallbacks = objectInputStream.callbacks;
     Object[] oldFieldValuesOverride = objectInputStream.fieldValuesOverride;
     ForyStructInputStream.GetFieldImpl oldGetField = objectInputStream.getField;
     ForyStructInputStream.GetFieldImpl getField =
@@ -441,7 +442,7 @@ public class ObjectStreamSerializer extends AbstractObjectSerializer {
       objectInputStream.fieldValuesOverride = oldFieldValuesOverride;
       objectInputStream.getField = oldGetField;
       matchedSlot.getFieldPool().add(getField);
-      objectInputStream.callbacks = null;
+      objectInputStream.callbacks = oldCallbacks;
       Arrays.fill(getField.vals, ForyStructInputStream.NO_VALUE_STUB);
     }
   }

@@ -28,6 +28,8 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Function;
+import org.apache.fory.annotation.CodegenInvoke;
+import org.apache.fory.annotation.Internal;
 import org.apache.fory.meta.TypeExtMeta;
 import org.apache.fory.reflect.FieldAccessor;
 import org.apache.fory.reflect.TypeRef;
@@ -44,7 +46,6 @@ import org.apache.fory.type.DispatchId;
 import org.apache.fory.type.GenericType;
 import org.apache.fory.type.TypeAnnotationUtils;
 import org.apache.fory.type.TypeUtils;
-import org.apache.fory.type.Types;
 import org.apache.fory.util.StringUtils;
 
 public class FieldGroups {
@@ -202,6 +203,29 @@ public class FieldGroups {
       this(resolver, d, FieldCodecCategory.OTHER);
     }
 
+    @Internal
+    public static boolean isFinalReplacementField(TypeResolver resolver, Class<?> type) {
+      return !resolver.isCrossLanguage()
+          && !resolver.isShareMeta()
+          && !resolver.isCompatible()
+          && Modifier.isFinal(type.getModifiers())
+          && !Enum.class.isAssignableFrom(type)
+          && ClassResolver.useReplaceResolveSerializer(type);
+    }
+
+    @Internal
+    @CodegenInvoke
+    public static Serializer<?> getFieldSerializer(TypeResolver resolver, TypeInfo info) {
+      Serializer<?> serializer = info.getSerializer();
+      // Only the declared field can omit the class token. Registration does not change its body.
+      if (serializer != null
+          && serializer.getClass() == ReplaceResolveSerializer.class
+          && isFinalReplacementField(resolver, info.getType())) {
+        return new FinalFieldReplaceResolveSerializer(resolver, info.getType());
+      }
+      return serializer;
+    }
+
     SerializationFieldInfo(TypeResolver resolver, Descriptor d, FieldCodecCategory codecCategory) {
       this.descriptor = d;
       this.codecCategory = codecCategory;
@@ -216,21 +240,12 @@ public class FieldGroups {
               && resolver.isCollectionDescriptor(d);
       if (resolver.isMonomorphic(descriptor)) {
         TypeInfo resolvedTypeInfo = resolver.getTypeInfo(type);
-        // Generated fields use the canonical codec, including its class token, for EXT types.
-        if (!resolver.isShareMeta()
-            && !resolver.isCompatible()
-            && resolvedTypeInfo.getSerializer() instanceof ReplaceResolveSerializer
-            && !Types.isExtType(resolvedTypeInfo.getTypeId())) {
-          // The field codec omits class metadata; root values must retain the resolver's codec.
-          ClassResolver classResolver = (ClassResolver) resolver;
-          typeInfo =
-              classResolver.newTypeInfo(
-                  type,
-                  new FinalFieldReplaceResolveSerializer(resolver, type),
-                  resolvedTypeInfo.getTypeId());
-        } else {
-          typeInfo = resolvedTypeInfo;
-        }
+        Serializer<?> fieldSerializer = getFieldSerializer(resolver, resolvedTypeInfo);
+        typeInfo =
+            fieldSerializer == resolvedTypeInfo.getSerializer()
+                ? resolvedTypeInfo
+                : ((ClassResolver) resolver)
+                    .newTypeInfo(type, fieldSerializer, resolvedTypeInfo.getTypeId());
       } else {
         typeInfo = null;
       }

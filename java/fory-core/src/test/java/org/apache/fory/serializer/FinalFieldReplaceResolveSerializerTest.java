@@ -29,10 +29,15 @@ import static org.testng.Assert.assertTrue;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.primitives.ImmutableIntArray;
+import java.io.ObjectInputStream;
 import java.io.Serializable;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.EqualsAndHashCode;
+import lombok.SneakyThrows;
 import org.apache.fory.Fory;
 import org.apache.fory.ForyTestBase;
 import org.apache.fory.annotation.ForyField;
@@ -40,6 +45,7 @@ import org.apache.fory.builder.Generated;
 import org.apache.fory.config.ForyBuilder;
 import org.apache.fory.context.ReadContext;
 import org.apache.fory.context.WriteContext;
+import org.apache.fory.type.Types;
 import org.testng.annotations.Ignore;
 import org.testng.annotations.Test;
 
@@ -63,6 +69,47 @@ public class FinalFieldReplaceResolveSerializerTest extends ForyTestBase {
   @AllArgsConstructor
   public static class ResolvedKeyHolder implements Serializable {
     private final ResolvedKey key;
+  }
+
+  @Data
+  @AllArgsConstructor
+  public static class KeyGroup {
+    private final ResolvedKey fixed;
+    private final List<ResolvedKey> keys;
+  }
+
+  @Data
+  public static final class PlainKey implements Serializable {
+    private final int value;
+  }
+
+  @Data
+  public static class PlainKeyHolder {
+    private final PlainKey key;
+  }
+
+  public static class TimedNode {
+    public TimedNode child;
+    public Instant time;
+  }
+
+  public static final class ValidatedNode implements Serializable {
+    public ValidatedNode child;
+    public transient boolean validated;
+
+    private Object readResolve() {
+      return this;
+    }
+
+    @SneakyThrows
+    private void readObject(ObjectInputStream in) {
+      in.defaultReadObject();
+      in.registerValidation(() -> validated = true, 0);
+    }
+  }
+
+  public static class NodeHolder {
+    public ValidatedNode node;
   }
 
   public interface KeyValue {
@@ -140,6 +187,104 @@ public class FinalFieldReplaceResolveSerializerTest extends ForyTestBase {
     assertEquals(generated.deserialize(afterCompilation), holder);
     ResolvedKey key = new ResolvedKey("standalone");
     assertEquals(async.serialize(key), generated.serialize(key));
+  }
+
+  @Test(dataProvider = "twoBoolOptions")
+  public void testFieldAndListElements(boolean referenceTracking, boolean custom) {
+    Fory generated = replacementFory(true, referenceTracking, false);
+    Fory interpreted = replacementFory(false, referenceTracking, false);
+    if (custom) {
+      generated.registerSerializer(KeyValue.class, keyValueSerializer(generated));
+      interpreted.registerSerializer(KeyValue.class, keyValueSerializer(interpreted));
+    }
+    List<ResolvedKey> keys = new ArrayList<>();
+    keys.add(new ResolvedKey("element"));
+    KeyGroup group = new KeyGroup(new ResolvedKey("field"), keys);
+    byte[] generatedBytes = generated.serialize(group);
+    byte[] interpretedBytes = interpreted.serialize(group);
+    assertTrue(generated.getSerializer(KeyGroup.class) instanceof Generated);
+    assertEquals(generatedBytes, interpretedBytes);
+    assertEquals(interpreted.deserialize(generatedBytes), group);
+    assertEquals(generated.deserialize(interpretedBytes), group);
+  }
+
+  @Test(dataProvider = "enableCodegen")
+  public void testRegisteredFieldEncoding(boolean codegen) {
+    ForyBuilder builder =
+        builder().withCodegen(codegen).withAsyncCompilation(false).withRefTracking(false);
+    Fory unregistered = builder.build();
+    unregistered.register(ResolvedKeyHolder.class, 101);
+    Fory registered = builder.build();
+    registered.register(ResolvedKeyHolder.class, 101);
+    registered.register(ResolvedKey.class, 100);
+
+    ResolvedKeyHolder holder = new ResolvedKeyHolder(new ResolvedKey(null));
+    // Native holder 101, non-null field, ORIGINAL, null code. No inner class token.
+    byte[] compact = {
+      0x40,
+      Fory.NOT_NULL_VALUE_FLAG,
+      Types.TYPED_STRUCT,
+      101,
+      Fory.NOT_NULL_VALUE_FLAG,
+      0,
+      Fory.NULL_FLAG
+    };
+    assertEquals(unregistered.serialize(holder), compact);
+    assertEquals(registered.deserialize(compact), holder);
+    // Reading the field must initialize the same data serializer used by a standalone key.
+    ReplaceResolveSerializer keySerializer =
+        (ReplaceResolveSerializer) registered.getSerializer(ResolvedKey.class);
+    assertNotNull(keySerializer.jdkMethodInfoWriteCache.objectSerializer);
+    assertEquals(registered.serialize(holder), compact);
+    if (codegen) {
+      assertTrue(registered.getSerializer(ResolvedKeyHolder.class) instanceof Generated);
+      assertSame(
+          registered.getSerializer(ResolvedKeyHolder.class).getClass(),
+          unregistered.getSerializer(ResolvedKeyHolder.class).getClass());
+    }
+  }
+
+  @Test
+  public void testBuiltInFieldDepth() {
+    Fory fory = builder().withCodegen(true).withAsyncCompilation(false).withMaxDepth(2).build();
+    TimedNode root = new TimedNode();
+    root.child = new TimedNode();
+    root.child.time = Instant.EPOCH;
+    TimedNode decoded = (TimedNode) fory.deserialize(fory.serialize(root));
+    assertTrue(fory.getSerializer(TimedNode.class) instanceof Generated);
+    assertEquals(decoded.child.time, Instant.EPOCH);
+  }
+
+  @Test
+  public void testNestedValidation() {
+    Fory fory = replacementFory(false, false, false);
+    NodeHolder holder = new NodeHolder();
+    holder.node = new ValidatedNode();
+    holder.node.child = new ValidatedNode();
+    NodeHolder decoded = (NodeHolder) fory.deserialize(fory.serialize(holder));
+    assertTrue(decoded.node.validated);
+    assertTrue(decoded.node.child.validated);
+  }
+
+  @Test
+  public void testExplicitReplacementSerializer() {
+    ForyBuilder builder =
+        builder()
+            .withAsyncCompilation(false)
+            .withModule(
+                fory -> {
+                  fory.register(PlainKey.class, 100);
+                  fory.registerSerializer(PlainKey.class, ReplaceResolveSerializer.class);
+                });
+    Fory generated = builder.withCodegen(true).build();
+    Fory interpreted = builder.withCodegen(false).build();
+    PlainKeyHolder holder = new PlainKeyHolder(new PlainKey(7));
+    byte[] generatedBytes = generated.serialize(holder);
+    byte[] interpretedBytes = interpreted.serialize(holder);
+    assertTrue(generated.getSerializer(PlainKeyHolder.class) instanceof Generated);
+    assertEquals(interpretedBytes, generatedBytes);
+    assertEquals(interpreted.deserialize(generatedBytes), holder);
+    assertEquals(generated.deserialize(interpretedBytes), holder);
   }
 
   @Test(dataProvider = "twoBoolOptions")

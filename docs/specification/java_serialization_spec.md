@@ -806,6 +806,12 @@ and Java serialization hooks:
 
 - `writeReplace`/`readResolve` values use replacement metadata and payloads
   owned by the replacement serializer.
+- In schema-consistent mode without meta sharing, a statically typed field
+  whose declared class is final omits the inner class token when the default
+  replacement serializer writes the original object or a replacement of the
+  same class. This rule applies with or without a registered type ID. Root
+  values and container elements retain the inner class token for those cases.
+  A replacement of a different class carries its own type information.
 - JDK proxy and lambda replacements use their registered native type IDs.
 - Types that require Java Object Serialization compatibility may be delegated to
   serializers that reproduce the required Java semantics inside a Fory object
