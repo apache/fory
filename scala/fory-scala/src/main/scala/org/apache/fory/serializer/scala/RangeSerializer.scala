@@ -33,7 +33,7 @@ import java.lang.invoke.{MethodHandle, MethodHandles}
 import scala.collection.immutable.NumericRange
 
 class RangeSerializer[T <: Range](typeResolver: TypeResolver, cls: Class[T])
-  extends CollectionLikeSerializer[T](typeResolver, cls, false)
+  extends CollectionLikeSerializer[T](typeResolver, cls, false, true)
   with Shareable {
   private val rangeClass = cls
   private val graphMemoryBytes = GraphMemoryEstimates.shallowObjectBytes(cls)
@@ -75,7 +75,7 @@ private object RangeUtils {
 
 
 class NumericRangeSerializer[A, T <: NumericRange[A]](typeResolver: TypeResolver, cls: Class[T])
-  extends CollectionLikeSerializer[T](typeResolver, cls, false)
+  extends CollectionLikeSerializer[T](typeResolver, cls, false, true)
   with Shareable {
   private val ctr = RangeUtils.lookupCache.get(cls)
   private val graphMemoryBytes = GraphMemoryEstimates.shallowObjectBytes(cls)

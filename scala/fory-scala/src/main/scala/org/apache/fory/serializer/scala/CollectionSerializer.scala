@@ -19,6 +19,7 @@
 
 package org.apache.fory.serializer.scala
 
+import org.apache.fory.context.CopyContext
 import org.apache.fory.context.ReadContext
 import org.apache.fory.context.WriteContext
 import org.apache.fory.resolver.TypeResolver
@@ -81,6 +82,48 @@ abstract class AbstractScalaCollectionSerializer[A, T <: Iterable[A]](
 
   override def onCollectionRead(collection: util.Collection[_]): T = {
     collection.asInstanceOf[JavaCollectionBuilder[A, T]].builder.result()
+  }
+
+  override def copy(copyContext: CopyContext, value: T): T = {
+    val copied: Any = value match {
+      case _: mutable.Growable[_] =>
+        val result = value.empty
+        // Publish before copying elements so that cyclic references resolve to the copy.
+        copyContext.reference[Any](value, result)
+        val growable = result.asInstanceOf[mutable.Growable[A]]
+        value.foreach(e => growable.addOne(copyContext.copyObject(e)))
+        result
+      case seq: mutable.IndexedSeq[A @unchecked] =>
+        // Fixed-size sequences such as ArraySeq; clone keeps the array element type.
+        val result = seq.clone()
+        copyContext.reference[Any](value, result)
+        seq.indices.foreach(i => result.update(i, copyContext.copyObject(seq(i))))
+        result
+      case _ =>
+        copyImmutable(copyContext, value)
+    }
+    copied.asInstanceOf[T]
+  }
+
+  private def copyImmutable(copyContext: CopyContext, value: T): Any = {
+    var changed = false
+    val elements = mutable.ArrayBuffer.empty[A]
+    value.foreach { e =>
+      val copied = copyContext.copyObject(e)
+      changed |= copied.asInstanceOf[AnyRef] ne e.asInstanceOf[AnyRef]
+      elements += copied
+    }
+    // A cycle through a mutable element may already have copied this value.
+    val existing = copyContext.getCopyObject[Any](value)
+    if (existing != null) return existing
+    value match {
+      case _: scala.collection.immutable.Iterable[_] if !changed => value
+      // Adding to `empty` keeps the ordering of sorted sets.
+      case set: scala.collection.immutable.Set[A @unchecked] => elements.foldLeft(set.empty)(_ + _)
+      case set: scala.collection.SortedSet[A @unchecked] =>
+        set.sortedIterableFactory.from(elements)(set.ordering)
+      case _ => value.iterableFactory.from(elements)
+    }
   }
 }
 
