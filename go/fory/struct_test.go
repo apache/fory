@@ -488,6 +488,66 @@ func TestSetFieldTypeId(t *testing.T) {
 	}
 }
 
+func TestStructHashPointerNullability(t *testing.T) {
+	type Child struct {
+		Name string
+	}
+	type DefaultPointers struct {
+		Count *int32
+		Note  *string
+		Child *Child
+	}
+	type NonNullablePointers struct {
+		Count *int32  `fory:"nullable=false"`
+		Note  *string `fory:"nullable=false"`
+		Child *Child  `fory:"nullable=false"`
+	}
+
+	type NativeDefaults struct {
+		Count  *int32
+		Values []int32
+		Labels map[string]int32
+		Any    any
+	}
+
+	f := New(WithXlang(true), WithCompatible(false))
+	require.NoError(t, f.RegisterStruct(Child{}, 1010))
+	require.NoError(t, f.RegisterStruct(DefaultPointers{}, 1011))
+	require.NoError(t, f.RegisterStruct(NonNullablePointers{}, 1012))
+	native := New(WithXlang(false), WithCompatible(false))
+	require.NoError(t, native.RegisterStruct(NativeDefaults{}, 1013))
+	type RefPointers struct {
+		Next   *Child `fory:"ref"`
+		Shared *Child
+	}
+	tracking := New(WithXlang(true), WithCompatible(false), WithTrackRef(true))
+	require.NoError(t, tracking.RegisterStruct(Child{}, 1010))
+	require.NoError(t, tracking.RegisterStruct(RefPointers{}, 1014))
+
+	structHash := func(f *Fory, value any) int32 {
+		typeInfo, err := f.typeResolver.GetTypeInfo(reflect.ValueOf(value), false)
+		require.NoError(t, err)
+		structSer, ok := typeInfo.Serializer.(*structSerializer)
+		require.True(t, ok)
+		require.NoError(t, structSer.initialize(f.typeResolver))
+		return structSer.structHash
+	}
+	fingerprintHash := func(fingerprint string) int32 {
+		h1, _ := Murmur3Sum128WithSeed([]byte(fingerprint), 47)
+		return int32(h1 & 0xFFFFFFFF)
+	}
+
+	require.Equal(t, fingerprintHash("child,0,0,1;count,5,0,1;note,21,0,1;"), structHash(f, DefaultPointers{}))
+	require.Equal(t, fingerprintHash("child,0,0,0;count,5,0,0;note,21,0,0;"), structHash(f, NonNullablePointers{}))
+	// Native mode writes null flags for slice, map, and interface fields as well.
+	require.Equal(t,
+		fingerprintHash("any,0,0,1;count,5,0,1;labels,24,0,1[21,0,0|5,0,0];values,22,0,1[5,0,0];"),
+		structHash(native, NativeDefaults{}))
+	// Ref-tracked fields frame null values with the ref flag, so pointers stay non-nullable
+	// unless tagged, matching Java @Ref and C++ shared_ptr fields.
+	require.Equal(t, fingerprintHash("next,0,1,0;shared,0,0,0;"), structHash(tracking, RefPointers{}))
+}
+
 func TestReducedPrecisionSlicesUseListOrdering(t *testing.T) {
 	type TestStruct struct {
 		Float16Value  float16.Float16

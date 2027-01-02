@@ -381,8 +381,8 @@ type MyStruct struct {
 
 type VersionCheckStruct struct {
 	F1 int32
-	// Match Java's @Nullable annotation
-	F2 *string `fory:"nullable=true"`
+	// Pointer fields are nullable by default, matching Java's @Nullable annotation.
+	F2 *string
 	F3 float64
 }
 
@@ -448,15 +448,16 @@ type NullableComprehensiveSchemaConsistent struct {
 	SetField    fory.Set[string]
 	MapField    map[string]string
 
-	// Nullable fields - first half (boxed types in Java)
-	NullableInt   *int32   `fory:"nullable"`
-	NullableLong  *int64   `fory:"nullable"`
-	NullableFloat *float32 `fory:"nullable"`
+	// Nullable fields - first half (boxed types in Java).
+	// Pointer fields are nullable by default, so they carry no nullable tag.
+	NullableInt   *int32
+	NullableLong  *int64
+	NullableFloat *float32
 
 	// Nullable fields - second half (reference types)
-	NullableDouble *float64          `fory:"nullable"`
-	NullableBool   *bool             `fory:"nullable"`
-	NullableString *string           `fory:"nullable"`
+	NullableDouble *float64
+	NullableBool   *bool
+	NullableString *string
 	NullableList   []string          `fory:"nullable"`
 	NullableSet    fory.Set[string]  `fory:"nullable"`
 	NullableMap    map[string]string `fory:"nullable"`

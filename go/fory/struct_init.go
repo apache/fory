@@ -1076,17 +1076,23 @@ func (s *structSerializer) computeHash() int32 {
 			}
 		}
 
-		// Determine nullable flag for xlang compatibility:
-		// - Default: false for ALL fields (xlang default - aligned with all languages)
-		// - Primitives are always non-nullable
-		// - Can be overridden by explicit fory tag
-		nullable := field.Kind == FieldKindOptional // Optional fields are nullable by default
+		// A field without reference tracking writes a null flag exactly when it is declared
+		// nullable, so its hash takes the same declared nullability that selects RefModeNullOnly
+		// in initFields. Pointer and optional fields are nullable by default; native mode also
+		// defaults slice, map, and interface fields to nullable.
+		// A ref-tracked field frames null values with its ref flag instead, so its nullable bit
+		// stays the explicit declaration, matching Java @Ref and C++ shared_ptr fields, which
+		// are non-nullable unless marked nullable.
+		var nullable bool
 		tagID := TagIDUseFieldName
 		explicitRef := false
 		if field.Meta.Spec != nil {
 			tagID = field.Meta.Spec.TagID
-			if field.Meta.Spec.NullableSet && field.Kind != FieldKindOptional {
-				nullable = field.Meta.Spec.Nullable
+			if field.RefMode == RefModeTracking {
+				nullable = field.Kind == FieldKindOptional ||
+					(field.Meta.Spec.NullableSet && field.Meta.Spec.Nullable)
+			} else {
+				nullable = fieldDeclaredNullable(*field.Meta.Spec)
 			}
 			explicitRef = field.Meta.Spec.RefSet && field.Meta.Spec.Ref
 		} else {
